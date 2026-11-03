@@ -4,9 +4,9 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 visibility="${1:---public}"
 case "$visibility" in
-  --public | --private) ;;
-  --help) echo "usage: scripts/publish [--public|--private] (default --public)"; exit 0 ;;
-  *) echo "Expected --public or --private" >&2; exit 2 ;;
+  --public | --private | --existing) ;;
+  --help) echo "usage: scripts/publish [--public|--private|--existing] (default --public)"; exit 0 ;;
+  *) echo "Expected --public, --private or --existing" >&2; exit 2 ;;
 esac
 if [ "$#" -gt 1 ]; then echo "Too many arguments" >&2; exit 2; fi
 if [ -n "$(git -C "$repo" status --porcelain)" ]; then
@@ -19,5 +19,19 @@ if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
   exit 1
 fi
 gh auth status
+if [ "$visibility" = "--existing" ]; then
+  owner="$(gh api user --jq .login)"
+  gh repo view "$owner/agent-orchestrator" --json nameWithOwner --jq .nameWithOwner
+  git -C "$repo" remote add origin "https://github.com/$owner/agent-orchestrator.git"
+  git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main
+  if [ "$(git -C "$repo" ls-tree --name-only origin/main)" != "README.md" ] || \
+     [ "$(git -C "$repo" rev-list --count origin/main)" != 1 ]; then
+    echo "Remote contains more than an initial README. Inspect it before merging and pushing." >&2
+    exit 1
+  fi
+  git -C "$repo" merge origin/main --allow-unrelated-histories -X ours --no-edit
+  git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' push -u origin main
+  exit 0
+fi
 gh repo create agent-orchestrator "$visibility" --source "$repo" --remote origin --push \
   --description "A local control center for skill-assigned Codex coding agents. Run overseer in any project."

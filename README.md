@@ -187,3 +187,5 @@ MIT licensed. This is an independent implementation, not an official OpenAI or V
 ## Publish your checkout
 
 After committing your changes and signing in with `gh auth login`, run `./scripts/publish` to create a new public `agent-orchestrator` repository on your GitHub account and push it. Use `./scripts/publish --private` for a private repository. The script refuses to replace an existing origin remote or publish uncommitted files.
+
+If your repository was already created with only an initial README, run `./scripts/publish --existing`. It preserves that initial commit, merges the complete local implementation with the local README taking precedence, and pushes `main`. It refuses this automatic merge if the remote contains anything beyond that single initial README commit.
