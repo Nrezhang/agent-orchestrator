@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Publish this committed checkout as a new GitHub repository.
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+visibility="${1:---public}"
+case "$visibility" in
+  --public | --private) ;;
+  --help) echo "usage: scripts/publish [--public|--private] (default --public)"; exit 0 ;;
+  *) echo "Expected --public or --private" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then echo "Too many arguments" >&2; exit 2; fi
+if [ -n "$(git -C "$repo" status --porcelain)" ]; then
+  echo "Commit the checkout before publishing." >&2
+  exit 1
+fi
+git -C "$repo" rev-parse --verify HEAD >/dev/null
+if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+  echo "An origin remote already exists. Inspect it and push explicitly." >&2
+  exit 1
+fi
+gh auth status
+gh repo create agent-orchestrator "$visibility" --source "$repo" --remote origin --push \
+  --description "A local control center for skill-assigned Codex coding agents. Run overseer in any project."

@@ -1,0 +1,135 @@
+"""Shared console commands, also exposed through the noninteractive CLI."""
+
+import shlex
+import time
+from pathlib import Path
+
+from . import engine, skills
+from .store import Store, dumps
+
+HELP = """Describe work in the lead chat, or use:
+/bootstrap                 install find-skills using npx skills add
+/setup                     install designer, frontend and QA skill presets
+/skills                    list installed skills and source paths
+/find QUERY                search the skills ecosystem
+/install SOURCE NAME       install a selected skill into this project
+/plan REQUEST              lead creates tasks with installed skill assignments
+/run REQUEST               plan and automatically dispatch independent tasks
+/task SKILL DESCRIPTION    add a task with an explicit skill
+/tasks                     show the persistent task ledger
+/dispatch TASK_ID          start a worker in a separate Git worktree
+/dispatch all              queue planned tasks, with at most three workers
+/review TASK_ID [SKILL]     independent QA review (default verification-before-completion)
+/verify TASK_ID COMMAND    run an explicit check in the worker's worktree
+/link TASK_ID PR_URL       attach a pull request to a task
+/inbox                     show questions, failed runs and pending reviews
+/answer NUMBER TEXT        answer a question and resume its agent
+/report                    ask the lead to assess ledger progress and blockers
+/usage                     tokens, estimated cost, runtime and inbox waiting
+/recover                   mark dead runners as interrupted
+/help                      show this guide
+/quit                      close the console; background runs continue
+
+Tab switches chat navigation / composer. Ctrl-N/P selects chats.
+Page Up/Down scrolls. Enter sends. Ctrl-Q exits. /quit also exits.
+"""
+
+
+def execute(store: Store, chat_id: str, line: str) -> str:
+    """Execute a command using its own process/thread's Store connection."""
+    chat = store.chat(chat_id)
+    project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
+    root = Path(project["path"])
+    if not line.startswith("/"):
+        return "Started " + engine.start(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
+    cmd, _, tail = line.partition(" ")
+    if cmd == "/help":
+        return HELP
+    if cmd == "/bootstrap":
+        return skills.bootstrap(root)
+    if cmd == "/setup":
+        results = [skills.bootstrap(root)]
+        for source, name in dict.fromkeys(skills.PRESETS.values()):
+            results.append(skills.install(root, source, name))
+        return "\n".join(results)
+    if cmd == "/skills":
+        return dumps({name: str(path) for name, path in skills.catalog(root).items()})
+    if cmd == "/find":
+        if not tail.strip():
+            raise ValueError("Usage: /find DOMAIN OR TASK")
+        skills.resolve(root, "find-skills")
+        return skills.run(["npx", "--yes", "skills", "find", *shlex.split(tail)], root)
+    if cmd == "/install":
+        args = shlex.split(tail)
+        if len(args) != 2:
+            raise ValueError("Usage: /install SOURCE SKILL_NAME")
+        return skills.install(root, *args)
+    if cmd in ("/plan", "/run", "/report"):
+        lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
+        prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))
+        kind = {"/plan": "plan", "/run": "autoplan", "/report": "chat"}[cmd]
+        return "Lead started " + engine.start(store, lead["id"], prompt, kind)
+    if cmd == "/task":
+        skill, _, title = tail.partition(" ")
+        if not title.strip():
+            raise ValueError("Usage: /task SKILL_NAME DESCRIPTION")
+        return "Created " + engine.add_task(store, project["id"], title.strip(), skill)
+    if cmd == "/tasks":
+        for task in store.tasks(project["id"]):
+            if task["status"] == "verified":
+                engine.certify(store, task["id"])
+        tasks = store.tasks(project["id"])
+        return "\n".join(f"{t['id']}  {t['status']:13}  {t['skill']}\n  {t['title']}\n  branch: {t['branch'] or '-'}  PR: {t['pr'] or '-'}"
+                         for t in tasks) or "No tasks yet. /plan REQUEST or /task SKILL DESCRIPTION"
+    if cmd == "/dispatch":
+        if tail.strip() == "all":
+            return f"Tasks queued; {engine.enqueue(store, project['id'])} workers started"
+        task = owned_task(store, chat, tail.strip())
+        return "Worker chat started: " + engine.dispatch(store, task["id"])
+    if cmd == "/review":
+        args = shlex.split(tail)
+        if len(args) not in (1, 2):
+            raise ValueError("Usage: /review TASK_ID [QA_SKILL]")
+        owned_task(store, chat, args[0])
+        return "Review started: " + engine.review(store, args[0], args[1] if len(args) == 2 else "verification-before-completion")
+    if cmd == "/verify":
+        args = shlex.split(tail)
+        if len(args) < 2:
+            raise ValueError("Usage: /verify TASK_ID COMMAND [ARGS]")
+        owned_task(store, chat, args[0])
+        rc = engine.verify(store, args[0], args[1:])
+        return f"Check recorded: exit {rc}. /review TASK_ID adds independent review."
+    if cmd == "/link":
+        args = shlex.split(tail)
+        if len(args) != 2 or not args[1].startswith("https://"):
+            raise ValueError("Usage: /link TASK_ID https://HOST/OWNER/REPO/pull/NUMBER")
+        owned_task(store, chat, args[0])
+        store.write("UPDATE tasks SET pr=?,updated=? WHERE id=?", (args[1], time.time(), args[0]))
+        return "Pull request linked"
+    if cmd == "/inbox":
+        return dumps(store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
+            WHERE i.closed IS NULL AND c.project=? ORDER BY i.created""", (project["id"],)))
+    if cmd == "/answer":
+        number, _, answer = tail.partition(" ")
+        if not number.isdigit() or not answer.strip():
+            raise ValueError("Usage: /answer NUMBER ANSWER")
+        item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
+        if store.chat(item["chat"])["project"] != chat["project"]:
+            raise ValueError("That inbox item belongs to a different project")
+        if item["question"].startswith("Review required:"):
+            raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
+        result = engine.start(store, item["chat"], answer)
+        store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
+        return "Answer delivered: " + result
+    if cmd == "/usage":
+        return dumps(store.snapshot()["usage"])
+    if cmd == "/recover":
+        return f"Recovered {engine.recover(store)} interrupted runners"
+    raise ValueError(f"Unknown command: {cmd}. Type /help")
+
+
+def owned_task(store: Store, chat: dict, id_: str) -> dict:
+    task = store.task(id_)
+    if task["project"] != chat["project"]:
+        raise ValueError("That task belongs to a different project")
+    return task

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Link the checkout's launcher without replacing an existing unrelated command.
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+bindir="${AGENT_ORCHESTRATOR_BIN_DIR:-$HOME/.local/bin}"
+if [ "${1:-}" = "--help" ]; then
+  echo "usage: scripts/install (optional AGENT_ORCHESTRATOR_BIN_DIR override)"
+  exit 0
+fi
+if [ "$#" -gt 0 ]; then echo "Unknown argument: $1" >&2; exit 2; fi
+python3 -c 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"'
+mkdir -p "$bindir"
+target="$bindir/overseer"
+if [ -e "$target" ] || [ -L "$target" ]; then
+  if [ -L "$target" ] && [ "$(readlink "$target")" = "$repo/scripts/overseer" ]; then
+    echo "Already installed: $target"
+    exit 0
+  fi
+  echo "Refusing to replace existing command: $target" >&2
+  exit 1
+fi
+ln -s "$repo/scripts/overseer" "$target"
+echo "Installed: $target"
+case ":$PATH:" in
+  *":$bindir:"*) echo "Run overseer from any project folder." ;;
+  *) echo 'Add this to your shell configuration: export PATH="$HOME/.local/bin:$PATH"' ;;
+esac
