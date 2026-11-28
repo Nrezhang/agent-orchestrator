@@ -263,6 +263,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_activated_during_switch_preserves_both_drafts(self):
         import threading
+        from textual.events import MouseDown, MouseUp
         from agent_orchestrator.textual_ui import read_state
 
         self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
@@ -293,13 +294,23 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await asyncio.to_thread(reading.wait, 3))
                         self.assertEqual(composer.text, 'Source draft')
                         composer.action_send()
-                        app.query_one('#send').press()
+                        button = app.query_one('#send')
+                        x, y = button.region.offset + (1, 1)
+                        for mouse_event in (MouseDown, MouseUp):
+                            app.post_message(mouse_event(None, x, y, 0, 0, 1, False, False, False))
+                        await asyncio.wait_for(pilot.pause(), timeout=2)
+                        self.assertIs(app.focused, button)
+                        self.assertEqual(composer.text, 'Source draft')
+                        send.assert_not_called()
                     finally:
                         release.set()
                     await pilot.pause()
                 await app.workers.wait_for_complete()
                 send.assert_not_called()
                 self.assertEqual(composer.text, 'Destination draft')
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'other-lead', 'Destination draft')
                 project.value = 'p-demo'
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Source draft')

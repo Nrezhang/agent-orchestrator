@@ -260,6 +260,7 @@ class OverseerApp(App):
         super().__init__()
         self.root, self.selected, self.demo = store.root, selected, demo
         self.project_id = None
+        self.pending_project = None
         self.state = {}
         self.revisions, self.messages, self.rendered = {}, {}, {}
         self.cards, self.drafts = {}, {}
@@ -374,21 +375,28 @@ class OverseerApp(App):
             self.query_one('#usage', Static).update(usage_text(state['usage']))
             await self.update_cards()
             self.render_conversations()
+            if self.pending_project == lead['project']:
+                self.call_after_refresh(self.project_displayed, lead['project'])
         except NoMatches:
             # The screen may unmount while a background read finishes.
             return
         except (sqlite3.Error, OSError) as exc:
             self.query_one('#notice', Static).update('Unable to refresh. Retrying automatically. ' + str(exc))
 
+    def project_displayed(self, project):
+        if self.pending_project == project:
+            self.pending_project = None
+
     @on(Select.Changed, '#project-select')
-    async def project_selected(self, event):
+    def project_selected(self, event):
         if event.value != event.select.value or event.value == self.project_id:
             return
         project = next((p for p in self.state.get('projects', []) if p['id'] == event.value), None)
         if project is None:
             return
         self.project_id, self.selected = project['id'], project['lead']
-        await self.refresh_state(navigation=True)
+        self.pending_project = self.project_id
+        self.run_worker(self.refresh_state(navigation=True))
 
     @on(TabbedContent.TabActivated)
     def tab_opened(self):
@@ -627,6 +635,7 @@ class OverseerApp(App):
         else:
             text = composer.text.strip()
         if (not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected
+                or self.pending_project is not None
                 or self.query_one('#project-select', Select).value != self.state['lead']['project']
                 or self.query_one('#decision-select', Select).value != self.decision_id):
             return
