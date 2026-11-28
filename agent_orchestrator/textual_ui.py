@@ -158,19 +158,6 @@ class Composer(TextArea):
                 Binding('ctrl+enter', 'send', 'Send', show=False),
                 Binding('shift+enter', 'new_line', 'New line', show=False)]
 
-    class Send(Message):
-        def __init__(self, composer, retry=False):
-            super().__init__()
-            self.draft_key = composer.app.draft_key()
-            self.retry = retry
-            self.text = composer.submission_text(retry)
-
-    def submission_text(self, retry):
-        if retry:
-            pending = self.app.failed_messages.get(self.app.draft_key())
-            return pending[0] if pending else ''
-        return self.text
-
     async def _on_key(self, event):
         if event.key in ('enter', 'ctrl+enter'):
             event.stop()
@@ -184,18 +171,18 @@ class Composer(TextArea):
             await super()._on_key(event)
 
     def action_send(self):
-        self.post_message(self.Send(self))
+        self.app.send_message()
 
     def action_new_line(self):
         self.insert('\n')
 
 
 class SendButton(Button):
-    def post_message(self, message):
-        # Capture the visible draft before Textual queues the button press.
-        if isinstance(message, Button.Pressed) and message.button is self:
-            message = Composer.Send(self.app.query_one(Composer), retry=self.id == 'retry')
-        return super().post_message(message)
+    def press(self):
+        if self.display and not self.disabled:
+            super().press()
+            self.app.send_message(retry=self.id == 'retry')
+        return self
 
 
 class AgentCard(Static, can_focus=True):
@@ -629,13 +616,16 @@ class OverseerApp(App):
             chat = next(c for c in self.state['chats'] if c['id'] == self.selected)
             self.update_log('agent-log', self.selected, chat['name'])
 
-    @on(Composer.Send)
-    def send_message(self, event):
+    def send_message(self, *, retry=False):
         composer = self.query_one('#composer', Composer)
-        draft_key, retry = event.draft_key, event.retry
-        if draft_key != self.draft_key() or event.text != composer.submission_text(retry):
-            return
-        text = event.text.strip()
+        draft_key = self.draft_key()
+        if retry:
+            pending = self.failed_messages.get(draft_key)
+            if not pending:
+                return
+            text = pending[0]
+        else:
+            text = composer.text.strip()
         if (not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected
                 or self.query_one('#project-select', Select).value != self.state['lead']['project']
                 or self.query_one('#decision-select', Select).value != self.decision_id):

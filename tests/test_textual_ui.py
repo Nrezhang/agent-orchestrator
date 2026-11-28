@@ -103,6 +103,21 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.focused, app.cards['frontend'])
             app.save_screenshot(str(Path(self.temp.name) / 'workspace.svg'))
 
+    async def test_typing_immediately_after_enter_starts_next_draft(self):
+        from textual.events import Key
+
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test() as pilot:
+                composer = app.query_one(Composer)
+                composer.load_text('first')
+                composer.post_message(Key('enter', None))
+                composer.post_message(Key('n', 'n'))
+                await pilot.pause()
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', 'first')
+                self.assertEqual(composer.text, 'n')
+
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading
         started, release = threading.Event(), threading.Event()
