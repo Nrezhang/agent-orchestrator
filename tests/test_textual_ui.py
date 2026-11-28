@@ -150,6 +150,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.message("frontend", "tool", event_text({
             "type": "file_change", "changes": [{"kind": "update", "path": "locked.py"}],
             "status": "failed", "error": "Permission denied"}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "mcp_tool_call", "server": "fixture", "tool": "lookup", "status": "completed"}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "mcp_tool_call", "server": "fixture", "tool": "save", "status": "failed",
+            "error": {"message": "Access denied"}}))
         assignment = "Using frontend-design | main"
         self.store.message("frontend", "desk", assignment)
         command = dumps(["python", "check.py"])
@@ -185,6 +190,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                                 "$ test -f missing\n\nFailed (exit 1)\nStatus: failed",
                                 "$ interrupted command\n\nStatus: failed",
                                 "Update: settings.py", "Update: locked.py\nStatus: failed\nError: Permission denied",
+                                "MCP tool: fixture/lookup\nStatus: completed",
+                                "MCP tool: fixture/save\nStatus: failed\nError: " + dumps({"message": "Access denied"}),
                                 "Passed: python check.py", "Failed (exit 1): python check.py",
                                 "Expected blue, got green", "Failure\nConnection lost"):
                     self.assertIn(snippet, worker)
@@ -247,6 +254,21 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 if details:
                     await pilot.press('ctrl+r')
                 self.assertIn('Message queued for Lead:\n' + prompt, '\n'.join(line.text.rstrip() for line in log.lines))
+
+    def test_mcp_tool_identity_and_outcomes_survive_ingestion_and_formatting(self):
+        from agent_orchestrator.engine import event_text
+        from agent_orchestrator.tui import activity_text
+
+        for status, error in (('completed', None), ('failed', 'Access denied'),
+                              ('failed', {'message': 'Server unavailable', 'code': 'offline'})):
+            with self.subTest(status=status, error=error):
+                stored = event_text(dict(type='mcp_tool_call', server='fixture', tool='lookup',
+                                         status=status, error=error))
+                expected = 'MCP tool: fixture/lookup\nStatus: ' + status
+                if error:
+                    expected += '\nError: ' + (error if isinstance(error, str) else dumps(error))
+                for details in (False, True):
+                    self.assertEqual(activity_text('tool', stored, details), expected)
 
     def test_file_change_outcomes_survive_ingestion_and_formatting(self):
         from agent_orchestrator.engine import event_text

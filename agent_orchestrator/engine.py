@@ -403,8 +403,11 @@ def event_text(item: dict) -> str:
         if item.get("status"):
             text += f"\nStatus: {item['status']}"
         return text
-    if kind == "file_change":
-        text = "Changes: " + dumps(item.get("changes", []))
+    if kind in ("file_change", "mcp_tool_call"):
+        if kind == "file_change":
+            text = "Changes: " + dumps(item.get("changes", []))
+        else:
+            text = f"MCP tool: {item.get('server', '')}/{item.get('tool', '')}"
         if item.get("status"):
             text += f"\nStatus: {item['status']}"
         if item.get("error"):
