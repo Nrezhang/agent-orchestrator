@@ -104,6 +104,10 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         db.close()
 
 
+def skill_label(chat):
+    return f"Skill: {chat['skill']}" if chat['skill'] else 'No skill assigned'
+
+
 def branch_paths(chats):
     """Continuation rails follow the normalized parent tree, including review branches."""
     children = {}
@@ -405,7 +409,7 @@ class OverseerApp(App):
         self.update_log('chat', self.lead_id, 'Lead')
         selected = next((c for c in self.state['chats'] if c['id'] == self.selected), None)
         if selected:
-            self.query_one('#agent-name', Static).update(selected['name'])
+            self.query_one('#agent-name', Static).update(f"{selected['name']} · {skill_label(selected)}")
             self.update_log('agent-log', self.selected, selected['name'])
         log = self.query_one('#questions', RichLog)
         width = log.scrollable_content_region.width
@@ -447,10 +451,12 @@ class OverseerApp(App):
             parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
             relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
             summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
-            content = (chat['name'], readable_status(status), relation, summary)
+            skill = skill_label(chat)
+            content = (chat['name'], readable_status(status), relation, summary, skill)
             if card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
+                body.append(skill + '\n')
                 body.append(content[1] + '\n', style='yellow' if status in ('failed', 'blocked', 'changes_needed', 'interrupted') else 'cyan')
                 body.append(content[2] + '\n', style='dim')
                 body.append(content[3])
