@@ -1,4 +1,4 @@
-name: test
+name: Compatibility
 on:
   pull_request:
   push:
@@ -7,25 +7,32 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  test:
+  compatibility:
+    name: ${{ matrix.platform }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            python: '3.9'
-          - os: macos-15-intel
-            python: '3.9'
-          - os: ubuntu-latest
-            python: '3.12'
-          - os: macos-latest
-            python: '3.12'
-    runs-on: ${{ matrix.os }}
+          - platform: Linux
+            runner: ubuntu-24.04
+          - platform: macOS
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install .
-      - run: python -m unittest discover -s tests -v
-      - run: python -m compileall -q agent_orchestrator tests
-      - run: python -m agent_orchestrator demo --snapshot
+          python-version: '3.9'
+          # GitHub provides Python 3.9 for macOS as an Intel build.
+          architecture: x64
+      - name: Check Python 3.9
+        run: &checks |
+          python -m pip install .
+          python -m unittest discover -s tests -v
+          python -m compileall -q agent_orchestrator tests
+          python -m agent_orchestrator demo --snapshot
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check Python 3.12
+        run: *checks
