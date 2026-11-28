@@ -1,4 +1,5 @@
 """Conversation controls and durable human input, without provider processes."""
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -64,6 +65,44 @@ class LeadChat(unittest.TestCase):
         self.assertIn('Which feature should be checked?', queued['prompt'])
         self.assertIn('Selected answer: feature-search', queued['prompt'])
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_new_message_ignores_other_projects_and_informational_items(self):
+        self.running('busy')
+        self.store.write("INSERT INTO projects VALUES('p-other','/example/other','Other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,status,created,updated)
+                            VALUES('lead-other','p-other','Lead','lead','find-skills','','/example/other','idle',0,0)""")
+        options = [{'label': 'Blue', 'value': 'midnight blue'}]
+        other = self.store.question('lead-other', 'Which color?', 'decision', options)
+        self.store.question('lead', 'Preview color', 'notice', options)
+        self.store.question('lead', 'Review required: color', 'notice', options)
+        commands.execute(self.store, 'lead', 'Blue')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Blue')
+        with self.assertRaisesRegex(ValueError, 'different project'):
+            commands.execute(self.store, 'lead', f'/answer {other} Blue')
+        self.assertFalse(self.store.rows('SELECT id FROM inbox WHERE closed IS NOT NULL'))
+
+    def test_asking_about_an_option_does_not_select_it(self):
+        self.running('busy')
+        decision = self.store.question('lead', 'Use separate feature PRs?', 'decision',
+                                       [{'label': 'Approve this split', 'value': 'Approve this split'}])
+        commands.execute(self.store, 'lead', 'Approve this split?')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Approve this split?')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_lead_answer_claim_and_queue_roll_back_together(self):
+        decision = self.store.question('lead', 'Which color?', 'decision', [{'label': 'Blue', 'value': 'midnight blue'}])
+        self.store.db.execute("""CREATE TRIGGER refuse_queue BEFORE INSERT ON lead_queue
+                                 BEGIN SELECT RAISE(ABORT,'queue unavailable'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'queue unavailable'):
+            commands.execute(self.store, 'lead', 'yes, blue')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        self.store.db.execute('DROP TRIGGER refuse_queue')
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'yes, blue')
+        with self.assertRaisesRegex(ValueError, 'no longer open'):
+            commands.execute(self.store, 'lead', f'/answer {decision} Blue')
+        self.assertEqual(len(self.store.rows('SELECT id FROM lead_queue')), 1)
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (decision,))['answer'], 'midnight blue')
 
     def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
         self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")

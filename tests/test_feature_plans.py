@@ -70,7 +70,10 @@ class FeaturePlans(unittest.TestCase):
         self.assertIsNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (number,))['closed'])
         self.assertFalse(self.store.tasks())
         skill.write_text('Test skill')
-        commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
+        commands.execute(self.store, self.lead['id'], 'yes, sepereate prs')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'Approve this split')
+        with self.assertRaises(ValueError):
+            commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
         self.assertEqual([t['status'] for t in self.store.tasks()], ['planned', 'planned'])
 
     def test_invalid_proposal_cannot_leave_an_unusable_decision(self):

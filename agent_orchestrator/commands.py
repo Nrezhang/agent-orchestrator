@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import engine, skills, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import choices
+from .inbox import option_value, route_reply
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -48,6 +48,19 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
+        if chat['role'] == 'lead':
+            decisions = store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
+                LEFT JOIN lead_questions q ON q.inbox_id=i.id
+                WHERE c.project=? AND i.closed IS NULL AND i.question NOT LIKE 'Review required:%'
+                AND (q.status='awaiting_user' OR (q.id IS NULL AND i.category='decision'))
+                ORDER BY i.id""", (project['id'],))
+            number, matches = route_reply(decisions, line)
+            if number is not None:
+                return answer_item(store, chat, number, line)
+            if matches:
+                return "Which question is this for?\n" + "\n".join(
+                    f"#{q['id']} {q['question'].splitlines()[0]} (/answer {q['id']} TEXT)" for q in matches
+                ) + "\nNew message to Lead: /run TEXT"
         return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
     cmd, _, tail = line.partition(" ")
     if cmd == "/help":
@@ -147,39 +160,45 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         number, _, answer = tail.partition(" ")
         if not number.isdigit() or not answer.strip():
             raise ValueError("Usage: /answer NUMBER ANSWER")
-        item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
-        if store.chat(item["chat"])["project"] != chat["project"]:
-            raise ValueError("That inbox item belongs to a different project")
-        if item["question"].startswith("Review required:"):
-            raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
-        options = choices(item)
-        if answer.strip().isdigit() and 1 <= int(answer.strip()) <= len(options):
-            answer = options[int(answer.strip()) - 1]['value']
-        else:
-            answer = next((option['value'] for option in options if option['label'] == answer.strip()), answer)
-        splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
-            JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
-        if splits:
-            return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
-        if decisions:
-            return engine.answer_worker_decision(store, decisions[0]["id"], answer)
-        target = store.chat(item["chat"])
-        kind = "chat"
-        if target["role"] == "lead":
-            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
-            kind = previous[0]["kind"] if previous else "autoplan"
-            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind)
-        else:
-            result = engine.start(store, item["chat"], answer, kind)
-        store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
-        return "Answer delivered: " + result
+        return answer_item(store, chat, int(number), answer)
     if cmd == "/usage":
         return dumps(store.snapshot()["usage"])
     if cmd == "/recover":
         return f"Recovered {engine.recover(store)} interrupted runners"
     raise ValueError(f"Unknown command: {cmd}. Type /help")
+
+
+def answer_item(store, chat, number, answer):
+    items = store.rows("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (number,))
+    if not items:
+        raise ValueError(f"Inbox item #{number} is no longer open")
+    item = items[0]
+    if store.chat(item["chat"])["project"] != chat["project"]:
+        raise ValueError("That inbox item belongs to a different project")
+    if item["question"].startswith("Review required:"):
+        raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
+    resolved = option_value(item, answer)
+    if resolved is not None:
+        answer = resolved
+    splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
+        JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
+    if splits:
+        result = planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
+    elif decisions := store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
+        result = engine.answer_worker_decision(store, decisions[0]["id"], answer, number)
+    else:
+        target = store.chat(item["chat"])
+        kind = "chat"
+        if target["role"] == "lead":
+            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND started<=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"], item['created']))
+            kind = previous[0]["kind"] if previous else "autoplan"
+            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
+            result = lead_chat.submit(store, item['chat'], prompt, kind, decision=(number, answer))
+        else:
+            result = engine.start(store, item["chat"], answer, kind, inbox_id=number)
+        result = "Answer delivered: " + result
+    store.message(chat["id"], "desk", f"Answered #{number}: {item['question']}\nRecorded answer: {answer}\n{result}")
+    return result
 
 
 def owned_task(store: Store, chat: dict, id_: str) -> dict:

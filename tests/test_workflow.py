@@ -463,7 +463,7 @@ class Workflow(unittest.TestCase):
         inbox = self.store.one('SELECT * FROM inbox WHERE id=?', (item['inbox_id'],))
         self.assertEqual(inbox['chat'], self.lead['id'])
         self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (worker,)), [])
-        self.assertEqual(commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Use a local model."), 'Decision sent to the worker.')
+        self.assertEqual(commands.execute(self.store, self.lead['id'], "Use a local model."), 'Decision sent to the worker.')
         run = self.store.one('SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (worker,))
         self.assertIn('Use a local model.', run['prompt'])
         self.assertEqual(self.wait(run['id'])['status'], 'finished')

@@ -135,7 +135,7 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, inbox_id: int | None = None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -176,7 +176,15 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 if not claimed:
                     raise ValueError("Question reply is already being handled")
                 if decision_answer is not None:
-                    store.db.execute("UPDATE inbox SET answer=? WHERE id=(SELECT inbox_id FROM lead_questions WHERE id=?)", (decision_answer, question_id))
+                    if not store.db.execute("""UPDATE inbox SET answer=? WHERE id=? AND closed IS NULL
+                            AND id=(SELECT inbox_id FROM lead_questions WHERE id=? AND lead=inbox.chat)
+                            AND chat IN (SELECT id FROM chats WHERE project=?)""",
+                            (decision_answer, inbox_id, question_id, chat['project'])).rowcount:
+                        raise ValueError("This worker decision is no longer open")
+            elif inbox_id is not None:
+                if not store.db.execute("UPDATE inbox SET answer=?,closed=? WHERE id=? AND chat=? AND closed IS NULL",
+                                        (prompt, now, inbox_id, chat_id)).rowcount:
+                    raise ValueError("This inbox item is no longer open")
             store.db.execute("UPDATE chats SET status='running',skill_path=?,updated=? WHERE id=?",
                              (str(path), now, chat_id))
             if chat["role"] == "worker":
@@ -203,6 +211,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
         if question_id:
             recover_questions(store)
+        elif inbox_id is not None:
+            store.write("UPDATE inbox SET answer=NULL,closed=NULL WHERE id=? AND closed=?", (inbox_id, now))
         raise
     return run
 
@@ -754,9 +764,11 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
         raise ValueError("Lead must return an answer or a user decision question")
 
 
-def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
+def answer_worker_decision(store: Store, question_id: str, answer: str, inbox_id: int | None = None) -> str:
     item = store.one("SELECT * FROM lead_questions WHERE id=? AND status='awaiting_user'", (question_id,))
-    decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
+    if inbox_id is not None and item["inbox_id"] != inbox_id:
+        raise ValueError("This worker decision is no longer open")
+    decision = store.one("SELECT question FROM inbox WHERE closed IS NULL AND id=?", (item["inbox_id"],))["question"]
     resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
     store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
     store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["inbox_id"]))
@@ -776,7 +788,7 @@ def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer
     if source["role"] == "reviewer":
         task = store.one("SELECT id FROM tasks WHERE chat=?", (source["parent"],))
         kind = "review:" + task["id"]
-    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
+    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer, inbox_id=item["inbox_id"])
 
 
 def recover_questions(store: Store) -> None:

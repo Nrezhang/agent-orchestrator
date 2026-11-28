@@ -150,6 +150,59 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
 
+    async def test_ordinary_enter_asks_destination_and_retains_text_on_stale_choice(self):
+        from textual.widgets import OptionList
+        self.store.question('lead', 'Should exports be public?', category='decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter')
+            options = app.screen.query_one(OptionList)
+            self.assertEqual(options.option_count, 3)
+            self.assertEqual(composer.text, 'yes')
+            number = app.screen.questions[0]['id']
+            self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(composer.text, 'yes')
+            self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
+            self.assertIsNone(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'])
+
+    async def test_ambiguous_enter_can_send_original_as_new_message(self):
+        self.store.question('lead', 'Should exports be public?', category='decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter', 'escape')
+            self.assertEqual(composer.text, 'yes')
+            await pilot.press('enter', 'end', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT prompt,kind FROM lead_queue'), {'prompt': 'yes', 'kind': 'autoplan'})
+            self.assertFalse(self.store.rows('SELECT id FROM inbox WHERE closed IS NOT NULL'))
+
+    async def test_ordinary_enter_records_option_value_in_project_chat(self):
+        number = self.store.question('lead', 'Which color?', category='decision',
+                                     options=[{'label': 'Blue', 'value': 'midnight blue'}])
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('blue')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'midnight blue')
+            self.assertIn('Which color?', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+            self.assertTrue(any('Recorded answer: midnight blue' in m['text'] for m in self.store.transcript('lead')))
+
     async def test_clear_cutoff_updates_view_without_deleting_history(self):
         from agent_orchestrator.lead_chat import clear
         app = OverseerApp(self.store, 'lead', demo=True)
