@@ -3,6 +3,11 @@
 import json
 
 
+PENDING_INBOX = """SELECT i.*, CASE WHEN i.question LIKE 'Automatic review could not start:%' THEN EXISTS
+    (SELECT 1 FROM reviews r JOIN tasks t ON t.id=r.task WHERE t.chat=i.chat AND r.ts>=i.created)
+    ELSE 0 END AS reviewed_since FROM inbox i WHERE i.closed IS NULL"""
+
+
 def choices(item):
     try:
         values = item.get('options', [])
@@ -66,8 +71,10 @@ def activity_actions(item):
         return ['check', 'review'] if item['task'] else []
     if item.get('category') == 'delivery':
         return ['retry', 'dismiss']
-    if item['task'] and item['detail'].startswith('Automatic review could not start:'):
-        return ['review', 'dismiss']
+    if item['detail'].startswith('Automatic review could not start:'):
+        if item['task_status'] == 'needs_review' and not item.get('reviewed_since'):
+            return ['review', 'dismiss']
+        return ['dismiss']
     if item['task'] and item['kind'] == 'error' and item.get('source_role') == 'reviewer':
         return ['review', 'dismiss']
     if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error'):

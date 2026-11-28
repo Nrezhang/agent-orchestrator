@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import engine, skills, lead_actions, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import activity_actions, choices, present
+from .inbox import PENDING_INBOX, activity_actions, choices, present
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -199,7 +199,7 @@ def activity(store, project, chat_id, item_id, action, text):
                      (project, chat_id))
     if item_id is None and action == 'direction':
         return lead_chat.submit(store, chat_id, text)
-    item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND c.project=? AND i.closed IS NULL",
+    item = store.one(PENDING_INBOX + " AND i.id=? AND i.chat IN (SELECT id FROM chats WHERE project=?)",
                      (item_id, project))
     questions = store.rows("SELECT * FROM lead_questions WHERE inbox_id=?", (item_id,))
     entry = present([item], store.chats(project), store.tasks(project), questions)[0]
@@ -216,6 +216,8 @@ def activity(store, project, chat_id, item_id, action, text):
     if action == 'repair':
         operation['instructions'] = text.strip() or entry['detail']
         return lead_actions.execute(store, lead, operation, repair_item=item_id)
+    if action == 'review' and entry['detail'].startswith('Automatic review could not start:'):
+        return lead_actions.execute(store, lead, operation, review_item=item_id)
     result = lead_actions.execute(store, lead, operation)
     if action == 'check':
         engine.pump(store)

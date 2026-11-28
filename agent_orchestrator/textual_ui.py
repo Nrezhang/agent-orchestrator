@@ -18,7 +18,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import activity_actions, present
+from .inbox import PENDING_INBOX, activity_actions, present
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -98,7 +98,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
-                'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
+                'questions': present(rows(PENDING_INBOX + ' ORDER BY i.created'),
                                      chats, tasks, rows('SELECT * FROM lead_questions'))}
     finally:
         db.close()
@@ -448,7 +448,9 @@ class OverseerApp(App):
             if self.activity_key:
                 self.drafts[self.activity_key] = editor.text
             self.activity_key = key
-            original = item['options'][0]['value'] if action == 'retry' and item and item['options'] else ''
+            original = (item.get('answer') or '') if item and action == 'answer' else ''
+            if action == 'retry' and item and item['options']:
+                original = item['options'][0]['value']
             editor.load_text(self.drafts.get(key, original))
         detail = self.query_one('#agent-detail', Static)
         detail.update(clean(item['detail']) if item else 'This item has been resolved.' if number else '')

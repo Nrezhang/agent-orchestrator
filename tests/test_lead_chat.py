@@ -104,6 +104,20 @@ class LeadChat(unittest.TestCase):
             commands.activity(self.store, 'p-demo', 'design', failure['id'], 'retry', text)
         self.assertEqual(self.store.rows("SELECT prompt FROM lead_queue WHERE chat='design'"), [{'prompt': text}])
 
+    def test_queued_answer_launch_failure_reopens_original_question_with_saved_text(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        result = commands.activity(self.store, 'p-demo', 'frontend', number, 'answer', 'Keep archived projects')
+        self.assertIn('saved', result)
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        with patch('agent_orchestrator.engine.skills.resolve', return_value=Path(self.temp.name)), \
+                patch('agent_orchestrator.engine.subprocess.Popen', side_effect=OSError('cannot launch')):
+            lead_chat.pump(self.store)
+        self.assertEqual(self.store.one("SELECT status,response_run FROM lead_questions WHERE id='q-demo'"),
+                         {'status': 'awaiting_user', 'response_run': None})
+        self.assertEqual(self.store.one("SELECT closed,answer FROM inbox WHERE id=?", (number,)),
+                         {'closed': None, 'answer': 'Keep archived projects'})
+        self.assertEqual(self.store.rows("SELECT id FROM lead_queue"), [])
+
     def test_feature_check_configuration_does_not_run_a_command(self):
         from agent_orchestrator import features
         with patch('agent_orchestrator.engine.verify') as verify:
@@ -173,8 +187,8 @@ class LeadChat(unittest.TestCase):
             process.assert_not_called()
             self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
             process.return_value.pid = 999999
-            engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
-            self.assertEqual(self.store.rows('SELECT * FROM lead_queue'), [])
+            run = engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
+            self.assertEqual(self.store.one('SELECT reserved_run FROM lead_queue WHERE id=?', (queued,))['reserved_run'], run)
             with self.assertRaisesRegex(ValueError, 'already consumed'):
                 engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
             self.assertEqual(process.call_count, 1)

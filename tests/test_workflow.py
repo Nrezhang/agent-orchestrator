@@ -494,6 +494,33 @@ class Workflow(unittest.TestCase):
         self.assertIn('Follow implementation instructions.', trace['prompt'])
         self.assertEqual(self.store.rows("SELECT * FROM lead_queue"), [])
 
+    def test_recover_direction_after_reserving_process_exits_before_runner_launch(self):
+        _, worker = self.worker()
+        direction = 'Recover this direction once'
+        script = """
+import os, sys
+from unittest.mock import patch
+from agent_orchestrator import lead_chat
+from agent_orchestrator.store import Store
+with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=lambda *a, **kw: os._exit(73)):
+    lead_chat.submit(Store(), sys.argv[1], sys.argv[2])
+"""
+        result = subprocess.run([sys.executable, '-c', script, worker, direction])
+        self.assertEqual(result.returncode, 73)
+        self.store.close()
+        self.store = Store()
+        reservation = self.store.one("SELECT reserved_run FROM lead_queue WHERE chat=?", (worker,))['reserved_run']
+        self.assertTrue(reservation)
+        engine.recover(self.store)
+        engine.run(self.store, reservation)  # A late child of the interrupted reservation.
+        engine.recover(self.store)
+        runs = self.store.rows("SELECT id,status FROM runs WHERE chat=? AND prompt=? ORDER BY started", (worker, direction))
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]['status'], 'interrupted')
+        self.assertEqual(self.wait(runs[1]['id'])['status'], 'finished')
+        self.assertEqual([m['text'] for m in self.store.transcript(worker) if m['role'] == 'you' and m['text'] == direction], [direction])
+        self.assertEqual(self.store.rows("SELECT id FROM lead_queue WHERE chat=?", (worker,)), [])
+
     def test_activity_reviewer_answer_resumes_original_read_only_review(self):
         task, worker = self.worker()
         script = STUB.replace('elif "independent reviewer" in prompt:', '\n'.join([
@@ -513,7 +540,17 @@ class Workflow(unittest.TestCase):
             commands.activity(self.store, self.project['id'], chat, number, 'answer', 'Yes')
         with self.assertRaises(ValueError):
             answer(worker)
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy',?,'work','chat','running',0)", (worker,))
         answer(reviewer)
+        queued = self.store.one("SELECT * FROM lead_queue WHERE question_id=?", (question['id'],))
+        self.assertEqual((queued['chat'], queued['kind']), (reviewer, 'review:' + task))
+        self.assertIsNone(queued['reserved_run'])
+        self.store.close()
+        self.store = Store()
+        with self.assertRaises(ValueError):
+            answer(reviewer)
+        self.store.write("UPDATE runs SET status='finished' WHERE id='busy'")
+        engine.recover(self.store)
         with self.assertRaises(ValueError):
             answer(reviewer)
         run = self.store.one("SELECT * FROM runs WHERE id=(SELECT response_run FROM lead_questions WHERE id=?)", (question['id'],))
@@ -540,6 +577,24 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.task(task)['status'], 'verified')
         with self.assertRaises(ValueError):
             act('review')
+
+    def test_review_supersedes_automatic_review_notice(self):
+        task, worker = self.worker()
+        notice = self.store.question(worker, 'Automatic review could not start: fixture')
+        def request():
+            return commands.activity(self.store, self.project['id'], worker, notice, 'review', '')
+        self.assertIn('review started', request())
+        run = self.store.one("SELECT id FROM runs WHERE kind=?", ('review:' + task,))
+        self.wait(run['id'])
+        self.assertIsNotNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (notice,))['closed'])
+        # Older ledgers can still contain the open notice after a recorded review.
+        self.store.write("UPDATE inbox SET closed=NULL WHERE id=?", (notice,))
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                request()
+            engine.verify(self.store, task, ['git', 'status', '--short'])
+        self.assertEqual(self.store.task(task)['status'], 'verified')
+        self.assertEqual(len(self.store.rows("SELECT id FROM runs WHERE kind=?", ('review:' + task,))), 1)
 
     def test_activity_repair_consumes_current_notice_and_rejects_stale_findings(self):
         task, worker = self.worker()
@@ -683,12 +738,11 @@ class Workflow(unittest.TestCase):
         run = self.store.one("SELECT id FROM runs WHERE kind LIKE 'mediate:%'")['id']
         self.store.write("UPDATE runs SET status='failed' WHERE id=?", (run,))
         engine.recover_questions(self.store)
-        resume = engine.resume_question_agent
-        def checked_resume(*args, **kwargs):
+        def check_queued(*args, **kwargs):
             engine.recover_questions(self.store)
-            self.assertEqual(self.store.one('SELECT status FROM lead_questions')['status'], 'awaiting_user')
-            return resume(*args, **kwargs)
-        with patch.object(engine, 'resume_question_agent', side_effect=checked_resume), patch('agent_orchestrator.engine.subprocess.Popen') as popen:
+            self.assertEqual(self.store.one('SELECT status FROM lead_questions')['status'], 'queued')
+            return start(*args, **kwargs)
+        with patch.object(engine, 'start', side_effect=check_queued), patch('agent_orchestrator.engine.subprocess.Popen') as popen:
             popen.return_value.pid = 999999
             engine.answer_worker_decision(self.store, item['id'], 'Use the local approach')
         response = self.store.one('SELECT response_run,status FROM lead_questions')

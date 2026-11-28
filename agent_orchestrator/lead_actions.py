@@ -31,7 +31,7 @@ def _question(store, lead, operation, candidates, noun):
     return f"Choose the {noun} for this request (decision {number})."
 
 
-def execute(store, lead: dict, operation: dict, *, repair_item=None) -> str:
+def execute(store, lead: dict, operation: dict, *, repair_item=None, review_item=None) -> str:
     from . import engine, features
 
     if lead.get('role') != 'lead':
@@ -97,7 +97,10 @@ def execute(store, lead: dict, operation: dict, *, repair_item=None) -> str:
     assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task['id'],))
     integration = _integration_feature(store, task['id'])
     skill = integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
-    engine.review(store, task['id'], skill)
+    if review_item is None:
+        engine.review(store, task['id'], skill)
+    else:
+        engine.review(store, task['id'], skill, review_item=review_item)
     return f"Independent review started for {task['title']}."
 
 
