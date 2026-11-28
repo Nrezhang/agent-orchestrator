@@ -180,7 +180,12 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
             if review_item is not None:
                 require_task_action(store, chat["parent"], review_item, 'review')
             if repair_item is not None:
-                require_task_action(store, chat_id, repair_item, 'repair')
+                item = require_task_action(store, chat_id, repair_item, 'repair')
+                if item.get('failed_check'):
+                    check = store.one("SELECT * FROM checks WHERE id=?", (item['failed_check'],))
+                    if fingerprint(chat["cwd"]) != (check["revision"], check["fingerprint"]):
+                        raise ValueError("Run the check again against the current code before requesting this repair")
+                    prompt += f"\nFailed check (exit {check['exit_code']}): {check['command']}\n{check['output'][-12000:]}"
                 store.db.execute("UPDATE inbox SET closed=? WHERE id=?", (now, repair_item))
             if kind.startswith("mediate:"):
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount

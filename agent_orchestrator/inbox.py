@@ -8,12 +8,17 @@ REVIEW_NOTICES = """SELECT i.id, i.created, CASE WHEN c.role='reviewer' THEN c.p
     (i.question LIKE 'Automatic review could not start:%' OR (c.role='reviewer' AND
      (i.question LIKE 'Run failed:%' OR i.question LIKE 'Runner was interrupted.%' OR i.question LIKE 'Could not dispatch%')))"""
 
-PENDING_INBOX = f"""SELECT i.*, n.worker AS review_worker, EXISTS
+PENDING_INBOX = f"""SELECT i.*, n.worker AS review_worker,
+    EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='running') AS worker_running,
+    k.id AS failed_check, EXISTS
     (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>=n.created) AS reviewed_since,
     (EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='finished' AND r.started>i.created)
        OR EXISTS (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>i.created)) AS repair_superseded
     FROM inbox i JOIN chats c ON c.id=i.chat
     LEFT JOIN tasks t ON t.chat=CASE WHEN c.role='reviewer' THEN c.parent ELSE c.id END
+    LEFT JOIN checks k ON i.question LIKE 'Review required:%' AND k.exit_code!=0 AND k.ts>=i.created
+       AND k.id=(SELECT MAX(id) FROM checks WHERE task=t.id)
+       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='finished' AND r.started>i.created)
     LEFT JOIN ({REVIEW_NOTICES}) n ON n.id=i.id WHERE i.closed IS NULL"""
 
 
@@ -77,7 +82,9 @@ def activity_actions(item):
     if item['kind'] == 'decision':
         return ['answer']
     if item['kind'] == 'verification':
-        return ['check', 'review'] if item['task'] and item['task_status'] != 'verified' else []
+        if not item['task'] or item['task_status'] in ('verified', 'running') or item.get('worker_running'):
+            return []
+        return ['check', 'review', 'repair'] if item.get('failed_check') else ['check', 'review']
     if item.get('category') == 'delivery':
         return ['retry', 'dismiss']
     if item.get('review_worker'):
@@ -99,3 +106,4 @@ def require_task_action(store, worker, item_id, action):
     item = pending_item(store, store.chat(worker)['project'], item_id)
     if item['task_worker'] != worker or action not in activity_actions(item):
         raise ValueError('This action is no longer pending for the worker')
+    return item

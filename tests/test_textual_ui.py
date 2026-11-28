@@ -214,6 +214,51 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(editor.text, 'Edited after failure')
 
+    async def test_answer_reopened_between_polls_restores_text_and_failure_status(self):
+        import threading
+        from agent_orchestrator import commands, lead_chat
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        started, release = threading.Event(), threading.Event()
+
+        def deliver(root, chat, text, target):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError('Timed out waiting for editor')
+            store = Store(root)
+            try:
+                project, item, action = target
+                commands.activity(store, project, chat, item, action, text)
+                with store.db:
+                    lead_chat.fail_queued(store, store.one('SELECT * FROM lead_queue'), 'provider unavailable')
+                return 'Decision sent to the worker.'
+            finally:
+                store.close()
+
+        with patch('agent_orchestrator.textual_ui.background', side_effect=deliver):
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                selector = app.query_one('#agent-action', Select)
+                selector.value = ('answer', number)
+                await pilot.pause()
+                editor = app.query_one('#agent-composer', Composer)
+                for newer in ('', 'My newer edit'):
+                    started.clear()
+                    release.clear()
+                    editor.load_text('Saved reply')
+                    editor.focus()
+                    await pilot.press('enter')
+                    self.assertTrue(started.is_set())
+                    if newer:
+                        editor.load_text(newer)
+                    release.set()
+                    await app.workers.wait_for_complete()
+                    await app.refresh_state()
+                    self.assertEqual(selector.value, ('answer', number))
+                    self.assertEqual(editor.text, newer or 'Saved reply')
+                    self.assertIn('delivery failed', str(app.query_one('#agent-status').render()))
+
     async def test_resolved_answer_keeps_draft_until_user_chooses_an_action(self):
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
         app = OverseerApp(self.store, 'frontend')

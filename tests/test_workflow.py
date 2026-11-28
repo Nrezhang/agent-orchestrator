@@ -463,7 +463,7 @@ class Workflow(unittest.TestCase):
         inbox = self.store.one('SELECT * FROM inbox WHERE id=?', (item['inbox_id'],))
         self.assertEqual(inbox['chat'], self.lead['id'])
         self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (worker,)), [])
-        self.assertEqual(commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Use a local model."), 'Decision sent to the worker.')
+        self.assertEqual(commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Use a local model."), 'Answer submitted.')
         run = self.store.one('SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (worker,))
         self.assertIn('Use a local model.', run['prompt'])
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
@@ -616,6 +616,50 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=launch):
         self.assertEqual(self.store.task(task)['status'], 'verified')
         with self.assertRaises(ValueError):
             act('review')
+
+    def test_activity_check_rechecks_running_turn_after_fingerprinting(self):
+        task, worker = self.worker()
+        item = self.store.one("SELECT id FROM inbox WHERE chat=? AND closed IS NULL", (worker,))['id']
+        original = engine.fingerprint
+
+        def resume_worker(cwd):
+            result = original(cwd)
+            other = Store(self.store.root)
+            try:
+                other.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('resumed',?,'work','chat','running',0)", (worker,))
+            finally:
+                other.close()
+            return result
+
+        marker = self.root / 'unexpected'
+        try:
+            with patch.object(engine, 'fingerprint', side_effect=resume_worker), self.assertRaises(ValueError):
+                engine.operator_verify(self.store, task, [sys.executable, '-c', f"open({str(marker)!r}, 'w').close()"], check_item=item)
+            self.assertFalse(marker.exists())
+            self.assertFalse(self.store.rows("SELECT id FROM checks WHERE task=?", (task,)))
+        finally:
+            self.store.write("UPDATE runs SET status='finished' WHERE id='resumed'")
+
+    def test_activity_repairs_latest_failed_check_with_output(self):
+        from agent_orchestrator.inbox import activity_actions, pending_item
+        task, worker = self.worker()
+        number = self.store.one("SELECT id FROM inbox WHERE chat=? AND closed IS NULL", (worker,))['id']
+        def actions():
+            return activity_actions(pending_item(self.store, self.project['id'], number))
+
+        self.assertNotIn('repair', actions())
+        fail = [sys.executable, '-c', "print('Keyboard focus assertion failed'); raise SystemExit(3)"]
+        self.assertEqual(engine.operator_verify(self.store, task, fail, check_item=number), 3)
+        self.assertIn('repair', actions())
+        self.assertEqual(engine.verify(self.store, task, ['git', 'status', '--short']), 0)
+        self.assertNotIn('repair', actions())
+        engine.operator_verify(self.store, task, fail, check_item=number)
+        commands.activity(self.store, self.project['id'], worker, number, 'repair', 'Keep focus visible')
+        run = self.store.one("SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1", (worker,))
+        self.assertIn('Keep focus visible', run['prompt'])
+        self.assertIn('Failed check (exit 3)', run['prompt'])
+        self.assertTrue(run['prompt'].endswith('Keyboard focus assertion failed\n'))
+        self.assertEqual(self.wait(run['id'])['status'], 'finished')
 
     def test_activity_rechecks_verification_notice_before_launch(self):
         from agent_orchestrator import features, lead_actions

@@ -437,6 +437,16 @@ class OverseerApp(App):
             selector.set_options(options)
             selector.value = choice
             self.select_activity(choice)
+        key = self.activity_key
+        if key and key[2] == 'answer' and key not in self.activity_sending:
+            reopened = next((q for q in items if q['id'] == key[3] and q.get('answer')), None)
+            if reopened:
+                editor = self.query_one('#agent-composer', Composer)
+                saved = reopened['answer']
+                if self.activity_initial_text != saved and editor.text == self.activity_initial_text:
+                    editor.load_text(saved)
+                self.activity_initial_text = saved
+                self.activity_status[key] = 'Answer delivery failed. Edit or retry your saved answer.'
         self.render_activity_status()
 
     def select_activity(self, choice):
@@ -516,6 +526,8 @@ class OverseerApp(App):
             if key == self.activity_key and editor.text == original:
                 self.activity_initial_text = ''
                 editor.load_text('')
+            elif key == self.activity_key and action == 'answer':
+                self.activity_initial_text = original
             if self.drafts.get(key) == original:
                 self.drafts.pop(key)
         except Exception as exc:

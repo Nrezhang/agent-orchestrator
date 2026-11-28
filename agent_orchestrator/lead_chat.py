@@ -31,12 +31,12 @@ def submit(store, chat_id, prompt, kind='autoplan', retry_item=None, question=No
         store.message(question['lead'], 'you', answer)
     store.message(chat_id, 'desk', f'Message queued for {name}:\n' + prompt)
     started = pump(store)
-    if queued in started:
-        return 'Decision sent to the worker.' if question else 'Started ' + started[queued]
-    if store.rows('SELECT id FROM lead_queue WHERE id=?', (queued,)):
-        return f'Message saved. {name} will read it on the next eligible turn.'
     if question and store.one('SELECT status FROM lead_questions WHERE id=?', (question['id'],))['status'] == 'awaiting_user':
         raise ValueError('Could not deliver the answer. Your response is saved for retry.')
+    if queued in started:
+        return 'Answer submitted.' if question else 'Started ' + started[queued]
+    if store.rows('SELECT id FROM lead_queue WHERE id=?', (queued,)):
+        return f'Message saved. {name} will read it on the next eligible turn.'
     return 'Message recorded. See Activity or Inbox for its status.'
 
 
