@@ -18,7 +18,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import present
+from .inbox import activity_actions, present
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -162,7 +162,10 @@ class Composer(TextArea):
             await super()._on_key(event)
 
     def action_send(self):
-        self.post_message(self.Send())
+        if self.id == 'agent-composer':
+            self.app.send_activity()
+        else:
+            self.post_message(self.Send())
 
     def action_new_line(self):
         self.insert('\n')
@@ -224,6 +227,11 @@ class OverseerApp(App):
     .agent-card.attention { border: round $warning; }
     .agent-card.attention:focus { border: heavy $accent; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
+    #activity-body { height: 1fr; }
+    #agent-log { min-height: 5; }
+    #agent-composer { height: 3; }
+    #agent-detail { height: auto; }
+    #agent-controls { height: auto; }
     #back { width: 100%; }
     #questions { height: 1fr; }
     #usage { height: auto; max-height: 3; padding: 0 1; color: $text-muted; background: $panel; }
@@ -251,6 +259,10 @@ class OverseerApp(App):
         self.layout_size = None
         self.decision_id = 0
         self.decision_signature = None
+        self.activity_key = None
+        self.activity_signature = None
+        self.activity_status = {}
+        self.activity_sending = set()
 
     def compose(self) -> ComposeResult:
         yield Static('Overseer', id='heading', markup=False)
@@ -272,9 +284,17 @@ class OverseerApp(App):
                     with TabPane('Agents', id='agents'):
                         yield VerticalScroll(id='cards')
                     with TabPane('Activity', id='activity'):
-                        yield Button('← All agents', id='back')
-                        yield Static('Select an agent', id='agent-name', markup=False)
-                        yield ConversationLog(id='agent-log', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
+                        with VerticalScroll(id='activity-body'):
+                            yield Button('← All agents', id='back')
+                            yield Static('Select an agent', id='agent-name', markup=False)
+                            yield ConversationLog(id='agent-log', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
+                            with Vertical(id='agent-controls'):
+                                yield Select([('New direction', ('direction', None))], allow_blank=False, id='agent-action')
+                                yield Static('', id='agent-detail', markup=False)
+                                yield Select([], prompt='Choose an answer or type your own', id='agent-option')
+                                yield Composer(id='agent-composer', soft_wrap=True, tab_behavior='focus')
+                                yield Button('Send direction', id='agent-send')
+                                yield Static('', id='agent-status', markup=False)
                     with TabPane('Inbox', id='questions-pane'):
                         yield ConversationLog(id='questions', wrap=True, min_width=1, markup=False, highlight=False)
         yield Static('Loading usage…', id='usage', markup=False)
@@ -321,6 +341,7 @@ class OverseerApp(App):
                 self.decision_id = 0
                 composer.load_text(self.drafts.get(self.lead_id, ''))
             self.update_decisions()
+            self.update_activity()
             queued = next((q['count'] for q in state['queued'] if q['chat'] == self.lead_id), 0)
             self.query_one('#compose-help', Static).update(f'{queued} messages queued · Enter sends' if queued else 'Enter sends · Shift-Enter new line')
             heading = f"Overseer  /  {lead['project_name']}    {sum(c['status'] == 'running' for c in state['chats'])} working"
@@ -391,6 +412,109 @@ class OverseerApp(App):
         if isinstance(event.value, str) and self.decision_id:
             self.query_one('#composer', Composer).load_text(event.value)
             self.query_one('#composer').focus()
+
+    def update_activity(self):
+        chat = next(c for c in self.state['chats'] if c['id'] == self.selected)
+        controls = self.query_one('#agent-controls')
+        controls.display = chat['role'] in ('worker', 'reviewer')
+        if not controls.display:
+            return
+        items = [q for q in self.state['questions'] if q['recipient'] == chat['id'] and q['project'] == chat['project']]
+        signature = (chat['id'], items)
+        if signature != self.activity_signature:
+            self.activity_signature = signature
+            options = [('New direction', ('direction', None))]
+            for item in items:
+                options.extend((f"{action.capitalize()} #{item['id']} · {clean(item['summary'])[:64]}", (action, item['id']))
+                               for action in activity_actions(item))
+            selector = self.query_one('#agent-action', Select)
+            choice = self.activity_key[2:] if self.activity_key and self.activity_key[:2] == (chat['project'], chat['id']) else options[0][1]
+            if choice not in [value for _, value in options]:
+                if self.query_one('#agent-composer', Composer).text:
+                    options.append((f"Resolved item #{choice[1]}", choice))
+                else:
+                    choice = options[0][1]
+            selector.set_options(options)
+            selector.value = choice
+            self.select_activity(choice)
+        self.render_activity_status()
+
+    def select_activity(self, choice):
+        action, number = choice
+        key = (self.state['lead']['project'], self.state['selected'], action, number)
+        editor = self.query_one('#agent-composer', Composer)
+        item = next((q for q in self.activity_signature[1] if q['id'] == number), None)
+        if self.activity_key != key:
+            if self.activity_key:
+                self.drafts[self.activity_key] = editor.text
+            self.activity_key = key
+            original = item['options'][0]['value'] if action == 'retry' and item and item['options'] else ''
+            editor.load_text(self.drafts.get(key, original))
+        detail = self.query_one('#agent-detail', Static)
+        detail.update(clean(item['detail']) if item else 'This item has been resolved.' if number else '')
+        options = self.query_one('#agent-option', Select)
+        options.set_options([(clean(o['label']), o['value']) for o in item['options']] if item and action == 'answer' else [])
+        options.display = bool(item and action == 'answer' and item['options'])
+        editor.display = action in ('direction', 'answer', 'repair', 'retry')
+        editor.border_title = {'direction': 'New direction', 'answer': 'Your answer', 'repair': 'Repair instructions', 'retry': 'Retry message'}.get(action, '')
+        self.query_one('#agent-send', Button).label = {'direction': 'Send direction', 'answer': 'Send answer'}.get(action, action.capitalize())
+        self.render_activity_status()
+
+    def render_activity_status(self):
+        key = self.activity_key
+        if key is None:
+            return
+        queued = next((q['count'] for q in self.state['queued'] if q['chat'] == key[1]), 0)
+        self.query_one('#agent-status', Static).update(self.activity_status.get(key, '') + (f' · {queued} queued' if queued else ''))
+        self.query_one('#agent-send', Button).disabled = key in self.activity_sending or bool(
+            key[3] and not any(q['id'] == key[3] for q in self.activity_signature[1]))
+
+    @on(Select.Changed, '#agent-action')
+    def activity_selected(self, event):
+        if isinstance(event.value, tuple) and event.value == event.select.value and self.activity_signature:
+            self.select_activity(event.value)
+
+    @on(Select.Changed, '#agent-option')
+    def activity_option_selected(self, event):
+        if isinstance(event.value, str) and event.value == event.select.value and event.select.display:
+            editor = self.query_one('#agent-composer', Composer)
+            editor.load_text(event.value)
+            editor.focus()
+
+    @on(Button.Pressed, '#agent-send')
+    def send_activity(self):
+        key = self.activity_key
+        if not key or key[1] != self.selected or self.query_one('#agent-send', Button).disabled:
+            return
+        editor = self.query_one('#agent-composer', Composer)
+        if self.demo:
+            self.activity_status[key] = 'Preview only. Open a project to send messages.'
+            self.render_activity_status()
+            return
+        if key[2] in ('answer', 'direction', 'retry') and not editor.text.strip():
+            editor.focus()
+            return
+        self.activity_sending.add(key)
+        self.activity_status[key] = 'Sending…'
+        self.render_activity_status()
+        self.run_worker(self.deliver_activity(key, editor.text), exit_on_error=False)
+
+    async def deliver_activity(self, key, original):
+        project, chat, action, number = key
+        editor = self.query_one('#agent-composer', Composer)
+        try:
+            result = await asyncio.to_thread(background, self.root, chat, original, (project, number, action))
+            self.activity_status[key] = 'Message saved.' if result.startswith('Message saved.') else result
+            if key == self.activity_key and editor.text == original:
+                editor.load_text('')
+            if self.drafts.get(key) == original:
+                self.drafts.pop(key)
+        except Exception as exc:
+            self.activity_status[key] = 'Could not send: ' + str(exc)
+        finally:
+            self.activity_sending.discard(key)
+            self.render_activity_status()
+            await self.refresh_state()
 
     def render_conversations(self):
         if not self.state or not self.query('#chat'):

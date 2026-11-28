@@ -135,6 +135,10 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
+class BusyTurn(ValueError):
+    """The target can accept this message on a later turn."""
+
+
 def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
@@ -160,11 +164,11 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 busy = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
                     WHERE t.chat=? AND f.status IN ('integrating','publishing')""", (worker,))
                 if busy:
-                    raise ValueError("Wait for feature integration or publication to finish")
+                    raise BusyTurn("Wait for feature integration or publication to finish")
                 if worker and store.rows("""SELECT r.id FROM runs r JOIN chats c ON c.id=r.chat
                         WHERE r.status='running' AND c.id!=? AND (c.id=? OR c.parent=?)""",
                         (chat_id, worker, worker)):
-                    raise ValueError("Wait for the active worker or reviewer of this task")
+                    raise BusyTurn("Wait for the active worker or reviewer of this task")
             if kind.startswith("mediate:"):
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
@@ -180,27 +184,32 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
             store.db.execute("UPDATE chats SET status='running',skill_path=?,updated=? WHERE id=?",
                              (str(path), now, chat_id))
             if chat["role"] == "worker":
+                if queued_id is not None:
+                    store.db.execute("UPDATE automatic_reviews SET attempted=0 WHERE task IN (SELECT id FROM tasks WHERE chat=?)", (chat_id,))
                 store.db.execute("UPDATE tasks SET status='running',updated=? WHERE chat=?", (now, chat_id))
     except sqlite3.IntegrityError as exc:
-        raise ValueError("This chat already has a running turn") from exc
+        raise BusyTurn("This chat already has a running turn") from exc
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
                   "Considering a worker question…" if kind.startswith("mediate:") else prompt)
     logs = store.root / "logs"
-    logs.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["AGENT_ORCHESTRATOR_HOME"] = str(store.root.resolve())
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     try:
+        logs.mkdir(exist_ok=True)
         with (logs / f"{run}.log").open("w") as log:
             proc = subprocess.Popen([sys.executable, "-m", "agent_orchestrator", "_run", run],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     start_new_session=True, env=env)
         store.write("UPDATE runs SET pid=? WHERE id=?", (proc.pid, run))
         threading.Thread(target=proc.wait, daemon=True).start()
-    except OSError:
+    except OSError as exc:
         store.write("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
         store.write("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
         store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+        if queued_id is not None:
+            from . import lead_chat
+            lead_chat.delivery_failure(store, chat_id, prompt, exc)
         if question_id:
             recover_questions(store)
         raise
@@ -772,11 +781,14 @@ def queue_question(store: Store, chat: dict, question: str) -> None:
 
 def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer: str | None = None) -> str:
     source = store.chat(item["worker"])
-    kind = "chat"
-    if source["role"] == "reviewer":
-        task = store.one("SELECT id FROM tasks WHERE chat=?", (source["parent"],))
-        kind = "review:" + task["id"]
-    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
+    return start(store, source["id"], prompt, agent_turn_kind(store, source), question_id=item["id"], decision_answer=decision_answer)
+
+
+def agent_turn_kind(store, chat):
+    if chat["role"] == "reviewer":
+        task = store.one("SELECT id FROM tasks WHERE chat=? AND project=?", (chat["parent"], chat["project"]))
+        return "review:" + task["id"]
+    return "chat"
 
 
 def recover_questions(store: Store) -> None:

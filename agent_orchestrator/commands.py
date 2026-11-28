@@ -4,9 +4,9 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features, planning
+from . import engine, skills, lead_actions, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import choices
+from .inbox import activity_actions, choices, present
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -161,7 +161,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
         if splits:
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
+        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],))
         if decisions:
             return engine.answer_worker_decision(store, decisions[0]["id"], answer)
         target = store.chat(item["chat"])
@@ -172,7 +172,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
             result = lead_chat.submit(store, item['chat'], prompt, kind)
         else:
-            result = engine.start(store, item["chat"], answer, kind)
+            result = engine.start(store, item["chat"], answer, engine.agent_turn_kind(store, target))
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":
@@ -187,3 +187,30 @@ def owned_task(store: Store, chat: dict, id_: str) -> dict:
     if task["project"] != chat["project"]:
         raise ValueError("That task belongs to a different project")
     return task
+
+
+def activity(store, project, chat_id, item_id, action, text):
+    chat = store.one("SELECT * FROM chats WHERE project=? AND id=? AND role IN ('worker','reviewer')",
+                     (project, chat_id))
+    if item_id is None and action == 'direction':
+        return lead_chat.submit(store, chat_id, text)
+    item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND c.project=? AND i.closed IS NULL",
+                     (item_id, project))
+    questions = store.rows("SELECT * FROM lead_questions WHERE inbox_id=?", (item_id,))
+    entry = present([item], store.chats(project), store.tasks(project), questions)[0]
+    if entry['recipient'] != chat_id or action not in activity_actions(entry):
+        raise ValueError('This action is no longer available for the selected agent')
+    if action == 'answer':
+        return execute(store, chat_id, f'/answer {item_id} {text}')
+    if action == 'dismiss':
+        return execute(store, chat_id, f'/dismiss {item_id}')
+    if action == 'retry':
+        return lead_chat.submit(store, chat_id, text, retry_item=item_id)
+    lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat['project'],))
+    operation = {'action': action, 'task': entry['task']}
+    if action == 'repair':
+        operation['instructions'] = text.strip() or entry['detail']
+    result = lead_actions.execute(store, lead, operation)
+    if action == 'check':
+        engine.pump(store)
+    return result

@@ -90,6 +90,20 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(start.call_count, 2)
         self.assertIn('Bad request', self.store.rows("SELECT * FROM inbox WHERE question LIKE 'Run failed:%'")[0]['question'])
 
+    def test_failed_worker_queue_keeps_retry_text_and_rejects_duplicate_retry(self):
+        text = 'Retry this exact direction'
+        with patch('agent_orchestrator.engine.skills.resolve', side_effect=ValueError('missing skill')):
+            commands.activity(self.store, 'p-demo', 'design', None, 'direction', text)
+        failure = self.store.one("SELECT * FROM inbox WHERE category='delivery' AND chat='design'")
+        from agent_orchestrator.inbox import choices
+        self.assertEqual(choices(failure)[0]['value'], text)
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','design','','chat','running',0)")
+        result = commands.activity(self.store, 'p-demo', 'design', failure['id'], 'retry', text)
+        self.assertIn('saved', result)
+        with self.assertRaises(ValueError):
+            commands.activity(self.store, 'p-demo', 'design', failure['id'], 'retry', text)
+        self.assertEqual(self.store.rows("SELECT prompt FROM lead_queue WHERE chat='design'"), [{'prompt': text}])
+
     def test_feature_check_configuration_does_not_run_a_command(self):
         from agent_orchestrator import features
         with patch('agent_orchestrator.engine.verify') as verify:

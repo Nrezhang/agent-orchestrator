@@ -469,6 +469,78 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
 
+    def test_busy_activity_direction_resumes_once_after_reopen(self):
+        task, worker = self.worker()
+        self.store.write("UPDATE chats SET thread='worker-thread' WHERE id=?", (worker,))
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy',?,'old','chat','running',0)", (worker,))
+        text = 'Apply only to the selected worker'
+        result = commands.activity(self.store, self.project['id'], worker, None, 'direction', text)
+        self.assertIn('saved', result)
+        self.store.close()
+        self.store = Store()
+        other = self.root / 'other project'
+        other.mkdir()
+        project = engine.project(self.store, other)
+        with self.assertRaises(ValueError):
+            commands.activity(self.store, project['id'], worker, None, 'direction', text)
+        self.store.write("UPDATE runs SET status='finished' WHERE id='busy'")
+        engine.recover(self.store)
+        engine.pump(self.store)
+        runs = self.store.rows("SELECT * FROM runs WHERE prompt=?", (text,))
+        self.assertEqual([r['chat'] for r in runs], [worker])
+        self.assertEqual(self.wait(runs[0]['id'])['status'], 'finished')
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertIn('worker-thread', trace['argv'])
+        self.assertIn('Follow implementation instructions.', trace['prompt'])
+        self.assertEqual(self.store.rows("SELECT * FROM lead_queue"), [])
+
+    def test_activity_reviewer_answer_resumes_original_read_only_review(self):
+        task, worker = self.worker()
+        script = STUB.replace('elif "independent reviewer" in prompt:', '\n'.join([
+            'elif "engineering lead handling a worker question" in prompt:',
+            '    final = json.dumps({"question":"Use the original criteria?"})',
+            'elif "independent reviewer" in prompt and "User decision for:" not in prompt:',
+            '    final = json.dumps({"question":"Which criteria?"})',
+            'elif "independent reviewer" in prompt:',
+        ]))
+        (self.root / 'bin/codex').write_text(script)
+        first = engine.review(self.store, task, 'verification-before-completion')
+        reviewer = self.wait(first)['chat']
+        question = self.wait_question('awaiting_user')
+        number = question['inbox_id']
+
+        def answer(chat):
+            commands.activity(self.store, self.project['id'], chat, number, 'answer', 'Yes')
+        with self.assertRaises(ValueError):
+            answer(worker)
+        answer(reviewer)
+        with self.assertRaises(ValueError):
+            answer(reviewer)
+        run = self.store.one("SELECT * FROM runs WHERE id=(SELECT response_run FROM lead_questions WHERE id=?)", (question['id'],))
+        self.assertEqual((run['kind'], run['chat']), ('review:' + task, reviewer))
+        self.assertEqual(self.wait(run['id'])['status'], 'finished')
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertIn('sandbox_mode="read-only"', trace['argv'])
+        self.assertIn('Follow verification-before-completion instructions.', trace['prompt'])
+        self.assertEqual(self.store.one("SELECT verdict FROM reviews WHERE task=? AND chat=?", (task, reviewer))['verdict'], 'pass')
+
+    def test_activity_blocker_requires_pending_owned_item(self):
+        task, worker = self.worker()
+        number = self.store.one("SELECT id FROM inbox WHERE chat=? AND closed IS NULL", (worker,))['id']
+        commands.execute(self.store, self.lead['id'], '/feature-check git status --short')
+        def act(action):
+            return commands.activity(self.store, self.project['id'], worker, number, action, '')
+        with self.assertRaises(ValueError):
+            act('dismiss')
+        self.assertIn('passed', act('check'))
+        self.assertEqual(self.store.task(task)['status'], 'needs_review')
+        act('review')
+        review = self.store.one("SELECT id FROM runs WHERE kind=?", ('review:' + task,))
+        self.assertEqual(self.wait(review['id'])['status'], 'finished')
+        self.assertEqual(self.store.task(task)['status'], 'verified')
+        with self.assertRaises(ValueError):
+            act('review')
+
     def test_question_recursion_budget_escalates_instead_of_looping(self):
         task, worker = self.worker()
         for i in range(engine.MAX_QUESTION_ROUNDS):

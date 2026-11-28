@@ -24,8 +24,9 @@ def present(items, chats, tasks, questions):
     for item in items:
         chat = by_chat.get(item['chat'], {})
         decision = decisions.get(item['id'])
-        worker = decision['worker'] if decision else chat.get('parent') if chat.get('role') == 'reviewer' else chat.get('id')
-        task = by_worker.get(worker, {})
+        recipient = decision['worker'] if decision else item['chat']
+        source = by_chat.get(recipient, {})
+        task = by_worker.get(source.get('parent') if source.get('role') == 'reviewer' else recipient, {})
         text = item['question']
         kind, title = 'notice', 'Message from ' + chat.get('name', 'agent')
         summary = text
@@ -52,7 +53,23 @@ def present(items, chats, tasks, questions):
             command = f"/answer {item['id']} RETRY INSTRUCTIONS"
             if text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
-        result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
+        result.append(dict(item, recipient=recipient, source_role=source.get('role'), kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
                            action=action, command=command, task=task.get('id'), options=choices(item)))
     return result
+
+
+def activity_actions(item):
+    if item['kind'] == 'decision':
+        return ['answer']
+    if item['kind'] == 'verification':
+        return ['check', 'review'] if item['task'] else []
+    if item.get('category') == 'delivery':
+        return ['retry', 'dismiss']
+    if item['task'] and item['detail'].startswith('Automatic review could not start:'):
+        return ['review', 'dismiss']
+    if item['task'] and item['kind'] == 'error' and item.get('source_role') == 'reviewer':
+        return ['review', 'dismiss']
+    if item['task'] and item['kind'] in ('review', 'error'):
+        return ['repair', 'dismiss']
+    return ['dismiss']

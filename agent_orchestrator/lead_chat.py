@@ -5,19 +5,27 @@ import time
 from . import engine
 
 
-def submit(store, chat_id, prompt, kind='autoplan'):
+def submit(store, chat_id, prompt, kind='autoplan', retry_item=None):
     if not prompt.strip():
         raise ValueError('A message is required')
-    if store.chat(chat_id)['role'] != 'lead':
-        return 'Started ' + engine.start(store, chat_id, prompt, kind)
-    queued = store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', (chat_id, prompt, kind))
-    store.message(chat_id, 'desk', 'Message queued for Lead:\n' + prompt)
+    chat = store.chat(chat_id)
+    if chat['role'] != 'lead':
+        kind = engine.agent_turn_kind(store, chat)
+    name = chat['name']
+    with store.db:
+        if retry_item is not None:
+            closed = store.db.execute("UPDATE inbox SET closed=? WHERE id=? AND chat=? AND category='delivery' AND closed IS NULL",
+                                      (time.time(), retry_item, chat_id)).rowcount
+            if not closed:
+                raise ValueError('This delivery was already handled')
+        queued = store.db.execute('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', (chat_id, prompt, kind)).lastrowid
+    store.message(chat_id, 'desk', f'Message queued for {name}:\n' + prompt)
     started = pump(store)
     if queued in started:
         return 'Started ' + started[queued]
     if store.rows('SELECT id FROM lead_queue WHERE id=?', (queued,)):
-        return 'Message saved. Lead will read it after the current turn.'
-    return 'Message recorded. See Lead updates or the inbox for its status.'
+        return f'Message saved. {name} will read it on the next eligible turn.'
+    return 'Message recorded. See Activity or Inbox for its status.'
 
 
 def pump(store):
@@ -30,16 +38,24 @@ def pump(store):
         for item in pending:
             try:
                 started[item['id']] = engine.start(store, item['chat'], item['prompt'], item['kind'], queued_id=item['id'])
+            except engine.BusyTurn:
+                continue
             except (ValueError, OSError) as exc:
-                if 'already has a running turn' in str(exc) or 'already consumed' in str(exc):
+                if 'already consumed' in str(exc):
                     continue
-                # The original prompt stays in history for deliberate retry.
-                store.write('DELETE FROM lead_queue WHERE id=?', (item['id'],))
-                store.question(item['chat'], 'Run failed: queued message could not start: ' + str(exc) + '\nMessage: ' + item['prompt'])
+                with store.db:
+                    removed = store.db.execute('DELETE FROM lead_queue WHERE id=?', (item['id'],)).rowcount
+                    if removed:
+                        delivery_failure(store, item['chat'], item['prompt'], exc)
                 failed = True
         if not failed:
             break
     return started
+
+
+def delivery_failure(store, chat, prompt, error):
+    store.question(chat, f'Run failed: queued message could not start: {error}\nMessage: {prompt}',
+                   category='delivery', options=[{'label': 'Original message', 'value': prompt}])
 
 
 def clear(store, chat_id, reset=False):
