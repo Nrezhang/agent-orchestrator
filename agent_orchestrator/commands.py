@@ -4,9 +4,9 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_actions, lead_chat, features, planning
-from .store import Store, dumps
-from .inbox import activity_actions, pending_item, option_value, question_preview, route_project_reply
+from . import attachments, engine, skills, lead_chat, features, planning, lead_actions
+from .store import Store, dumps, pr_url
+from .inbox import choices, route_project_reply, question_preview
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -23,7 +23,7 @@ HELP = """Describe work in the lead chat, or use:
 /feature-retry FEATURE_ID  retry integration/publication after resolving a blocker
 /dispatch TASK_ID          start a worker in a separate Git worktree
 /dispatch all              dispatch all planned independent tasks
-/review TASK_ID [SKILL]     independent QA review (default verification-before-completion)
+/review TASK_ID [SKILL]     independent QA review using the assigned skill unless overridden
 /verify TASK_ID COMMAND    run an explicit check in the worker's worktree
 /link TASK_ID PR_URL       attach a pull request to a task
 /inbox                     show questions, failed runs and pending reviews
@@ -31,33 +31,40 @@ HELP = """Describe work in the lead chat, or use:
 /dismiss NUMBER            dismiss a stale informational inbox item
 /report                    ask the lead to assess ledger progress and blockers
 /usage                     tokens, estimated cost, runtime and inbox waiting
+/retry QUEUE_NUMBER        retry a failed message in this Lead chat
 /recover                   mark dead runners as interrupted
 /clear                     clear the Lead view; keep its context and history
 /reset                     start fresh Lead context when idle; keep history/tasks
 /help                      show this guide
 /quit                      close the console; background runs continue
 
-Tab switches Lead chat / agents. Ctrl-N/P selects agents. Ctrl-O toggles overview/chat.
-Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. Ctrl-Q exits. /quit also exits.
+Tab moves focus. Enter opens a focused agent card. Escape returns to the cards.
+Both panes show full replies. Ctrl-R toggles additional activity details.
+Page Up/Down scrolls the focused pane. Enter in the editor sends to Lead. Ctrl-Q exits.
 """
 
 
-def execute(store: Store, chat_id: str, line: str) -> str:
+def execute(store: Store, chat_id: str, line: str, images=(), *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
-        if chat['role'] == 'lead':
-            number, matches = route_project_reply(store.db, project['id'], line)
+        if chat['role'] == 'lead' and line.strip() and not images:
+            number, candidates = route_project_reply(store.db, project['id'], line)
             if number is not None:
-                return answer_item(store, chat, number, line)
-            if matches:
-                return "Which question is this for?\n" + "\n".join(
-                    f"#{q['id']} {question_preview(q)} (/answer {q['id']} TEXT)" for q in matches
-                ) + "\nNew message to Lead: /run TEXT"
-        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
+                return execute(store, chat_id, f'/answer {number} {line}')
+            if candidates:
+                destinations = '\n'.join(f"/answer {item['id']} {line} — {question_preview(item)}" for item in candidates)
+                raise ValueError('Choose the question to answer with the decision selector or one of these commands.\n' + destinations)
+        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat", images)
     cmd, _, tail = line.partition(" ")
+    if images and cmd not in ("/plan", "/run", "/report", "/answer"):
+        raise ValueError("Remove the images before running this command")
+    if cmd == "/retry":
+        if not tail.strip().isdigit():
+            raise ValueError("Usage: /retry QUEUE_NUMBER")
+        return lead_chat.retry(store, chat_id, int(tail))
     if cmd == "/help":
         return HELP
     if cmd in ('/clear', '/reset'):
@@ -85,7 +92,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
         prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))
         kind = {"/plan": "plan", "/run": "autoplan", "/report": "chat"}[cmd]
-        return lead_chat.submit(store, lead["id"], prompt, kind)
+        return lead_chat.submit(store, lead["id"], prompt, kind, images)
     if cmd == "/task":
         skill, _, title = tail.partition(" ")
         if not title.strip():
@@ -109,7 +116,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         return '\n\n'.join(lines) or 'No features yet. Tell the Lead what you want to build.'
     if cmd == '/feature-check':
         argv = shlex.split(tail)
-        features.configure_check(store, project['id'], argv)
+        features.configure_check(store, project['id'], argv, configuration_ids=configuration_ids)
         return 'Feature check configured; it has not been run: ' + shlex.join(argv)
     if cmd == '/feature-retry':
         item = store.one('SELECT id FROM features WHERE id=? AND project=?', (tail.strip(), project['id']))
@@ -124,21 +131,22 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if len(args) not in (1, 2):
             raise ValueError("Usage: /review TASK_ID [QA_SKILL]")
         owned_task(store, chat, args[0])
-        return "Review started: " + engine.review(store, args[0], args[1] if len(args) == 2 else "verification-before-completion")
+        skill = args[1] if len(args) == 2 else lead_actions.review_skill(store, args[0])
+        return "Review started: " + engine.review(store, args[0], skill, inbox_id=inbox_id, inbox_revision=inbox_revision)
     if cmd == "/verify":
         args = shlex.split(tail)
         if len(args) < 2:
             raise ValueError("Usage: /verify TASK_ID COMMAND [ARGS]")
         owned_task(store, chat, args[0])
-        rc = engine.operator_verify(store, args[0], args[1:])
+        rc = engine.operator_verify(store, args[0], args[1:], inbox_id=inbox_id, inbox_revision=inbox_revision)
         engine.pump(store)
         return f"Check recorded: exit {rc}. /review TASK_ID adds independent review."
     if cmd == "/link":
         args = shlex.split(tail)
-        if len(args) != 2 or not args[1].startswith("https://"):
+        if len(args) != 2 or not args[1].lower().startswith("https://"):
             raise ValueError("Usage: /link TASK_ID https://HOST/OWNER/REPO/pull/NUMBER")
         owned_task(store, chat, args[0])
-        store.write("UPDATE tasks SET pr=?,updated=? WHERE id=?", (args[1], time.time(), args[0]))
+        store.write("UPDATE tasks SET pr=?,updated=? WHERE id=?", (pr_url(args[1]) or args[1], time.time(), args[0]))
         return "Pull request linked"
     if cmd == "/inbox":
         return dumps(store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
@@ -146,56 +154,61 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     if cmd == "/dismiss":
         if not tail.strip().isdigit():
             raise ValueError("Usage: /dismiss INBOX_NUMBER")
-        item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
-        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
-            raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
-        store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
+        number = int(tail.strip())
+        if configuration_ids is not None:
+            with features.locked_check_settings(store, project['id'], configuration_ids) as settings:
+                if number != configuration_ids[0] or not features.valid_check(settings.get(project['id'])):
+                    raise ValueError('This item changed. Return to Inbox for current actions.')
+                for member in configuration_ids:
+                    dismiss_notice(store, project['id'], member)
+            return "Configuration notices dismissed."
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            dismiss_notice(store, project['id'], number)
         return "Inbox item dismissed."
     if cmd == "/answer":
         number, _, answer = tail.partition(" ")
-        if not number.isdigit() or not answer.strip():
+        if not number.isdigit() or not (answer.strip() or images):
             raise ValueError("Usage: /answer NUMBER ANSWER")
-        return answer_item(store, chat, int(number), answer)
+        item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
+        if store.chat(item["chat"])["project"] != chat["project"]:
+            raise ValueError("That inbox item belongs to a different project")
+        if item.get('retry_queue') is not None:
+            raise ValueError(f"Did you mean /retry {item['retry_queue']} to resend the saved reply to its original recipient?")
+        if item["question"].startswith("Review required:"):
+            raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
+        options = choices(item)
+        if answer.strip().isdigit() and 1 <= int(answer.strip()) <= len(options):
+            answer = options[int(answer.strip()) - 1]['value']
+        else:
+            answer = next((option['value'] for option in options if option['label'] == answer.strip()), answer)
+        splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
+            JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
+        if splits:
+            if images:
+                raise ValueError("Remove the images before choosing a feature split")
+            return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
+        decisions = store.rows("SELECT id,status,lead FROM lead_questions WHERE inbox_id=?", (item["id"],))
+        if decisions:
+            if decisions[0]['status'] != 'awaiting_user' or decisions[0]['lead'] != chat_id:
+                raise ValueError('Check the original decision in the Lead chat before replying.')
+            with attachments.stage(store, images) as refs:
+                return engine.answer_worker_decision(store, decisions[0]["id"], answer, refs)
+        target = store.chat(item["chat"])
+        kind = "chat"
+        if target["role"] == "lead":
+            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
+            kind = previous[0]["kind"] if previous else "autoplan"
+            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
+            result = lead_chat.submit(store, item['chat'], prompt, kind, images, item['id'], answer)
+            return 'Answer delivered: ' + result
+        result = lead_chat.submit(store, item["chat"], answer, kind, images, item["id"], answer, origin_chat=chat_id)
+        return "Answer delivered: " + result
     if cmd == "/usage":
         return dumps(store.snapshot()["usage"])
     if cmd == "/recover":
         return f"Recovered {engine.recover(store)} interrupted runners"
     raise ValueError(f"Unknown command: {cmd}. Type /help")
-
-
-def answer_item(store, chat, number, answer, *, literal=False):
-    items = store.rows("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (number,))
-    if not items:
-        raise ValueError(f"Inbox item #{number} is no longer open")
-    item = items[0]
-    if store.chat(item["chat"])["project"] != chat["project"]:
-        raise ValueError("That inbox item belongs to a different project")
-    if item["question"].startswith("Review required:"):
-        raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
-    if not answer.strip():
-        raise ValueError("An answer is required")
-    resolved = None if literal else option_value(item, answer)
-    if resolved is not None:
-        answer = resolved
-    splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
-        JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
-    if splits:
-        result = planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-    elif decisions := store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
-        result = engine.answer_worker_decision(store, decisions[0]["id"], answer, number)
-    else:
-        target = store.chat(item["chat"])
-        kind = "chat"
-        if target["role"] == "lead":
-            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND started<=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"], item['created']))
-            kind = previous[0]["kind"] if previous else "autoplan"
-            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind, decision=(number, answer))
-        else:
-            result = engine.start(store, item["chat"], answer, engine.agent_turn_kind(store, target), inbox_id=number)
-        result = "Answer delivered: " + result
-    store.message(chat["id"], "desk", f"Answered #{number}: {item['question']}\nRecorded answer: {answer}\n{result}")
-    return result
 
 
 def owned_task(store: Store, chat: dict, id_: str) -> dict:
@@ -205,25 +218,8 @@ def owned_task(store: Store, chat: dict, id_: str) -> dict:
     return task
 
 
-def activity(store, project, chat_id, item_id, action, text):
-    chat = store.one("SELECT * FROM chats WHERE project=? AND id=? AND role IN ('worker','reviewer')",
-                     (project, chat_id))
-    if item_id is None and action == 'direction':
-        return lead_chat.submit(store, chat_id, text)
-    entry = pending_item(store, project, item_id)
-    if entry['recipient'] != chat_id or action not in activity_actions(entry):
-        raise ValueError('This action is no longer available for the selected agent')
-    if action == 'answer':
-        return answer_item(store, chat, item_id, text, literal=True)
-    if action == 'dismiss':
-        return execute(store, chat_id, f'/dismiss {item_id}')
-    if action == 'retry':
-        return lead_chat.submit(store, chat_id, text, retry_item=item_id)
-    lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat['project'],))
-    operation = {'action': action, 'task': entry['task']}
-    if action == 'repair':
-        operation['instructions'] = text.strip() or entry['detail']
-    result = lead_actions.execute(store, lead, operation, item_id=item_id)
-    if action == 'check':
-        engine.pump(store)
-    return result
+def dismiss_notice(store, project_id, number):
+    item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (number, project_id))
+    if item.get("answer_queue") is not None or item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
+        raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
+    store.db.execute("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))

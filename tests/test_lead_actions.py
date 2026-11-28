@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import engine, features, lead_actions
+from agent_orchestrator import commands, engine, features, lead_actions
 from agent_orchestrator.store import Store
 
 
@@ -72,10 +72,17 @@ class LeadActions(unittest.TestCase):
         (self.store.root / 'checks.json').write_text(json.dumps({'p': ['python3', '-m', 'unittest']}))
         with patch.object(engine, 'verify', return_value=0) as verify:
             self.assertIn('passed', lead_actions.execute(self.store, self.lead, {'action': 'check', 'task': 't-one'}))
-        verify.assert_called_once_with(self.store, 't-one', ['python3', '-m', 'unittest'], check_item=None)
+        verify.assert_called_once_with(self.store, 't-one', ['python3', '-m', 'unittest'], inbox_id=None, inbox_revision=None)
         with patch.object(engine, 'review') as review:
             lead_actions.execute(self.store, self.lead, {'action': 'review', 'task': 't-one'})
         review.assert_called_once_with(self.store, 't-one', 'qa')
+
+    def test_manually_dispatched_member_uses_feature_review_skill(self):
+        self.store.write("DELETE FROM automatic_reviews WHERE task='t-one'")
+        self.store.write("UPDATE features SET review_skill='find-bugs' WHERE id='f-one'")
+        with patch.object(engine, 'review', return_value='review-run') as review:
+            commands.execute(self.store, 'lead', '/review t-one')
+        review.assert_called_once_with(self.store, 't-one', 'find-bugs', inbox_id=None, inbox_revision=None)
 
     def test_automatic_repairs_are_bounded_and_do_not_repeat_same_completion(self):
         with patch.object(engine, 'start', return_value='r-repair') as start:
@@ -174,6 +181,22 @@ class LeadActions(unittest.TestCase):
         with patch.object(engine, 'start') as start, self.assertRaisesRegex(ValueError, 'Wait for feature'):
             lead_actions.execute(self.store, self.lead, {'action':'repair','task':'t-one'})
         start.assert_not_called()
+
+    def test_task_id_repair_respects_member_and_integration_pr_closure(self):
+        url = 'https://github.com/fixture/repo/pull/7'
+        with patch.object(engine, 'start') as start:
+            for integration, state, status in [(None, 'CLOSED', 'closed'), ('t-one', 'MERGED', 'building')]:
+                with self.subTest(integration=integration):
+                    self.store.write("UPDATE tasks SET feature=? WHERE id='t-one'", (None if integration else 'f-one',))
+                    self.store.write("UPDATE features SET pr=?,status=?,integration_task=? WHERE id='f-one'",
+                                     (url + '#comment', status, integration))
+                    self.store.write("INSERT OR REPLACE INTO pull_requests(url,state,attempted) VALUES(?,?,0)", (url, state))
+                    with self.assertRaisesRegex(ValueError, 'closed or merged'):
+                        lead_actions.execute(self.store, self.lead, {'action':'repair','task':'t-one'})
+                    lead_actions.after_review(self.store, 't-one', ['Findings'])
+                    self.assertEqual(features.feature(self.store, 'f-one')['status'], status)
+                    self.assertEqual(self.store.task('t-one')['repair_attempts'], 0)
+            start.assert_not_called()
 
     def test_automatic_review_repair_waits_for_competing_feature_pump(self):
         entered, finished = threading.Event(), threading.Event()

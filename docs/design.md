@@ -1,6 +1,6 @@
 # Design and skill choices
 
-The terminal command center uses Textual: an equal-width Lead chat and team workspace, with a proper multiline editor, Agents/Activity/Questions tabs, scrollable cards and explicit keyboard focus. Skill identifiers and raw output stay out of the overview. Enter sends, Shift-Enter adds a line, Ctrl-L focuses the editor, and Ctrl-R reveals full output. Below 100 columns, panes stack vertically. Recorded parent relationships indent cards; status words accompany color. The engine and stored history are unchanged.
+The terminal command center uses Textual: an equal-width Lead chat and team workspace, with a proper multiline editor, Agents/Activity/Questions tabs, scrollable cards and explicit keyboard focus. Skill identifiers and raw output stay out of the overview. Enter sends, Shift-Enter adds a line, Ctrl-L focuses the editor, and Ctrl-R expands activity details. Below 100 columns, panes stack vertically. Recorded parent relationships indent cards; status words accompany color. The engine and stored history are unchanged.
 
 The skill discovery workflow comes from [find-skills](https://github.com/vercel-labs/skills/blob/main/skills/find-skills/SKILL.md): inspect the skills.sh directory, search specific needs, assess the source, then select concrete skills. The implementation provides the exact requested `npx skills add https://github.com/vercel-labs/skills --skill find-skills` bootstrap with noninteractive flags and Codex targeting.
 

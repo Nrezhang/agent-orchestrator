@@ -202,7 +202,7 @@ class Delivery(unittest.TestCase):
 
     def test_proposed_split_waits_and_approval_publishes_the_shown_features(self):
         number = self.proposed_split()
-        commands.execute(self.store, self.lead['id'], 'yes, sepereate prs')
+        commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
         self.assertEqual([item['title'] for item in self.wait_delivery(2)], ['Alpha', 'Beta'])
         with self.assertRaises(ValueError):
             commands.execute(self.store, self.lead['id'], f'/answer {number} 2')

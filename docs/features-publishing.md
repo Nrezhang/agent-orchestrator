@@ -78,8 +78,13 @@ retry the waiting feature to refresh its dependency status.
 
 Follow-up implementation can start from the feature's verified integration
 revision and update the same open PR after fresh combined checks and review.
-A closed or merged feature PR is not silently reopened or replaced; start a new
-feature for further work.
+Before pushing a follow-up, Overseer checks that the branch lookup returns the
+recorded PR and that it is open. A missing or different PR blocks publication.
+Once GitHub confirms closure or merge, start a new feature for further work.
+This also applies to repairs requested by task ID and to follow-ups already building.
+Retrying a blocked feature with a confirmed closed or merged PR returns its link and preserves the failure details.
+If GitHub reopens that PR, the failed follow-up becomes blocked again so retry can rerun its checks and review.
+An integration repair already running when the PR closes or merges can finish. Overseer then records the terminal PR status and skips further checks and publication.
 
 ## Failure and recovery
 
@@ -105,3 +110,36 @@ Automatic publishing requires network access and a working `gh` installation.
 GitHub Enterprise hosts are not supported by this initial implementation.
 Checks and reviews cover the recorded Git tree; ignored files and external state
 still require meaningful integration checks.
+
+## When agents leave the active team
+
+While the terminal, browser dashboard, or watch command is open, Overseer checks
+recorded GitHub PR URLs in the background at startup and periodically, even when
+workers are idle. All processes share a two-minute lookup limit per URL and the
+last confirmed state survives restarts. An unavailable PR keeps its previous state.
+Reopening a closed PR brings its team back on the next successful check.
+
+After GitHub confirms closure or merge, finished, idle, failed, or interrupted agents whose tasks
+are awaiting review, verified, or blocked leave the terminal tree and browser Graph and Board. This includes member
+workers, the integration worker, and their reviewers. Standalone tasks use the
+PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
+all identify the same PR and share its lookup limit.
+Agents stay visible while they have an active run, a check in progress, or an unanswered question.
+At startup, during polling, and on retry, Overseer checks the feature lock.
+An abandoned integration or publication takes its confirmed terminal PR state,
+or becomes blocked for retry if the PR is open or unknown. The OS also releases
+each check’s lock when its process exits, so PID reuse cannot keep a worker visible.
+
+The integration worker also stays visible while Overseer merges changes, runs
+the combined check, or publishes the PR. If the PR closes or merges during
+integration and a conflict or failed check prevents completion, the feature
+records the failure and the confirmed PR state.
+
+Selecting a retired agent
+returns you to its project’s Lead and preserves your draft. The ledger retains
+the tasks, checks, reviews, transcripts and worktree paths, and the worktrees
+stay on disk.
+
+While the dashboard is open, Overseer also rechecks verified worktrees in the
+background. If the files change after a passing review, the Board shows that
+the task needs review at the next evidence check.
