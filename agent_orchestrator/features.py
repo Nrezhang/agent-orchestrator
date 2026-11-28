@@ -16,14 +16,18 @@ def check_command(store, project_id):
     return read_project_check(store.root, project_id)
 
 
+def valid_check(command):
+    return isinstance(command, list) and bool(command) and all(
+        isinstance(arg, str) and arg and "\0" not in arg for arg in command)
+
+
 def read_project_check(root, project_id):
     path = root / "checks.json"
     try:
         command = json.loads(path.read_text())[project_id]
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("Configure this project's check in Lead with /feature-check COMMAND [ARGS]")
-    if not isinstance(command, list) or not command or any(
-            not isinstance(arg, str) or not arg or "\0" in arg for arg in command):
+    if not valid_check(command):
         raise ValueError("Project check must be a nonempty argument list in checks.json")
     return command
 
@@ -352,7 +356,7 @@ def _release_dependencies(store, item):
         return False
 
 
-def configure_check(store, project_id, argv):
+def configure_check(store, project_id, argv, *, only_if_missing=False):
     """Update per-project operator configuration without losing concurrent changes."""
     import fcntl
     import os
@@ -364,9 +368,11 @@ def configure_check(store, project_id, argv):
         settings = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(settings, dict):
             raise ValueError("checks.json must be a mapping of project IDs to commands")
+        if only_if_missing and valid_check(settings.get(project_id)):
+            raise ValueError('A project check is already configured. Return to Inbox for current actions.')
         settings[project_id] = argv
         with tempfile.NamedTemporaryFile(mode="w", dir=store.root, delete=False) as file:
             file.write(dumps(settings))
         os.replace(file.name, path)
-    store.write("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
-                (dumps(argv), project_id))
+        store.write("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
+                    (dumps(argv), project_id))

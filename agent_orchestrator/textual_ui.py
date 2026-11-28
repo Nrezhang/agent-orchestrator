@@ -280,7 +280,7 @@ class InboxDetail(ModalScreen):
                 self.dismiss()
                 return
             status.update('Working…')
-            await asyncio.to_thread(background, self.app.root, self.lead, command)
+            await asyncio.to_thread(background, self.app.root, self.lead, command, check_if_missing=action == 'configure')
             self.dismiss()
         except (ValueError, OSError, sqlite3.Error) as exc:
             status.update(clean(str(exc)))

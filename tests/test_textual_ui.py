@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from textual.widgets import TabbedContent, RichLog, Select, OptionList, Input, Static
 from textual.containers import VerticalScroll
-from agent_orchestrator import commands, demo, engine
+from agent_orchestrator import commands, demo, engine, features
 from agent_orchestrator.store import Store
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard, read_state
 
@@ -189,6 +189,42 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Project check configured', str(listing.get_option_at_index(1).prompt))
                 self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
                 self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    async def test_inbox_configuration_keeps_command_saved_by_another_reviewer(self):
+        import fcntl
+
+        number = self.store.question('lead', 'Checks need configuration or attention for Design: '
+                                     "Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                                     task_id='t-design')
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+        competing = True
+
+        def lock_after_other_reviewer(file, operation):
+            nonlocal competing
+            if competing:
+                competing = False
+                other = Store(app.root)
+                try:
+                    commands.execute(other, 'lead', '/feature-check first-command')
+                finally:
+                    other.close()
+            return flock(file, operation)
+
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            app.screen.query_one(Input).value = 'second-command'
+            with patch.object(fcntl, 'flock', side_effect=lock_after_other_reviewer):
+                await pilot.click('#inbox-configure')
+                await app.workers.wait_for_complete()
+            self.assertIn('already configured', str(app.screen.query_one('#action-status').render()))
+            self.assertEqual(features.check_command(self.store, 'p-demo'), ['first-command'])
+            commands.execute(self.store, 'lead', '/feature-check replacement')
+            self.assertEqual(features.check_command(self.store, 'p-demo'), ['replacement'])
 
     def test_two_reviewers_can_deliver_only_one_mediated_answer(self):
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']

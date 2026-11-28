@@ -42,7 +42,7 @@ Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. 
 """
 
 
-def execute(store: Store, chat_id: str, line: str) -> str:
+def execute(store: Store, chat_id: str, line: str, *, check_if_missing=False) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
@@ -101,7 +101,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         return '\n\n'.join(lines) or 'No features yet. Tell the Lead what you want to build.'
     if cmd == '/feature-check':
         argv = shlex.split(tail)
-        features.configure_check(store, project['id'], argv)
+        features.configure_check(store, project['id'], argv, only_if_missing=check_if_missing)
         return 'Feature check configured; it has not been run: ' + shlex.join(argv)
     if cmd == '/feature-retry':
         item = store.one('SELECT id FROM features WHERE id=? AND project=?', (tail.strip(), project['id']))
@@ -170,9 +170,8 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
             kind = previous[0]["kind"] if previous else "autoplan"
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind)
-        else:
-            result = engine.start(store, item["chat"], answer, kind)
+            return "Answer delivered: " + lead_chat.submit(store, item['chat'], prompt, kind, decision=(item['id'], answer))
+        result = engine.start(store, item["chat"], answer, kind)
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":

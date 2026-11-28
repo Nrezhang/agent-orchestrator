@@ -99,9 +99,11 @@ def execute(store, lead: dict, operation: dict) -> str:
 
 
 def review_skill(store, task_id):
-    assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task_id,))
-    integration = _integration_feature(store, task_id)
-    return integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
+    return store.one("""SELECT COALESCE(integration.review_skill, a.skill, owner.review_skill,
+                                        'verification-before-completion') AS skill
+        FROM tasks t LEFT JOIN features integration ON integration.integration_task=t.id
+        LEFT JOIN automatic_reviews a ON a.task=t.id
+        LEFT JOIN features owner ON owner.id=t.feature WHERE t.id=?""", (task_id,))['skill']
 
 
 def _repair(store, task, instructions: str, automatic: bool, feature_locked=False) -> str:

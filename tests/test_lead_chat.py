@@ -1,4 +1,5 @@
 """Conversation controls and durable human input, without provider processes."""
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -64,6 +65,36 @@ class LeadChat(unittest.TestCase):
         self.assertIn('Which feature should be checked?', queued['prompt'])
         self.assertIn('Selected answer: feature-search', queued['prompt'])
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_two_reviewers_answering_one_lead_decision_enqueue_once(self):
+        self.running('r-busy')
+        number = self.store.question('lead', 'Which task needs repair?', category='decision')
+        second = Store(self.store.root)
+        self.addCleanup(second.close)
+        submit = lead_chat.submit
+
+        def submit_after_both_read(store, *args, **kwargs):
+            if store is self.store:
+                commands.execute(second, 'lead', f'/answer {number} Repair navigation')
+            return submit(store, *args, **kwargs)
+
+        with patch.object(lead_chat, 'submit', side_effect=submit_after_both_read):
+            with self.assertRaisesRegex(ValueError, 'already been answered'):
+                commands.execute(self.store, 'lead', f'/answer {number} Repair design')
+        queued = self.store.rows('SELECT prompt FROM lead_queue')
+        self.assertEqual(len(queued), 1)
+        self.assertIn('Selected answer: Repair navigation', queued[0]['prompt'])
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'Repair navigation')
+
+    def test_failed_enqueue_keeps_lead_decision_open(self):
+        number = self.store.question('lead', 'Which task needs repair?', category='decision')
+        self.store.write("""CREATE TRIGGER reject_queue BEFORE INSERT ON lead_queue
+                            BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'queue unavailable'):
+            commands.execute(self.store, 'lead', f'/answer {number} Repair design')
+        self.assertEqual(self.store.one('SELECT closed,answer FROM inbox WHERE id=?', (number,)),
+                         {'closed': None, 'answer': None})
+        self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
 
     def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
         self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")

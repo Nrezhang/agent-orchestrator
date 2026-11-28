@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import engine, features, lead_actions
+from agent_orchestrator import commands, engine, features, lead_actions
 from agent_orchestrator.store import Store
 
 
@@ -76,6 +76,13 @@ class LeadActions(unittest.TestCase):
         with patch.object(engine, 'review') as review:
             lead_actions.execute(self.store, self.lead, {'action': 'review', 'task': 't-one'})
         review.assert_called_once_with(self.store, 't-one', 'qa')
+
+    def test_manually_dispatched_member_uses_feature_review_skill(self):
+        self.store.write("DELETE FROM automatic_reviews WHERE task='t-one'")
+        self.store.write("UPDATE features SET review_skill='find-bugs' WHERE id='f-one'")
+        with patch.object(engine, 'review', return_value='review-run') as review:
+            commands.execute(self.store, 'lead', '/review t-one')
+        review.assert_called_once_with(self.store, 't-one', 'find-bugs')
 
     def test_automatic_repairs_are_bounded_and_do_not_repeat_same_completion(self):
         with patch.object(engine, 'start', return_value='r-repair') as start:
