@@ -112,6 +112,14 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.wait(run)["status"], "finished")
         return task, chat
 
+    def test_triage_scope_cannot_create_replacement_tasks(self):
+        task, worker = self.worker()
+        run = engine.start(self.store, self.lead['id'], 'Recover the existing task', 'autoplan', triage_task=task)
+        self.assertEqual(self.wait(run)['status'], 'failed')
+        self.assertEqual(len(self.store.rows('SELECT * FROM tasks')), 1)
+        self.assertEqual(self.store.rows('SELECT * FROM features'), [])
+        self.assertIn('triage must operate', self.store.one("SELECT text FROM messages WHERE chat=? AND role='error' ORDER BY id DESC LIMIT 1", (self.lead['id'],))['text'].lower())
+
     def test_queued_images_survive_move_and_reopen_then_resume_only_the_recipient(self):
         import base64
         from agent_orchestrator import lead_chat

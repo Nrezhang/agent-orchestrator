@@ -122,6 +122,9 @@ def _advance(store, feature_id):
                     project = store.one('SELECT path FROM projects WHERE id=?', (item['project'],))
                     github_repo(project['path'])
                     revisions = draft_revisions(store, item)
+                    retry_key = 'draft:' + feature_id + ':' + dumps(revisions)
+                    if store.rows("SELECT key FROM workflow_retries WHERE key=? AND status='exhausted'", (retry_key,)):
+                        return
                     if item['integration_task']:
                         integration = store.task(item['integration_task'])
                         cwd = store.chat(integration['chat'])['cwd']

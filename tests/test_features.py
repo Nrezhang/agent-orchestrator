@@ -96,6 +96,17 @@ class Features(unittest.TestCase):
             features.advance(self.store, 'f-test')
         return features.feature(self.store, 'f-test')
 
+    def test_exhausted_early_draft_retry_is_not_restarted_by_the_lifecycle_pump(self):
+        self.worker('frontend')
+        self.store.write("UPDATE tasks SET status='needs_review' WHERE feature='f-test'")
+        item = features.feature(self.store, 'f-test')
+        key = 'draft:f-test:' + dumps(features.draft_revisions(self.store, item))
+        self.store.write("""INSERT INTO workflow_retries(key,chat,kind,prompt,next_at,status,attempts)
+            VALUES(?,?,'draft:f-test','',0,'exhausted',3)""", (key, self.lead['id']))
+        with patch.object(features, 'github_repo', return_value='test/repo'), patch.object(features, 'integrate') as integrate:
+            features.advance(self.store, 'f-test')
+        integrate.assert_not_called()
+
     def test_final_integration_fetches_and_includes_current_target_branch(self):
         self.worker('frontend')
         self.worker('backend')

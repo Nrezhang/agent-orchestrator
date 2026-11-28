@@ -20,10 +20,10 @@ def report_blocker(store, chat_id, message, task_id=None):
         store.question(lead['id'], message, task_id=task_id)
 
 
-def schedule(store, key, chat, kind, prompt, error, attachments=()):
+def schedule(store, key, chat, kind, prompt, error, attachments=(), triage_task=None):
     with store.db:
-        store.db.execute('''INSERT OR IGNORE INTO workflow_retries(key,chat,kind,prompt,next_at,error,attachments)
-            VALUES(?,?,?,?,?,?,?)''', (key, chat, kind, prompt, time.time() + RETRY_DELAYS[0], error[:2000], dumps(attachments)))
+        store.db.execute('''INSERT OR IGNORE INTO workflow_retries(key,chat,kind,prompt,next_at,error,attachments,triage_task)
+            VALUES(?,?,?,?,?,?,?,?)''', (key, chat, kind, prompt, time.time() + RETRY_DELAYS[0], error[:2000], dumps(attachments), triage_task))
         row = store.one('SELECT * FROM workflow_retries WHERE key=?', (key,))
         if row['status'] in ('done', 'pending', 'exhausted'):
             return
@@ -35,6 +35,18 @@ def schedule(store, key, chat, kind, prompt, error, attachments=()):
     if exhausted and row['status'] != 'exhausted':
         lead = store.one("SELECT id FROM chats WHERE project=(SELECT project FROM chats WHERE id=?) AND role='lead'", (chat,))
         store.question(lead['id'], 'Infrastructure retry budget exhausted. ' + error[:2000])
+        from . import lead_actions, features
+        source = store.chat(chat)
+        if kind.startswith('queue:'):
+            queued = store.rows('SELECT chat FROM lead_queue WHERE id=?', (int(kind.split(':', 1)[1]),))
+            if queued:
+                source = store.chat(queued[0]['chat'])
+        worker = source['parent'] if source['role'] == 'reviewer' else source['id']
+        tasks = store.rows('SELECT * FROM tasks WHERE chat=?', (worker,))
+        if tasks:
+            owner = lead_actions._repair_owner(store, tasks[0])
+            if owner and not lead_actions._repair_pr_finished(store, tasks[0], owner):
+                features.block(store, owner, 'Infrastructure retry budget exhausted. ' + error[:1600])
 
 
 def schedule_run(store, chat, job, error):
@@ -53,8 +65,12 @@ def schedule_run(store, chat, job, error):
         key = f"queue:{submission['id']}"
         schedule(store, key, submission.get('origin_chat') or chat['id'], 'queue:' + str(submission['id']), '', error)
     else:
-        schedule(store, job.get('retry_key') if (job.get('retry_key') or '').startswith('run:') else 'run:' + job['id'], chat['id'], job['kind'], job['prompt'], error,
-                 json.loads(job['attachments']))
+        if (job.get('retry_key') or '').startswith('triage:'):
+            store.write("UPDATE workflow_retries SET status='done' WHERE key=?", (job['retry_key'],))
+        prompt = ('Resume the interrupted task. Inspect the current worktree and prior tool results. '
+                  'Verify the outcome of any unconfirmed operation before repeating it.\nOriginal request:\n' + job['prompt'])
+        schedule(store, job.get('retry_key') if (job.get('retry_key') or '').startswith('run:') else 'run:' + job['id'], chat['id'], job['kind'], prompt, error,
+                 json.loads(job['attachments']), job.get('triage_task'))
 
 
 def schedule_review(store, chat, task_id, error):
@@ -86,7 +102,7 @@ def triage(store, task, findings):
     prompt = ('Autonomously triage this stalled task using its scope and recorded evidence. Return a scoped repair, '
               'check, review or retry operation. Escalate only a concrete user decision. Do not create replacement features.\n'
               + dumps({'task': task['id'], 'scope': task['prompt'], 'findings': findings}))
-    schedule(store, f'triage:{task["id"]}:{head}:{source}', lead['id'], 'autoplan', prompt, findings)
+    schedule(store, f'triage:{task["id"]}:{head}:{source}', lead['id'], 'autoplan', prompt, findings, triage_task=task['id'])
 
 
 def pump(store):
@@ -203,7 +219,11 @@ def attempt(store, row):
                 if row['key'] != f'publish:{fid}:{head}:{source}' or item['status'] in ('merged', 'closed', 'pr_open'):
                     store.write("UPDATE workflow_retries SET status='done' WHERE key=?", (row['key'],))
                     return
-                features.publish(store, item)
+                store.write("UPDATE features SET status='publishing' WHERE id=?", (fid,))
+                try:
+                    features.publish(store, item)
+                finally:
+                    store.write("UPDATE features SET status='blocked' WHERE id=? AND status='publishing'", (fid,))
                 store.write("UPDATE workflow_retries SET status='done' WHERE key=?", (row['key'],))
             return
         if row['kind'].startswith('review:'):
@@ -220,13 +240,14 @@ def attempt(store, row):
             prompt = row['prompt'] + '\n' + engine.review_evidence(store, task_id)
         else:
             prompt = row['prompt']
-        engine.start(store, row['chat'], prompt, row['kind'], attachments=json.loads(row['attachments']), retry_key=row['key'])
+        engine.start(store, row['chat'], prompt, row['kind'], attachments=json.loads(row['attachments']), retry_key=row['key'], triage_task=row['triage_task'])
     except (OSError, ValueError) as exc:
         if any(message in str(exc) for message in ('Feature integration is active', 'Feature publication is active',
                 'Wait for active feature work', 'Wait for the active worker or reviewer',
-                'Wait for feature integration or publication', 'already has a running turn')):
+                'Wait for feature integration or publication', 'Waiting for the active integration',
+                'already has a running turn')):
             store.write('UPDATE workflow_retries SET attempts=MAX(0,attempts-1) WHERE key=?', (row['key'],))
-        schedule(store, row['key'], row['chat'], row['kind'], row['prompt'], str(exc), json.loads(row['attachments']))
+        schedule(store, row['key'], row['chat'], row['kind'], row['prompt'], str(exc), json.loads(row['attachments']), row['triage_task'])
 
 
 def complete(store, chat, kind):
@@ -249,7 +270,7 @@ def recover(store):
             return
         store.write("""UPDATE workflow_retries SET status='done' WHERE status='running' AND EXISTS (
             SELECT 1 FROM runs WHERE runs.retry_key=workflow_retries.key AND runs.status='finished')""")
-        store.write("""UPDATE workflow_retries SET status=CASE WHEN attempts>=? THEN 'exhausted' ELSE 'pending' END
+        store.write("""UPDATE workflow_retries SET status=CASE WHEN attempts>=? OR (key LIKE 'triage:%' AND attempts>=1) THEN 'exhausted' ELSE 'pending' END
             WHERE status='running' AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE (runs.retry_key=workflow_retries.key OR runs.chat=workflow_retries.chat)
                     AND runs.status='running') AND NOT EXISTS (

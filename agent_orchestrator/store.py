@@ -136,13 +136,13 @@ class Store:
         """)
 
         columns = {
-            "runs": {"retry_key": "TEXT", "attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
+            "runs": {"triage_task": "TEXT REFERENCES tasks(id)", "retry_key": "TEXT", "attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
             "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT",
                            "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT", "question_id": "TEXT REFERENCES lead_questions(id)",
                            "origin_chat": "TEXT REFERENCES chats(id)"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
-            "workflow_retries": {"attachments": "TEXT NOT NULL DEFAULT '[]'"},
+            "workflow_retries": {"triage_task": "TEXT REFERENCES tasks(id)", "attachments": "TEXT NOT NULL DEFAULT '[]'"},
             "features": {"draft_attempted": "REAL NOT NULL DEFAULT 0"},
             "tasks": {"expected_files": "TEXT NOT NULL DEFAULT '[]'", "definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
                       "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},

@@ -262,6 +262,71 @@ class Recovery(unittest.TestCase):
         engine.verify(self.store, 't', command)
         self.assertEqual(len(self.store.rows('SELECT * FROM checks')), 2)
 
+    def test_exhausted_worker_retry_blocks_feature_and_stops_maintenance(self):
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            check_command,status,created,updated) VALUES('f','p','Feature','Scope','base','main','branch','qa','["check"]','building',0,0)""")
+        self.store.write("UPDATE tasks SET feature='f',status='blocked' WHERE id='t'")
+        recovery.schedule(self.store, 'run:r', 'worker', 'chat', 'Continue', 'Network timeout')
+        self.store.write("UPDATE workflow_retries SET status='running',attempts=3")
+        recovery.schedule(self.store, 'run:r', 'worker', 'chat', 'Continue', 'Network timeout')
+        self.assertEqual(self.store.one('SELECT status FROM features')['status'], 'blocked')
+        self.assertFalse(recovery.delivery_pending(self.store))
+
+    def test_publication_retry_reserves_publishing_state(self):
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            integration_task,status,created,updated) VALUES('f','p','Feature','Scope','base','main','branch','qa','t','blocked',0,0)""")
+        head, source = engine.fingerprint(self.repo)
+        recovery.schedule(self.store, f'publish:f:{head}:{source}', 'worker', 'publish:f', '', 'Network timeout')
+        self.due()
+
+        def publish(store, item):
+            self.assertEqual(store.one('SELECT status FROM features')['status'], 'publishing')
+            store.write("UPDATE features SET status='pr_open'")
+
+        with patch('agent_orchestrator.features.publish', side_effect=publish) as publication:
+            recovery.pump(self.store)
+        publication.assert_called_once()
+        self.assertEqual(self.store.one('SELECT status FROM workflow_retries')['status'], 'done')
+
+    def test_explicit_worker_resume_reopens_its_blocked_delivery(self):
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            status,created,updated) VALUES('f','p','Feature','Scope','base','main','branch','qa','blocked',0,0)""")
+        self.store.write("UPDATE tasks SET feature='f',status='blocked' WHERE id='t'")
+        self.store.write("INSERT INTO automatic_reviews(task,skill,attempted) VALUES('t','qa',1)")
+        skill = self.root / 'SKILL.md'
+        skill.write_text('Follow task instructions')
+        with patch.object(engine.skills, 'resolve', return_value=skill), \
+                patch.object(engine.subprocess, 'Popen') as process, patch.object(engine.threading, 'Thread'):
+            process.return_value.pid = 12345
+            engine.start(self.store, 'worker', 'Continue the task')
+        self.assertEqual(self.store.one('SELECT status FROM features')['status'], 'building')
+        self.assertEqual(self.store.one('SELECT attempted FROM automatic_reviews')['attempted'], 0)
+
+    def test_triage_transport_retry_preserves_its_existing_task_scope(self):
+        recovery.triage(self.store, self.store.task('t'), 'Check failed')
+        original = self.store.one('SELECT * FROM workflow_retries')
+        self.store.write("UPDATE workflow_retries SET status='running',attempts=1")
+        job = dict(id='lead-failure', kind='autoplan', prompt=original['prompt'], started=time.time(),
+                   attachments='[]', pending_submission=None, retry_key=original['key'], triage_task='t')
+        self.store.message('lead', 'error', 'Network connection reset')
+        recovery.schedule_run(self.store, self.store.chat('lead'), job, 'Interrupted')
+        self.assertEqual(self.store.one('SELECT status FROM workflow_retries WHERE key=?', (original['key'],))['status'], 'done')
+        self.due()
+        with patch.object(engine, 'start', return_value='retry') as start:
+            recovery.pump(self.store)
+        self.assertEqual(start.call_count, 1)
+        self.assertEqual(start.call_args.kwargs['triage_task'], 't')
+
+    def test_exhausted_queued_worker_retry_blocks_its_owning_feature(self):
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            status,created,updated) VALUES('f','p','Feature','Scope','base','main','branch','qa','building',0,0)""")
+        self.store.write("UPDATE tasks SET feature='f',status='blocked' WHERE id='t'")
+        self.store.write("INSERT INTO lead_queue(id,chat,prompt,kind,failure,origin_chat) VALUES(7,'worker','Answer','chat','Network timeout','lead')")
+        recovery.schedule(self.store, 'queue:7', 'lead', 'queue:7', '', 'Network timeout')
+        self.store.write("UPDATE workflow_retries SET status='running',attempts=3")
+        recovery.schedule(self.store, 'queue:7', 'lead', 'queue:7', '', 'Network timeout')
+        self.assertEqual(self.store.one('SELECT status FROM features')['status'], 'blocked')
+
     def test_only_transient_run_failures_retry_and_images_survive(self):
         job = {'id': 'r', 'kind': 'chat', 'prompt': 'Inspect image', 'started': time.time(),
                'attachments': '[{"path":"attachments/image","name":"image.png"}]', 'pending_submission': None}

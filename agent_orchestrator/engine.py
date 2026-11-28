@@ -146,7 +146,7 @@ class QueuedLaunchError(OSError):
     """The failed launch and its retry action are already recorded."""
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=(), *, inbox_id=None, inbox_revision=None, retry_key=None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=(), *, inbox_id=None, inbox_revision=None, retry_key=None, triage_task=None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -190,9 +190,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
                     raise ValueError("Question mediation is already being handled")
-            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments,pending_submission,retry_key) VALUES(?,?,?,?,?,?,?,?,?)",
+            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments,pending_submission,retry_key,triage_task) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (run, chat_id, prompt, kind, "running", now, dumps(attachments),
-                              dumps(dict(queued)) if queued_id is not None else None, retry_key))
+                              dumps(dict(queued)) if queued_id is not None else None, retry_key, triage_task))
             if question_id:
                 claimed = store.db.execute("UPDATE lead_questions SET response_run=?,status=CASE WHEN status='awaiting_user' THEN 'answering' ELSE status END WHERE id=? AND worker=? AND status IN ('routing','answering','awaiting_user') AND response_run IS NULL", (run, question_id, chat_id)).rowcount
                 if not claimed:
@@ -203,6 +203,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                              (str(path), now, chat_id))
             if chat["role"] == "worker":
                 store.db.execute("UPDATE tasks SET status='running',updated=? WHERE chat=?", (now, chat_id))
+                store.db.execute("""UPDATE features SET status='building',error='',updated=? WHERE status='blocked'
+                    AND id=(SELECT feature FROM tasks WHERE chat=?)""", (now, chat_id))
+                store.db.execute("UPDATE automatic_reviews SET attempted=0 WHERE task IN (SELECT id FROM tasks WHERE chat=?)", (chat_id,))
     except sqlite3.IntegrityError as exc:
         raise ValueError("This chat already has a running turn") from exc
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
@@ -643,8 +646,12 @@ def run(store: Store, run_id: str) -> None:
                     skills.install_managed("https://github.com/obra/superpowers", review_skill)
             if review_skill:
                 skills.resolve(review_skill)
-            if (job.get('retry_key') or '').startswith('triage:') and (obj.get('tasks') or obj.get('features')):
+            if job.get('triage_task') and (obj.get('tasks') or obj.get('features')):
                 raise ValueError('Stalled-task triage must operate on existing work or report a concrete blocker')
+            if job.get('triage_task') and isinstance(obj.get('operation'), dict):
+                if obj['operation'].get('task') not in (None, job['triage_task']):
+                    raise ValueError('Triage must operate on the original stalled task')
+                obj['operation']['task'] = job['triage_task']
             if "operation" in obj:
                 if job["kind"] == "plan" or obj.get("tasks") or obj.get("features"):
                     raise ValueError("Operations require a separate Lead request")
