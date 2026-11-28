@@ -127,8 +127,8 @@ def import_plan(store: Store, chat: dict, text: str) -> int:
 
 
 def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
-    proj = store.one("SELECT * FROM projects WHERE id=?", (project_id,))
-    path = skills.resolve(Path(proj["path"]), skill)
+    store.one("SELECT id FROM projects WHERE id=?", (project_id,))
+    path = skills.resolve(skill)
     id_, now = uid("t-"), time.time()
     store.write("""INSERT INTO tasks (id,project,title,prompt,skill,skill_path,created,updated)
         VALUES(?,?,?,?,?,?,?,?)""", (id_, project_id, title, title, skill, str(path), now, now))
@@ -141,12 +141,11 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     requested_kind = kind
     if not prompt.strip():
         raise ValueError("A message is required")
-    root = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     if chat["role"] == "lead" and not has_commit(chat["cwd"]):
         if kind == "plan":
             raise ValueError("Feature planning requires a Git repository with a commit; send a plain message to inspect or create a project first.")
         kind = "workspace"
-    path = "" if kind == "workspace" or chat["role"] == "lead" else skills.resolve(Path(root["path"]), chat["skill"])
+    path = "" if kind == "workspace" or chat["role"] == "lead" else skills.resolve(chat["skill"])
     run, now = uid("r-"), time.time()
     try:
         store.db.execute("BEGIN IMMEDIATE")
@@ -216,7 +215,7 @@ def dispatch(store: Store, task_id: str) -> str:
     proj = store.one("SELECT * FROM projects WHERE id=?", (task["project"],))
     if not has_commit(proj["path"]):
         raise ValueError("Feature workers require a Git repository with at least one commit. Use the lead chat to create a project first.")
-    path = skills.resolve(Path(proj["path"]), task["skill"])
+    path = skills.resolve(task["skill"])
     if git(proj["path"], "status", "--porcelain"):
         raise ValueError("Commit or stash project changes first; workers branch from committed HEAD")
     base = task["base"] or git(proj["path"], "rev-parse", "HEAD")
@@ -336,8 +335,7 @@ def review(store: Store, task_id: str, skill: str) -> str:
     worker = store.chat(task["chat"])
     if worker["status"] == "running":
         raise ValueError("Wait for the worker before reviewing")
-    proj = store.one("SELECT * FROM projects WHERE id=?", (task["project"],))
-    path = skills.resolve(Path(proj["path"]), skill)
+    path = skills.resolve(skill)
     id_, now = uid("c-"), time.time()
     store.write("""INSERT INTO chats
         (id,project,parent,name,role,skill,skill_path,cwd,branch,created,updated)
@@ -403,11 +401,10 @@ def run(store: Store, run_id: str) -> None:
     try:
         policy = model_policy(store.root, chat["role"])
         if job["kind"] in ("plan", "autoplan"):
-            root = Path(chat["cwd"])
-            if "find-skills" not in skills.catalog(root):
+            if "find-skills" not in skills.catalog():
                 store.message(chat["id"], "desk", "Preparing skill discovery…")
-                skills.install_managed(root, "https://github.com/vercel-labs/skills", "find-skills")
-            chat["skill_path"] = str(skills.resolve(root, "find-skills"))
+                skills.bootstrap()
+            chat["skill_path"] = str(skills.resolve("find-skills"))
             store.write("UPDATE chats SET skill_path=? WHERE id=?", (chat["skill_path"], chat["id"]))
         instruction = Path(chat["skill_path"]).read_text() if chat["skill_path"] else ""
         prefix = WORKER if chat["role"] == "worker" else REVIEW if chat["role"] == "reviewer" else (
@@ -417,7 +414,7 @@ def run(store: Store, run_id: str) -> None:
                 WHERE t.chat=? AND (t.feature IS NOT NULL OR f.id IS NOT NULL)""",(chat["id"],)):
             prefix += "List the exact intended changed source and test paths in your final JSON as {\"files\":[\"path\"],\"summary\":\"...\"}. Overseer commits them before verification. Inspect all untracked files. Keep secrets and generated artifacts out of your changes. Do not push.\n"
         if job["kind"] in ("plan", "autoplan"):
-            available = {k: str(v) for k, v in skills.catalog(Path(chat["cwd"])).items()}
+            available = {k: str(v) for k, v in skills.catalog().items()}
             prefix = PLAN + dumps(available) + "\nCurrent project state:\n" + lead_actions.context(store, chat["project"])
         prompt = prefix + f"\nAssigned skill: {chat['skill']}\nSource: {chat['skill_path']}\n" + instruction
         if job["kind"] == "workspace":
@@ -500,7 +497,7 @@ def run(store: Store, run_id: str) -> None:
                 raise ValueError("Skill preparation reached its round limit. Inspect the lead conversation before retrying.")
             feedback = prepare_skills(Path(chat["cwd"]), obj)
             store.message(chat["id"], "desk", feedback)
-            available = {k: str(v) for k, v in skills.catalog(Path(chat["cwd"])).items()}
+            available = {k: str(v) for k, v in skills.catalog().items()}
             prompt = PLAN + dumps(available) + "\nDiscovery skill instructions:\n" + instruction + "\nDiscovery results:\n" + feedback + "\nCurrent project state:\n" + lead_actions.context(store, chat["project"]) + "\nOriginal request:\n" + job["prompt"]
         if job["kind"] in ("plan", "autoplan"):
             obj = parse_json(final)
@@ -509,10 +506,10 @@ def run(store: Store, run_id: str) -> None:
                 raise ValueError("Plan review_skill must be a non-empty installed skill name")
             if (obj.get("tasks") or obj.get("features")) and job["kind"] == "autoplan" and not review_skill:
                 review_skill = "verification-before-completion"
-                if review_skill not in skills.catalog(Path(chat["cwd"])):
-                    skills.install_managed(Path(chat["cwd"]), "https://github.com/obra/superpowers", review_skill)
+                if review_skill not in skills.catalog():
+                    skills.install_managed("https://github.com/obra/superpowers", review_skill)
             if review_skill:
-                skills.resolve(Path(chat["cwd"]), review_skill)
+                skills.resolve(review_skill)
             if "operation" in obj:
                 if job["kind"] == "plan" or obj.get("tasks") or obj.get("features"):
                     raise ValueError("Operations require a separate Lead request")
@@ -685,7 +682,7 @@ def prepare_skills(root: Path, obj: dict) -> str:
     for item in installs:
         if not isinstance(item, dict) or any(not isinstance(item.get(k), str) or not item[k].strip() for k in ("source", "skill", "reason")):
             raise ValueError("Skill installs require source, name and quality rationale")
-        results.append(skills.install_managed(root, item["source"], item["skill"]))
+        results.append(skills.install_managed(item["source"], item["skill"]))
     return "\n".join(results)
 
 

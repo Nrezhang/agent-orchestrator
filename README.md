@@ -55,7 +55,7 @@ overseer
 
 You can open any existing folder. The Lead only inspects, plans, delegates, and handles questions. It never edits project files. Before the first Git commit it can discuss the work, but worker dispatch requires an initialized repository with a commit.
 
-Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Commit or stash changes before dispatch. Workers start at the feature’s recorded base commit. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
+Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Commit or stash changes before dispatch. Workers start at the feature’s recorded base commit.
 
 ## First project
 
@@ -63,7 +63,7 @@ Run `overseer` and describe what you want. The lead answers inspection questions
 
 Configure a project check in the Lead composer, such as `/feature-check python3 -m unittest discover -s tests`, and sign in to GitHub CLI for publication. A main-chat request goes to the Lead planner first. For one user-facing outcome, workers can start automatically after the Lead records the feature plan, even when it needs several workers. For example, dashboard search can include both API and UI tasks. If the Lead proposes separate PRs, it shows their titles and acceptance criteria and waits for your decision before starting the work. To request a split directly, say “Build Search and Export as separate features.” Each feature combines its workers’ committed changes, runs the configured check on the combined tree, and receives an independent review before Overseer opens its PR. Ask the Lead for progress or use `/features` to see the links.
 
-Skill discovery and installation happen automatically when needed. Downloads go into Overseer's state directory, outside the project, so they do not dirty your checkout. Node.js/npm and network access are needed for missing skills. The lead evaluates sources before selecting them; installations and source paths remain in the local ledger. `/setup` still installs the optional example presets, and `/skills` lists available skills.
+Skill discovery and installation happen automatically when needed. Overseer installs them in the Agent Orchestrator checkout so every project can reuse them. A packaged installation without a checkout uses the shared `skills/shared/` directory under Overseer state. Set `AGENT_ORCHESTRATOR_SKILLS_ROOT` to an absolute directory to select a different shared location. Node.js/npm and network access are needed for missing skills. The lead evaluates sources before selecting them; installations and source paths remain in the local ledger. `/setup` still installs the optional example presets, and `/skills` lists available skills.
 
 Use `/plan REQUEST` to prepare a plan without dispatching workers, or `/report` for a progress assessment. `/plan` may discover and install skills. Independent work runs concurrently; implementation steps that need each other's changes are grouped in one task with shared contracts specified by the lead.
 
@@ -98,7 +98,7 @@ Discover and install additional specialties for your actual project:
 /task SKILL_NAME Specific task and acceptance criteria
 ```
 
-Skills are loaded from project `.agents/skills` and `.codex/skills`, the per-project managed skill directory under Overseer state, plus user `~/.agents/skills` and `$CODEX_HOME/skills` (default `~/.codex/skills`). Project skills win. Installation uses `npx skills`; the application does not invent missing skills. Search results need a source/quality review before installation, following `find-skills` guidance. The lead can request bounded skill searches and installations, which Overseer executes through `npx skills`. Automatic sources must be HTTPS GitHub repositories and include a selection rationale. Search/install failure becomes a concrete inbox blocker.
+Overseer looks in the shared collection first (`.agents/skills` and `.codex/skills`), then in your global folders (`~/.agents/skills` and `$CODEX_HOME/skills`, which defaults to `~/.codex/skills`). Every project sees the same catalog. Explicit `/install`, `/bootstrap`, `/setup` and automatic installs all download into the shared collection through `npx skills`. A fresh clone starts with an empty collection and downloads missing skills as needed. Search results need a source/quality review before installation, following `find-skills` guidance. The lead can request bounded skill searches and installations, which Overseer executes through `npx skills`. Automatic sources must be HTTPS GitHub repositories and include a selection rationale. Search/install failure becomes a concrete inbox blocker.
 
 ## Terminal controls and commands
 

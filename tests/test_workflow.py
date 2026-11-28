@@ -48,8 +48,9 @@ class Workflow(unittest.TestCase):
         (self.repo / "README.md").write_text("fixture\n")
         self.git("add", ".")
         self.git("commit", "-m", "fixture")
+        self.collection = self.root / "overseer checkout"
         for name in ("find-skills", "implementation", "verification-before-completion"):
-            path = self.repo / ".agents/skills" / name
+            path = self.collection / ".agents/skills" / name
             path.mkdir(parents=True)
             (path / "SKILL.md").write_text(f"---\nname: {name}\n---\nFollow {name} instructions.\n")
         bindir = self.root / "bin"
@@ -59,6 +60,7 @@ class Workflow(unittest.TestCase):
         (bindir / "npx").write_text("#!/bin/sh\necho 'Unexpected skills CLI call in fixture' >&2\nexit 1\n")
         (bindir / "npx").chmod(0o755)
         self.env = patch.dict(os.environ, {"AGENT_ORCHESTRATOR_HOME": str(self.root / "state"),
+            "AGENT_ORCHESTRATOR_SKILLS_ROOT": str(self.collection),
             "CODEX_HOME": str(self.root / "codex-home"), "HOME": str(self.root / "home"),
             "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
             "STUB_TRACE": str(self.root / "trace.json"), "STUB_MODE": "normal"})
@@ -110,6 +112,7 @@ class Workflow(unittest.TestCase):
         return task, chat
 
     def test_workspace_without_skills_and_transition_to_repository(self):
+        os.environ["AGENT_ORCHESTRATOR_SKILLS_ROOT"] = str(self.root / "empty collection")
         folder = self.root / "ordinary folder"
         folder.mkdir()
         project = engine.project(self.store, folder)
@@ -166,7 +169,7 @@ class Workflow(unittest.TestCase):
             engine.add_task(self.store, self.project["id"], "Do work", "imaginary")
         self.assertEqual(self.store.tasks(), [])
         task = engine.add_task(self.store, self.project["id"], "Do work", "implementation")
-        (self.repo / ".agents/skills/implementation/SKILL.md").unlink()
+        (self.collection / ".agents/skills/implementation/SKILL.md").unlink()
         with self.assertRaisesRegex(ValueError, "not installed"):
             engine.dispatch(self.store, task)
         self.assertFalse((self.store.root / "worktrees" / task).exists())
@@ -194,7 +197,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.tasks(), [])
 
     def test_one_lead_per_canonical_project(self):
-        same = engine.project(self.store, self.repo / ".agents")
+        subdir = self.repo / "src"
+        subdir.mkdir()
+        same = engine.project(self.store, subdir)
         self.assertEqual(self.project, same)
         self.assertEqual(len(self.store.chats()), 1)
 
@@ -274,14 +279,26 @@ class Workflow(unittest.TestCase):
             engine.start(self.store, self.lead["id"], "hello")
         self.store.write("UPDATE runs SET status='finished' WHERE id='r-existing'")
 
-    def test_requested_skills_bootstrap_command(self):
-        with patch("agent_orchestrator.skills.run", return_value="installed") as run:
-            other = self.root / "empty"
-            other.mkdir()
-            skills.bootstrap(other)
-            argv = run.call_args.args[0]
-            self.assertEqual(argv[:5], ["npx", "--yes", "skills", "add", "https://github.com/vercel-labs/skills"])
-            self.assertIn("find-skills", argv)
+    def test_explicit_skill_commands_install_in_shared_collection(self):
+        def fake_add(argv, destination):
+            self.assertEqual(destination, self.collection.resolve())
+            self.assertEqual(argv[:4], ["npx", "--yes", "skills", "add"])
+            name = argv[argv.index("--skill") + 1]
+            entry = destination / ".agents/skills" / name / "SKILL.md"
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(name)
+            return name
+
+        skills.resolve("find-skills").unlink()
+        with patch.object(skills, "run", side_effect=fake_add) as run:
+            commands.execute(self.store, self.lead["id"], "/bootstrap")
+            self.assertEqual(run.call_args.args[0][4], "https://github.com/vercel-labs/skills")
+            commands.execute(self.store, self.lead["id"], "/setup")
+            commands.execute(self.store, self.lead["id"], "/install ./local-source specialist")
+            self.assertEqual(run.call_args.args[0][4], str((self.repo / "local-source").resolve()))
+        for name in ["find-skills", "specialist", *(name for _, name in skills.PRESETS.values())]:
+            self.assertEqual(skills.resolve(name).read_text(), name)
+        self.assertFalse((self.repo / ".agents").exists())
 
     def test_unicode_layout_and_escape_sanitizing(self):
         self.assertNotIn("\x1b", tui.clean("hi\x1b[31m"))
@@ -319,7 +336,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.one('SELECT verdict FROM reviews WHERE task=?', (task['id'],))['verdict'], 'pass')
         self.assertEqual(self.store.task(task['id'])['status'], 'needs_review')
         self.assertEqual(self.git('status', '--porcelain'), '')
-        self.assertTrue(skills.resolve(self.repo, 'specialist').is_file())
+        self.assertEqual(skills.resolve('specialist'), self.collection.resolve() / ".agents/skills/specialist/SKILL.md")
         self.assertEqual(self.store.one('SELECT input_tokens FROM runs WHERE id=?', (run,))['input_tokens'], 300)
         self.assertIn('features.multi_agent=false', json.loads((self.root / 'trace.json').read_text())['argv'])
 
@@ -353,7 +370,25 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'one to four'):
             engine.prepare_skills(self.repo, {'searches': ['x'] * 5})
         with self.assertRaisesRegex(ValueError, 'HTTPS GitHub'):
-            skills.install_managed(self.repo, 'file:///tmp/bad', 'specialist')
+            skills.install_managed('file:///tmp/bad', 'specialist')
+
+    def test_projects_share_one_catalog_and_prefer_collection_over_global(self):
+        other = self.root / "another project"
+        other.mkdir()
+        second = engine.project(self.store, other)
+        lead = self.store.one("SELECT id FROM chats WHERE project=?", (second["id"],))
+        for location, name in [(self.repo / ".agents/skills", "project-only"),
+                               (Path.home() / ".agents/skills", "global-only"),
+                               (Path(os.environ["CODEX_HOME"]) / "skills", "specialist"),
+                               (self.collection / ".codex/skills", "specialist")]:
+            entry = location / name / "SKILL.md"
+            entry.parent.mkdir(parents=True)
+            entry.write_text(name)
+        listing = json.loads(commands.execute(self.store, self.lead["id"], "/skills"))
+        self.assertEqual(listing, json.loads(commands.execute(self.store, lead["id"], "/skills")))
+        self.assertNotIn("project-only", listing)
+        self.assertEqual(Path(listing["global-only"]), (Path.home() / ".agents/skills/global-only/SKILL.md").resolve())
+        self.assertEqual(Path(listing["specialist"]), (self.collection / ".codex/skills/specialist/SKILL.md").resolve())
 
     def test_lead_answer_preserves_planning_mode(self):
         def reserve(store, chat, prompt, kind, queued_id=None):
