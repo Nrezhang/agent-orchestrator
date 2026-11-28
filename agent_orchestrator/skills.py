@@ -1,9 +1,12 @@
 """Skills CLI integration and concrete worker skill resolution."""
 
+import hashlib
 import os
 import re
 import subprocess
 from pathlib import Path
+
+from .store import data_dir
 
 BOOTSTRAP = ["npx", "--yes", "skills", "add", "https://github.com/vercel-labs/skills",
              "--skill", "find-skills", "--agent", "codex", "--yes"]
@@ -17,7 +20,7 @@ PRESETS = {
 def catalog(project: Path) -> dict[str, Path]:
     """Project skills take precedence over user skills; retain actual source paths."""
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    roots = [codex_home / "skills", Path.home() / ".agents/skills",
+    roots = [managed_root(project) / ".agents/skills", managed_root(project) / ".codex/skills", codex_home / "skills", Path.home() / ".agents/skills",
              project / ".codex/skills", project / ".agents/skills"]
     result = {}
     for root in roots:
@@ -67,3 +70,18 @@ def bootstrap(project: Path) -> str:
     if "find-skills" in catalog(project):
         return "find-skills is already installed"
     return run(BOOTSTRAP, project)
+
+
+def managed_root(project: Path) -> Path:
+    key = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:24]
+    return data_dir() / "skills" / key
+
+
+def install_managed(project: Path, source: str, skill: str) -> str:
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", source):
+        raise ValueError("Automatic skill sources must be HTTPS GitHub repositories")
+    destination = managed_root(project)
+    destination.mkdir(parents=True, exist_ok=True)
+    output = install(destination, source, skill)
+    resolve(project, skill)
+    return output

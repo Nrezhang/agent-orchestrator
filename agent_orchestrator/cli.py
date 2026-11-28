@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("recover", help="mark interrupted runners; preserve branches and chats")
     browser = sub.add_parser("web", help="serve a read-only dashboard on localhost")
     browser.add_argument("--port", type=int, default=4780)
+    browser.add_argument("--demo", action="store_true", help="serve a temporary synthetic team without provider calls")
     watcher = sub.add_parser("watch", help="monitor completions; optionally send desktop notifications")
     watcher.add_argument("--notify", action="store_true")
     watcher.add_argument("--interval", type=float, default=3)
@@ -95,6 +96,13 @@ def watch(store: Store, interval: float, notifications: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "web" and args.demo:
+        with tempfile.TemporaryDirectory(prefix="overseer-web-demo-") as tmp:
+            store = Store(Path(tmp))
+            demo.seed(store)
+            store.close()
+            web.serve(Path(tmp), args.port)
+        return 0
     if args.command == "demo":
         with tempfile.TemporaryDirectory(prefix="agent-orchestrator-demo-") as tmp:
             store = Store(Path(tmp))
@@ -190,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "recover":
             print(f"Recovered {engine.recover(store)} interrupted runners")
         elif args.command == "web":
-            web.serve(store.root, args.port)
+            web.serve(store.root, args.port, monitor_limits=True)
         elif args.command == "watch":
             watch(store, args.interval, args.notify)
         return 0
