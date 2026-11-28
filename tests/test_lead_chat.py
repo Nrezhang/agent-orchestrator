@@ -86,6 +86,24 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
                          'Keep the current database')
 
+    def test_shared_action_needs_a_matching_object(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which button should we remove?', 'decision')
+        request = 'Remove the obsolete migration'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Remove the obsolete button')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
+                         'Remove the obsolete button')
+
+    def test_displayed_label_precedes_other_stored_values(self):
+        self.running('busy')
+        options = [{'label': 'Preview', 'value': 'staging'}, {'label': 'Staging', 'value': 'staging-cluster'}]
+        number = self.store.question('lead', 'Which deployment?', 'decision', options)
+        commands.execute(self.store, 'lead', 'Staging')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'staging-cluster')
+
     def test_single_quantity_question_records_numeric_answer(self):
         self.running('busy')
         number = self.store.question('lead', 'How many retries should we allow?', 'decision')

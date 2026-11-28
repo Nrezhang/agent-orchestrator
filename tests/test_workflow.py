@@ -469,6 +469,17 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
 
+    def test_new_database_name_reaches_waiting_worker(self):
+        self.question_stub(user_decision='Which database should the worker use?')
+        _, worker = self.worker()
+        item = self.wait_question('awaiting_user')
+        commands.execute(self.store, self.lead['id'], 'Use PostgreSQL')
+        response = self.store.one('SELECT response_run FROM lead_questions WHERE id=?', (item['id'],))
+        run = self.wait(response['response_run'])
+        self.assertEqual(run['chat'], worker)
+        self.assertIn('Use PostgreSQL', run['prompt'])
+        self.assertEqual(run['status'], 'finished')
+
     def test_command_reply_resumes_waiting_worker(self):
         self.question_stub(user_decision='What command should the worker run?')
         _, worker = self.worker()

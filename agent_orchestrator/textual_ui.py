@@ -340,7 +340,7 @@ class OverseerApp(App):
         self.set_class(self.size.width < 100, 'narrow')
 
     async def refresh_state(self):
-        if self.refreshing or isinstance(self.screen, ReplyDestination):
+        if self.refreshing or not self.screen_stack or isinstance(self.screen, ReplyDestination):
             return
         self.refreshing = True
         requested = self.selected

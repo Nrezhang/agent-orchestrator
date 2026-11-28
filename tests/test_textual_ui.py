@@ -219,6 +219,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
     async def test_number_can_answer_quantity_or_select_split_option(self):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
         retries = self.store.question('lead', 'How many retries should we allow?', 'decision')
+        version = self.store.question('lead', 'Which API version should the worker target?', 'decision')
         split = self.store.question('lead', 'Use separate feature PRs?', 'decision',
                                     options=['Keep one feature PR', 'Approve this split'])
         app = OverseerApp(self.store, 'lead')
@@ -228,10 +229,10 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             composer.load_text('2')
             composer.focus()
             await pilot.press('enter')
-            self.assertEqual([q['id'] for q in app.screen.questions], [retries, split])
+            self.assertEqual([q['id'] for q in app.screen.questions], [retries, version, split])
             self.assertEqual(composer.text, '2')
-            self.assertEqual(self.store.rows('SELECT id FROM inbox WHERE id IN (?,?) AND closed IS NULL ORDER BY id',
-                                             (retries, split)), [{'id': retries}, {'id': split}])
+            self.assertEqual(self.store.rows('SELECT id FROM inbox WHERE id IN (?,?,?) AND closed IS NULL ORDER BY id',
+                                             (retries, version, split)), [{'id': retries}, {'id': version}, {'id': split}])
             self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
             await pilot.press('enter')
             await app.workers.wait_for_complete()

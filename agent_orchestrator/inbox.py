@@ -68,13 +68,15 @@ def option_value(item, text):
     for index, option in enumerate(options, 1):
         if str(index) == reply.lstrip('0'):
             return option['value']
-    for option in options:
-        if text.strip().casefold() in (option['label'].casefold(), option['value'].casefold()):
-            return option['value']
     wording = re.sub(r'^(?:yes|yeah|yep|please),? ', '', reply.rstrip('.!')).removesuffix(' please')
+    for label in (text.strip().casefold(), wording):
+        for option in options:
+            if label == option['label'].casefold():
+                return option['value']
     for option in options:
-        if wording == option['label'].casefold():
+        if text.strip().casefold() == option['value'].casefold():
             return option['value']
+    for option in options:
         if option['value'] == 'Approve this split' and re.fullmatch(
                 r'yes|(?:separate|seperate|sepereate|split)(?: feature)? (?:prs|pull requests)', wording):
             return option['value']
@@ -103,14 +105,15 @@ def route_reply(items, text):
     if confirmation and len(items) > 1:
         return None, items
     exact = [item for item in items if option_value(item, text) is not None]
-    if reply.isdecimal():
-        numeric = [item for item in items if item in exact or re.search(
-            r'\b(?:how (?:many|much|long)|what (?:number|count|quantity|limit))\b',
-            item['question'].splitlines()[0], re.I)]
-        if numeric:
-            return (numeric[0]['id'], []) if len(numeric) == 1 else (None, numeric)
     open_ended = [item for item in items if not choices(item) and re.match(
         r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
+    if reply.isdecimal():
+        numeric = [item for item in items if item in exact or re.search(
+            r'\b(?:how (?:many|much|long)|what (?:number|count|quantity|limit)|(?:what|which) (?:\w+ )?version)\b',
+            item['question'].splitlines()[0], re.I)]
+        if numeric:
+            candidates = [item for item in items if item in numeric or item in open_ended]
+            return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     value_phrase = re.fullmatch(r'[\w-]+(?: [\w-]+){0,3}[.!]?', reply) and not reply.isdecimal() and not confirmation
     if value_phrase and (exact or not re.search(r'\s', reply)):
         phrase = re.escape(reply.rstrip('.!'))
@@ -134,11 +137,16 @@ def route_reply(items, text):
         # "What should the worker run?" invites an imperative answer.
         verb = action.group(1)
         candidates = []
+        subject = reply[action.end():].strip()
         for item in items:
             question = item['question'].splitlines()[0].casefold()
-            if re.match(r'(?:which|what)\b', question) and (
-                    re.search(rf'\b{verb}\?$', question) or
-                    verb == 'run' and re.match(r'(?:which|what) (?:test |shell |build )?command\b', question)):
+            requested = re.match(r'(?:which|what) (.+?) (?:should|can|will|do|does|would)\b', question)
+            if not requested:
+                continue
+            noun = requested[1].split()[-1]
+            if verb == 'run' and noun == 'command' and subject:
+                candidates.append(item)
+            elif re.search(rf'\b{verb}\?$', question) and re.search(rf'\b{re.escape(noun)}\b', subject):
                 candidates.append(item)
         return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     if confirmation:
@@ -161,8 +169,13 @@ def route_reply(items, text):
         if subject:
             named = [item for item in related if re.search(
                 rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
-            if named:
-                return (named[0]['id'], []) if len(named) == 1 else (None, named)
+            requested = [item for item in open_ended if preference.group() == 'use' and re.match(
+                r'(?:which|what) .+\buse\?$', item['question'].splitlines()[0], re.I)]
+            candidates = [item for item in items if item in named or item in requested]
+            if candidates:
+                if len(candidates) == 1 and (named or re.fullmatch(r'[\w.+-]+', subject)):
+                    return candidates[0]['id'], []
+                return None, candidates
         if preference.group() in ('keep', 'use'):
             return None, []
         return None, related or items
