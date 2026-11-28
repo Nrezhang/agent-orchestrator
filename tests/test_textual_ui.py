@@ -193,6 +193,29 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await app.workers.wait_for_complete()
             self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'private')
 
+    async def test_enter_sees_new_decision_and_preserves_ambiguous_database_reply(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        first = self.store.question('lead', 'Use SQLite or Postgres for reports?', 'decision', options=['SQLite', 'Postgres'])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            # Hold the last displayed snapshot while the ledger gains another decision.
+            with patch.object(app, 'refreshing', True):
+                second = self.store.question('lead', 'Which database should store events?', 'decision')
+                self.assertNotIn(second, [q['id'] for q in app.state['questions']])
+                composer = app.query_one(Composer)
+                composer.load_text('SQLite')
+                composer.focus()
+                await pilot.press('enter')
+                self.assertEqual([q['id'] for q in app.screen.questions], [first, second])
+                self.assertEqual(composer.text, 'SQLite')
+                self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                await pilot.press('down', 'enter')
+                await app.workers.wait_for_complete()
+                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'SQLite')
+                self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
+
     async def test_split_clarification_identifies_both_proposals(self):
         from agent_orchestrator import commands
         from textual.widgets import OptionList

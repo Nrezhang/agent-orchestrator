@@ -55,23 +55,22 @@ class LeadChat(unittest.TestCase):
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
 
-    def test_open_question_clarifies_unfamiliar_text_and_leaves_new_request_in_queue(self):
+    def test_color_answer_and_unrelated_request(self):
         self.running('busy')
         number = self.store.question('lead', 'Which color should the header use?', 'decision')
-        clarification = commands.execute(self.store, 'lead', 'Midnight blue')
-        self.assertIn(f'/answer {number}', clarification)
-        self.assertIn('New message to Lead', clarification)
-        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
         commands.execute(self.store, 'lead', 'Delete the obsolete migration')
         self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Delete the obsolete migration')
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Midnight blue')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'Midnight blue')
 
     def test_shared_topic_alone_cannot_close_a_decision(self):
         self.running('busy')
         number = self.store.question('lead', 'Should exports be public?', 'decision')
-        request = 'Document the exports API'
-        commands.execute(self.store, 'lead', request)
-        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        requests = ['Document the exports API', 'Use the exports API to build a dashboard']
+        for request in requests:
+            commands.execute(self.store, 'lead', request)
+        self.assertEqual([row['prompt'] for row in self.store.rows('SELECT prompt FROM lead_queue ORDER BY id')], requests)
         clarification = commands.execute(self.store, 'lead', 'The exports API')
         self.assertIn(f'/answer {number}', clarification)
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])

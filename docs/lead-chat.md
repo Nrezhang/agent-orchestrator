@@ -1,7 +1,8 @@
 # Talking with the Lead
 
 Press Enter in the Lead composer to answer an open question in the current
-project. Type a free-text reply, a suggested label, or its number (starting at
+project. Enter checks the ledger for newly opened questions even before the
+next screen refresh. Type a free-text reply, a suggested label, or its number (starting at
 1). For example, “yes, separate PRs” approves a proposed split. The chat
 records the question, the answer value, and what happened. An unrelated
 request goes into the normal Lead queue. Notices and verification reminders

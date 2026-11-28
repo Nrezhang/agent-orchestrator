@@ -1,6 +1,8 @@
 """Widget-based terminal workspace. Provider work and ledger reads stay off the UI loop."""
 from __future__ import annotations
 
+from contextlib import closing
+
 import asyncio
 import sqlite3
 import sys
@@ -20,7 +22,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import present, question_preview, route_reply
+from .inbox import present, question_preview, route_project_reply
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -99,10 +101,20 @@ class ConversationLog(RichLog):
         return strip.apply_offsets(x, row)
 
 
-def read_state(root: Path, selected: str, revisions: dict) -> dict:
-    """Read a consistent snapshot on a worker thread, without migrations or verification."""
+def open_reader(root):
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
+    return db
+
+
+def read_reply_route(root, project, text):
+    with closing(open_reader(root)) as db:
+        return route_project_reply(db, project, text)
+
+
+def read_state(root: Path, selected: str, revisions: dict) -> dict:
+    """Read a consistent snapshot on a worker thread, without migrations or verification."""
+    db = open_reader(root)
     try:
         db.execute('BEGIN')
         rows = lambda sql, args=(): [dict(row) for row in db.execute(sql, args)]
@@ -586,7 +598,7 @@ class OverseerApp(App):
 
     @on(Composer.Send)
     @on(Button.Pressed, '#send')
-    def send_message(self):
+    async def send_message(self):
         composer = self.query_one('#composer', Composer)
         text = composer.text.strip()
         if not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected:
@@ -602,7 +614,16 @@ class OverseerApp(App):
         if self.decision_id or text.startswith('/'):
             self.send_to(target, draft_key, text, self.decision_id)
             return
-        number, matches = route_reply(self.pending_decisions(), text)
+        self.sending = True
+        try:
+            number, matches = await asyncio.to_thread(read_reply_route, self.root, self.state['lead']['project'], text)
+        except sqlite3.Error as exc:
+            self.query_one('#notice', Static).update('Could not route reply: ' + str(exc))
+            return
+        finally:
+            self.sending = False
+        if self.draft_key() != draft_key or composer.text.strip() != text:
+            return
         if matches:
             def choose(number):
                 if number is not None and self.lead_id == target and self.draft_key() == draft_key:

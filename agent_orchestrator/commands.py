@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import engine, skills, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import option_value, question_preview, route_reply
+from .inbox import option_value, question_preview, route_project_reply
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -49,12 +49,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     root = Path(project["path"])
     if not line.startswith("/"):
         if chat['role'] == 'lead':
-            decisions = store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
-                LEFT JOIN lead_questions q ON q.inbox_id=i.id
-                WHERE c.project=? AND i.closed IS NULL AND i.question NOT LIKE 'Review required:%'
-                AND (q.status='awaiting_user' OR (q.id IS NULL AND i.category='decision'))
-                ORDER BY i.id""", (project['id'],))
-            number, matches = route_reply(decisions, line)
+            number, matches = route_project_reply(store.db, project['id'], line)
             if number is not None:
                 return answer_item(store, chat, number, line)
             if matches:

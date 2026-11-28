@@ -85,6 +85,15 @@ def question_preview(item):
     return ' '.join(item['question'].split())[:120]
 
 
+def route_project_reply(db, project, text):
+    rows = db.execute("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
+        LEFT JOIN lead_questions q ON q.inbox_id=i.id
+        WHERE c.project=? AND i.closed IS NULL AND i.question NOT LIKE 'Review required:%'
+        AND (q.status='awaiting_user' OR (q.id IS NULL AND i.category='decision'))
+        ORDER BY i.id""", (project,))
+    return route_reply([dict(row) for row in rows], text)
+
+
 def route_reply(items, text):
     """Return a bound decision ID or a list of questions needing clarification."""
     if not items:
@@ -94,12 +103,24 @@ def route_reply(items, text):
     if confirmation and len(items) > 1:
         return None, items
     exact = [item for item in items if option_value(item, text) is not None]
+    open_ended = [item for item in items if not choices(item) and re.match(
+        r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
+    value_phrase = re.fullmatch(r'[\w-]+(?: [\w-]+){0,3}[.!]?', reply) and not reply.isdecimal() and not confirmation
+    if value_phrase and (exact or not re.search(r'\s', reply)):
+        phrase = re.escape(reply.rstrip('.!'))
+        # A named choice can also answer a different question in free text.
+        plausible = [item for item in items if item in exact or item in open_ended or
+                     re.search(rf'(?<!\w){phrase}(?!\w)', item['question'], re.I)]
+        if len(plausible) > 1:
+            return None, plausible
     if exact:
         return (exact[0]['id'], []) if len(exact) == 1 else (None, exact)
     if not reply or reply.endswith('?'):
         return None, []
     if re.match(r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|'
                 r'what|how|why|when|new request|new message)\b', reply):
+        return None, []
+    if re.match(r'^(?:please )?use\s+.+\s+to\s+[a-z]+\b', reply):
         return None, []
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
@@ -135,8 +156,13 @@ def route_reply(items, text):
         return None, items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
+    if re.fullmatch(r'(?:(?:light|dark|deep|pale|midnight|navy|sky|forest|olive|bright)[ -])?'
+                    r'(?:blue|green|red|yellow|orange|purple|pink|black|white|gr[ae]y|brown|teal)|'
+                    r'#[0-9a-f]{3}(?:[0-9a-f]{3})?', reply.rstrip('.!')):
+        colors = [item for item in open_ended if re.search(r'\bcolou?r\b', item['question'], re.I)]
+        if colors:
+            return (colors[0]['id'], []) if len(colors) == 1 else (None, colors)
     if not related:
         # An answer can introduce entirely new vocabulary. Ask before consuming it.
-        related = [item for item in items if not choices(item) and re.match(
-            r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
+        related = open_ended
     return None, related
