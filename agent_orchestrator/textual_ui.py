@@ -22,7 +22,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Input, Label, OptionList, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .features import read_project_check
+from .features import CheckSettingsFileError, ProjectCheckConfigurationError, read_project_check
 from .inbox import present, terminal_items
 from .engine import account_limits, parse_json
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
@@ -111,14 +111,18 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                         continue
                     if isinstance(findings, list) and q['detail'].startswith('QA found issues: ' + '; '.join(map(str, findings)) + '.'):
                         q['findings'] = json.dumps(findings)
+        settings_error = None
         try:
             configured = bool(read_project_check(root, lead['project']))
-        except ValueError:
+        except CheckSettingsFileError as exc:
+            configured = False
+            settings_error = str(exc)
+        except ProjectCheckConfigurationError:
             configured = False
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage, 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
                 'tasks': tasks, 'activity': {m['chat']: m['text'] for m in activity},
-                'questions': questions, 'inbox': terminal_items(questions, tasks, chats, lead['project'], configured)}
+                'questions': questions, 'inbox': terminal_items(questions, tasks, chats, lead['project'], configured, settings_error)}
     finally:
         db.close()
 
@@ -281,13 +285,10 @@ class InboxDetail(ModalScreen):
             elif action == 'review':
                 command = f"/review {self.item['task']}"
             else:
-                for number in self.item.get('members', [self.item['id']]):
-                    await asyncio.to_thread(background, self.app.root, self.lead, f'/dismiss {number}')
-                self.dismiss()
-                return
+                command = f"/dismiss {self.item['id']}"
             show_status('Working…')
             await asyncio.to_thread(background, self.app.root, self.lead, command,
-                                    configuration_ids=self.item['members'] if action == 'configure' else None,
+                                    configuration_ids=self.item.get('members'),
                                     inbox_id=self.item['id'] if action in ('check', 'review') else None)
             self.dismiss()
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:

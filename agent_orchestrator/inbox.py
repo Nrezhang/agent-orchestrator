@@ -73,7 +73,7 @@ def configuration_notice(q):
         q['kind'] == 'notice' and q['detail'].startswith(CHECK_NOTICE_PREFIX) and q['detail'].endswith(suffixes))
 
 
-def terminal_items(notices, tasks, chats, project, configured):
+def terminal_items(notices, tasks, chats, project, configured, settings_error=None):
     """Build project-scoped actions from recorded IDs and the current worker state."""
     tasks = {t['id']: t for t in tasks if t['project'] == project}
     chats = {c['id']: c for c in chats if c['project'] == project}
@@ -123,11 +123,15 @@ def terminal_items(notices, tasks, chats, project, configured):
                           context=task.get('title') or q['context'], detail=detail, actions=actions))
     if missing:
         affected = dict.fromkeys(f'{title} ({tid})' if tid else title for _, tid, title in missing)
+        kind, title, actions = ('notice', 'Project check configured', ['dismiss']) if configured else (
+            'configuration', 'Project check needed', ['configure'])
+        detail = '\n'.join(affected)
+        if settings_error:
+            kind, title, actions = 'configuration', 'Repair checks.json', []
+            detail = settings_error + '\n\nAffected tasks\n' + detail
         items.append(dict(id=missing[0][0], project=project, chat=None, task=None, activity_chat=None,
-                          kind='notice' if configured else 'configuration',
-                          title='Project check configured' if configured else 'Project check needed',
-                          context='Affected tasks', detail='\n'.join(affected),
-                          members=[n for n, _, _ in missing], actions=['dismiss'] if configured else ['configure']))
+                          kind=kind, title=title, context='Affected tasks', detail=detail,
+                          members=[n for n, _, _ in missing], actions=actions))
     rank = {'decision': 0, 'configuration': 1, 'error': 1, 'review': 2, 'verification': 3}
     return sorted(items, key=lambda item: rank.get(item['kind'], 4))
 

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import commands, demo, lead_chat
+from agent_orchestrator import commands, demo, engine, lead_chat
 from agent_orchestrator.store import Store
 
 
@@ -155,6 +155,37 @@ class LeadChat(unittest.TestCase):
         self.store.write("UPDATE lead_questions SET status='routing',inbox_id=NULL WHERE id='q-demo'")
         with self.assertRaisesRegex(ValueError, 'Decision options'):
             engine.resolve_worker_question(self.store, 'q-demo', {'question': 'Show archived?', 'options': [{'label': 'Invalid'}]})
+
+    def test_decision_completion_rolls_back_together_and_recovers_old_open_items(self):
+        item = self.store.one("SELECT * FROM lead_questions WHERE id='q-demo'")
+        number = item['inbox_id']
+        self.store.write("""CREATE TRIGGER fail_close BEFORE UPDATE OF closed ON inbox
+                            BEGIN SELECT RAISE(ABORT, 'close failed'); END""")
+
+        def reserve_reply(*args, **kwargs):
+            self.store.write("UPDATE lead_questions SET status='answering',response_run='r-demo-active' WHERE id='q-demo'")
+            self.store.write('UPDATE inbox SET answer=? WHERE id=?', (kwargs['decision_answer'], number))
+
+        with patch.object(engine, 'resume_question_agent', side_effect=reserve_reply):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'close failed'):
+                commands.execute(self.store, 'lead', f'/answer {number} Keep them')
+        for recovering in (False, True):
+            if recovering:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'close failed'):
+                    engine.recover_questions(self.store)
+            self.assertEqual(self.store.one("SELECT status FROM lead_questions WHERE id='q-demo'")['status'], 'answering')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        self.store.write('DROP TRIGGER fail_close')
+        engine.recover_questions(self.store)
+        self.assertEqual(self.store.one("SELECT status FROM lead_questions WHERE id='q-demo'")['status'], 'answered')
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        self.store.write('UPDATE inbox SET closed=NULL WHERE id=?', (number,))
+        with patch.object(engine, 'start') as start:
+            engine.recover_questions(self.store)
+            start.assert_not_called()
+        recovered = self.store.one('SELECT closed,answer FROM inbox WHERE id=?', (number,))
+        self.assertIsNotNone(recovered['closed'])
+        self.assertEqual(recovered['answer'], 'Keep them')
 
     def test_reset_excludes_old_vision_from_new_question_mediation(self):
         from agent_orchestrator import engine

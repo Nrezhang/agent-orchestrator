@@ -278,6 +278,77 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((app.root / 'checks.json').exists())
             self.assertEqual(self.store.one("SELECT check_command FROM features WHERE id='f'")['check_command'], '[]')
 
+    async def test_group_dismissal_requires_current_members_and_configured_check(self):
+        import fcntl
+
+        path = self.store.root / 'checks.json'
+        members = [self.store.question('lead', 'Missing check', category='check_configuration', task_id=t['id'])
+                   for t in self.store.tasks()]
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+        path.write_text('{"p-demo":["check"]}')
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for change in ('close later member', 'remove check', 'no change'):
+                with self.subTest(change=change):
+                    self.store.write('UPDATE inbox SET closed=NULL WHERE id=?', (members[-1],))
+                    path.write_text('{"p-demo":["check"]}')
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(members[0]))
+                    listing.focus()
+                    await pilot.press('enter')
+
+                    def change_before_lock(file, operation):
+                        if change == 'close later member':
+                            other = Store(app.root)
+                            try:
+                                commands.execute(other, 'lead', f'/dismiss {members[-1]}')
+                            finally:
+                                other.close()
+                        elif change == 'remove check':
+                            path.write_text('{}')
+                        return flock(file, operation)
+
+                    with patch.object(fcntl, 'flock', side_effect=change_before_lock):
+                        await pilot.click('#inbox-dismiss')
+                        await app.workers.wait_for_complete()
+                    closed = [self.store.one('SELECT closed FROM inbox WHERE id=?', (n,))['closed'] for n in members]
+                    if change == 'no change':
+                        self.assertTrue(all(closed))
+                    else:
+                        self.assertIsNone(closed[0])
+                        self.assertEqual(closed[-1] is None, change == 'remove check')
+                        self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                        await pilot.press('escape')
+
+    async def test_unreadable_settings_offer_file_repair_and_preserve_other_projects(self):
+        number = self.store.question('lead', 'Missing check', category='check_configuration', task_id='t-design')
+        path = self.store.root / 'checks.json'
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for invalid, error in (('{"other":["keep"],', 'Expecting'), ('[]', 'expected a JSON object')):
+                with self.subTest(invalid=invalid):
+                    path.write_text(invalid)
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+                    body = str(app.screen.query_one('#inbox-detail Static').render())
+                    for expected in ('Repair checks.json', error, 'Repair or restore', 't-design'):
+                        self.assertIn(expected, body)
+                    self.assertFalse(app.screen.query('#inbox-configure'))
+                    self.assertFalse(app.screen.query('#inbox-dismiss'))
+                    with self.assertRaises(features.CheckSettingsFileError):
+                        commands.execute(self.store, 'lead', '/feature-check replacement')
+                    self.assertEqual(path.read_text(), invalid)
+                    await pilot.press('escape')
+            path.write_text('{"other":["keep"]}')
+            commands.execute(self.store, 'lead', '/feature-check new-check', configuration_ids=[number])
+            self.assertEqual(features.read_project_check(app.root, 'other'), ['keep'])
+
     async def test_long_title_and_git_errors_keep_inbox_actions_and_drafts_accessible(self):
         self.store.write("UPDATE tasks SET title=? WHERE id='t-design'", ('Long task ' * 20,))
         number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']

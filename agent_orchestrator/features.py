@@ -25,12 +25,30 @@ class ProjectCheckConfigurationError(ValueError):
     """The project has no usable configured check command."""
 
 
-def read_project_check(root, project_id):
+class CheckSettingsFileError(ProjectCheckConfigurationError):
+    """The settings file must be repaired before project entries can be edited."""
+
+
+def read_check_settings(root):
     path = root / "checks.json"
     try:
-        command = json.loads(path.read_text())[project_id]
-    except (OSError, ValueError, KeyError, TypeError):
+        settings = json.loads(path.read_text())
+        if not isinstance(settings, dict):
+            raise ValueError("expected a JSON object mapping project IDs to commands")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CheckSettingsFileError(
+            f"Cannot load {path}: {exc}. Repair or restore the settings file, preserving other projects' commands, then reopen Inbox."
+        ) from exc
+    return settings
+
+
+def read_project_check(root, project_id):
+    settings = read_check_settings(root)
+    if project_id not in settings:
         raise ProjectCheckConfigurationError("Configure this project's check in Lead with /feature-check COMMAND [ARGS]")
+    command = settings[project_id]
     if not valid_check(command):
         raise ProjectCheckConfigurationError("Project check must be a nonempty argument list in checks.json")
     return command
@@ -360,28 +378,30 @@ def _release_dependencies(store, item):
         return False
 
 
+@contextmanager
+def locked_check_settings(store, project_id, configuration_ids):
+    import fcntl
+    with (store.root / "checks.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = read_check_settings(store.root)
+        with store.db:
+            if configuration_ids is not None:
+                store.db.execute('BEGIN IMMEDIATE')
+                inbox.require_configuration_group(store, project_id, configuration_ids)
+            yield settings
+
+
 def configure_check(store, project_id, argv, *, configuration_ids=None):
     """Update per-project operator configuration without losing concurrent changes."""
-    import fcntl
     import os
     if not argv or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in argv):
         raise ValueError("Supply a check command and its arguments")
-    path = store.root / "checks.json"
-    with (store.root / "checks.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        settings = json.loads(path.read_text()) if path.exists() else {}
-        if not isinstance(settings, dict):
-            raise ValueError("checks.json must be a mapping of project IDs to commands")
+    with locked_check_settings(store, project_id, configuration_ids) as settings:
         if configuration_ids is not None and valid_check(settings.get(project_id)):
             raise ValueError('A project check is already configured. Return to Inbox for current actions.')
-        with store.db:
-            if configuration_ids is not None:
-                # Keep dismissal from changing the group between validation and saving.
-                store.db.execute('BEGIN IMMEDIATE')
-                inbox.require_configuration_group(store, project_id, configuration_ids)
-            settings[project_id] = argv
-            with tempfile.NamedTemporaryFile(mode="w", dir=store.root, delete=False) as file:
-                file.write(dumps(settings))
-            os.replace(file.name, path)
-            store.db.execute("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
-                             (dumps(argv), project_id))
+        settings[project_id] = argv
+        store.db.execute("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
+                         (dumps(argv), project_id))
+        with tempfile.NamedTemporaryFile(mode="w", dir=store.root, delete=False) as file:
+            file.write(dumps(settings))
+        os.replace(file.name, store.root / "checks.json")

@@ -772,8 +772,7 @@ def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
         raise ValueError("This decision is no longer awaiting an answer")
     decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
     resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
-    store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
-    store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["inbox_id"]))
+    finish_question(store, item, answer)
     store.message(item["lead"], "you", answer)
     return "Decision sent to the worker."
 
@@ -793,14 +792,23 @@ def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer
     return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
 
 
+def finish_question(store: Store, item: dict, answer: str | None = None) -> None:
+    with store.db:
+        store.db.execute("UPDATE lead_questions SET status='answered' WHERE id=?", (item["id"],))
+        if item["inbox_id"] is not None:
+            store.db.execute("UPDATE inbox SET answer=COALESCE(?,answer),closed=COALESCE(closed,?) WHERE id=?",
+                             (answer, time.time(), item["inbox_id"]))
+
+
 def recover_questions(store: Store) -> None:
+    # Repair decisions left open by older versions after the response was delivered.
+    store.write("""UPDATE inbox SET closed=? WHERE closed IS NULL AND id IN
+                   (SELECT inbox_id FROM lead_questions WHERE status='answered')""", (time.time(),))
     for item in store.rows("SELECT * FROM lead_questions WHERE status IN ('routing','answering')"):
         if item["response_run"]:
             response = store.one("SELECT status FROM runs WHERE id=?", (item["response_run"],))
             if response["status"] in ("running", "finished"):
-                store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (item["id"],))
-                if item["inbox_id"]:
-                    store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["inbox_id"]))
+                finish_question(store, item)
             elif item["status"] == "answering":
                 store.write("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id=?", (item["id"],))
             else:

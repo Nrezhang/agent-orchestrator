@@ -139,10 +139,17 @@ def execute(store: Store, chat_id: str, line: str, *, configuration_ids=None, in
     if cmd == "/dismiss":
         if not tail.strip().isdigit():
             raise ValueError("Usage: /dismiss INBOX_NUMBER")
-        item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
-        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
-            raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
-        store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
+        number = int(tail.strip())
+        if configuration_ids is not None:
+            with features.locked_check_settings(store, project['id'], configuration_ids) as settings:
+                if number != configuration_ids[0] or not features.valid_check(settings.get(project['id'])):
+                    raise ValueError('This item changed. Return to Inbox for current actions.')
+                for member in configuration_ids:
+                    dismiss_notice(store, project['id'], member)
+            return "Configuration notices dismissed."
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            dismiss_notice(store, project['id'], number)
         return "Inbox item dismissed."
     if cmd == "/answer":
         number, _, answer = tail.partition(" ")
@@ -187,3 +194,10 @@ def owned_task(store: Store, chat: dict, id_: str) -> dict:
     if task["project"] != chat["project"]:
         raise ValueError("That task belongs to a different project")
     return task
+
+
+def dismiss_notice(store, project_id, number):
+    item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (number, project_id))
+    if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
+        raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
+    store.db.execute("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
