@@ -481,7 +481,7 @@ class OverseerApp(App):
             if role == 'agent':
                 body = agent_text(body)
             elif role == 'desk':
-                body = desk_text(body)
+                body = desk_text(body, self.activity_details)
             elif role in ('tool', 'check', 'error'):
                 body = activity_text(role, body, self.activity_details)
             if not body:

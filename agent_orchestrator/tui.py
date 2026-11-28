@@ -68,8 +68,8 @@ def wrap(text: str, columns: int) -> list[str]:
     return lines
 
 
-def desk_text(text: str) -> str:
-    """Present useful system feedback without runner IDs or skill paths."""
+def desk_text(text: str, details: bool = False) -> str:
+    """Present system feedback and expand recorded skill paths on request."""
     heading, newline, body = text.partition("\n")
     if heading == "Message queued for Lead:":
         return text
@@ -80,15 +80,17 @@ def desk_text(text: str) -> str:
         return ""
     if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text.startswith("Using ") or text == "Workspace assistant | current folder":
         return ""
-    text = re.sub(r" \(c-[\w-]+\)", "", text)
-    text = re.sub(r"(\d+) tasks added\..*", r"\1 tasks added to the team.", text)
-    text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
     try:
         value = json.loads(text)
     except (ValueError, TypeError, RecursionError):
-        return text
+        value = None
     if isinstance(value, dict) and value and all(isinstance(path, str) and path.endswith("SKILL.md") for path in value.values()):
+        if details:
+            return "Available skills:\n" + "\n".join(f"{name}: {path}" for name, path in value.items())
         return "Available skills: " + ", ".join(value)
+    text = re.sub(r" \(c-[\w-]+\)", "", text)
+    text = re.sub(r"(\d+) tasks added\..*", r"\1 tasks added to the team.", text)
+    text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
     return text
 
 
@@ -148,6 +150,8 @@ def agent_text(text: str) -> str:
                     or not isinstance(group.get("tasks"), list)):
                 return text
     elif sections and isinstance(plan.get("tasks"), list):
+        if not set(plan) <= {"summary", "tasks", "question", "options", "review_skill"}:
+            return text
         groups = [plan]
     else:
         return text
@@ -168,8 +172,10 @@ def agent_text(text: str) -> str:
         if isinstance(tasks, list):
             entries = []
             for task in tasks:
-                if not isinstance(task, dict) or not isinstance(task.get("title"), str):
-                    continue
+                if (not isinstance(task, dict) or not isinstance(task.get("title"), str)
+                        or not set(task) <= {"title", "skill", "prompt", "definition_of_done"}
+                        or not all(isinstance(v, str) for v in task.values())):
+                    return text
                 lines = ["• " + task["title"]]
                 for key, label in (("skill", "Skill"), ("prompt", "Scope"), ("definition_of_done", "Definition of done")):
                     if isinstance(task.get(key), str) and task[key]:

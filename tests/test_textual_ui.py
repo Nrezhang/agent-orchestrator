@@ -122,6 +122,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                         "skill": "textual-tui", "definition_of_done": "Verify the CSV round trip"}]}]}))
         example = '{"question":"Color?", "response":"Blue", "examples":["sky"]}'
         self.store.message("frontend", "agent", example)
+        document = json.dumps({"summary": "Example", "tasks": [], "payload": "this is the file to save"}, indent=2)
+        self.store.message("frontend", "agent", document)
         geojson = json.dumps({"type": "FeatureCollection", "features": [
             {"type": "Feature", "id": "park", "properties": {},
              "geometry": {"type": "Point", "coordinates": [12, 34]}}]}, indent=2)
@@ -154,6 +156,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(encoded, pane)
                 self.assertIn("Color review finished.\nChanges needed\n• Missing default color", lead)
                 self.assertNotIn(review, lead)
+                self.assertIn(document, worker)
                 self.assertIn(geojson, worker)
                 for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
                                 "Use the saved palette?", "Shows the chosen color", "Depends on: Palette", "• Build picker",
@@ -167,6 +170,25 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(snippet, worker)
                 self.assertEqual("All checks finished" in worker, details)
             self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
+
+    async def test_skills_command_expands_paths_and_keeps_replies_readable(self):
+        path = '/fixture (c-test)/example/SKILL.md'
+        reply = '{"answer":"The reply stays readable."}'
+        self.store.message('lead', 'agent', reply)
+        app = OverseerApp(self.store, 'lead', demo=True)
+        with patch('agent_orchestrator.skills.catalog', return_value={'example': Path(path)}):
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                app.query_one(Composer).load_text('/skills')
+                await pilot.press('enter')
+                log = app.query_one('#chat', RichLog)
+                await wait_for_log_row(pilot, log, 'Available skills: example')
+                self.assertFalse(any(path in line.text for line in log.lines))
+                await pilot.press('ctrl+r')
+                await wait_for_log_row(pilot, log, 'example: ' + path)
+                body = '\n'.join(line.text for line in log.lines)
+                self.assertIn('The reply stays readable.', body)
+                self.assertNotIn(reply, body)
 
     async def test_queued_prompt_keeps_its_literal_body(self):
         from agent_orchestrator.lead_chat import submit
