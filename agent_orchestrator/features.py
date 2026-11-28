@@ -7,7 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import engine
+from . import engine, inbox
 from .store import dumps, uid
 
 
@@ -360,7 +360,7 @@ def _release_dependencies(store, item):
         return False
 
 
-def configure_check(store, project_id, argv, *, only_if_missing=False):
+def configure_check(store, project_id, argv, *, configuration_ids=None):
     """Update per-project operator configuration without losing concurrent changes."""
     import fcntl
     import os
@@ -372,11 +372,16 @@ def configure_check(store, project_id, argv, *, only_if_missing=False):
         settings = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(settings, dict):
             raise ValueError("checks.json must be a mapping of project IDs to commands")
-        if only_if_missing and valid_check(settings.get(project_id)):
+        if configuration_ids is not None and valid_check(settings.get(project_id)):
             raise ValueError('A project check is already configured. Return to Inbox for current actions.')
-        settings[project_id] = argv
-        with tempfile.NamedTemporaryFile(mode="w", dir=store.root, delete=False) as file:
-            file.write(dumps(settings))
-        os.replace(file.name, path)
-        store.write("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
-                    (dumps(argv), project_id))
+        with store.db:
+            if configuration_ids is not None:
+                # Keep dismissal from changing the group between validation and saving.
+                store.db.execute('BEGIN IMMEDIATE')
+                inbox.require_configuration_group(store, project_id, configuration_ids)
+            settings[project_id] = argv
+            with tempfile.NamedTemporaryFile(mode="w", dir=store.root, delete=False) as file:
+                file.write(dumps(settings))
+            os.replace(file.name, path)
+            store.db.execute("UPDATE features SET check_command=? WHERE project=? AND status IN ('building','waiting')",
+                             (dumps(argv), project_id))

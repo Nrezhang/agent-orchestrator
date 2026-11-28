@@ -245,6 +245,71 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             commands.execute(self.store, 'lead', '/feature-check replacement')
             self.assertEqual(features.check_command(self.store, 'p-demo'), ['replacement'])
 
+    async def test_dismissed_member_prevents_group_configuration_after_dialog_reread(self):
+        import fcntl
+
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
+                         review_skill,created,updated) VALUES('f','p-demo','Feature','','base','main','f','qa',0,0)""")
+        members = [self.store.question('lead', 'Missing check', category='check_configuration', task_id=t['id'])
+                   for t in self.store.tasks()]
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+
+        def dismiss_before_lock(file, operation):
+            other = Store(app.root)
+            try:
+                commands.execute(other, 'lead', f'/dismiss {members[-1]}')
+            finally:
+                other.close()
+            return flock(file, operation)
+
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(members[0]))
+            listing.focus()
+            await pilot.press('enter')
+            app.screen.query_one(Input).value = 'my-check'
+            with patch.object(fcntl, 'flock', side_effect=dismiss_before_lock):
+                await pilot.click('#inbox-configure')
+                await app.workers.wait_for_complete()
+            self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+            self.assertEqual(app.screen.query_one(Input).value, 'my-check')
+            self.assertFalse((app.root / 'checks.json').exists())
+            self.assertEqual(self.store.one("SELECT check_command FROM features WHERE id='f'")['check_command'], '[]')
+
+    async def test_long_title_and_git_errors_keep_inbox_actions_and_drafts_accessible(self):
+        self.store.write("UPDATE tasks SET title=? WHERE id='t-design'", ('Long task ' * 20,))
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 42)) as pilot:
+            composer = app.query_one(Composer)
+            composer.load_text('Unsent Lead draft')
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            await pilot.resize_terminal(40, 16)
+            await pilot.pause()
+            for selector in ('#inbox-check', '#inbox-review', '#inbox-back'):
+                button = app.screen.query_one(selector)
+                x, y = button.region.center
+                self.assertIs(app.screen.get_widget_at(int(x), int(y))[0], button)
+            app.screen.query_one(Input).value = 'my-check'
+            app.screen.query_one('#inbox-check').active_effect_duration = 0
+            for error in (subprocess.TimeoutExpired('git diff', 30),
+                          subprocess.CalledProcessError(1, ['git', 'diff'])):
+                with self.subTest(error=type(error).__name__), patch.object(engine, 'fingerprint', side_effect=error):
+                    await pilot.click('#inbox-check')
+                    await app.workers.wait_for_complete()
+                    self.assertIn(str(error), str(app.screen.query_one('#action-status').render()))
+                    self.assertEqual(app.screen.query_one(Input).value, 'my-check')
+            await pilot.click('#inbox-back')
+            self.assertFalse(app.screen.query('#inbox-back'))
+            self.assertEqual(composer.text, 'Unsent Lead draft')
+            self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
     def test_two_reviewers_can_deliver_only_one_mediated_answer(self):
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
         self.store.write("UPDATE inbox SET category='decision' WHERE id=?", (number,))

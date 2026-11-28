@@ -42,7 +42,7 @@ Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. 
 """
 
 
-def execute(store: Store, chat_id: str, line: str, *, check_if_missing=False, inbox_id=None) -> str:
+def execute(store: Store, chat_id: str, line: str, *, configuration_ids=None, inbox_id=None) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
@@ -101,7 +101,7 @@ def execute(store: Store, chat_id: str, line: str, *, check_if_missing=False, in
         return '\n\n'.join(lines) or 'No features yet. Tell the Lead what you want to build.'
     if cmd == '/feature-check':
         argv = shlex.split(tail)
-        features.configure_check(store, project['id'], argv, only_if_missing=check_if_missing)
+        features.configure_check(store, project['id'], argv, configuration_ids=configuration_ids)
         return 'Feature check configured; it has not been run: ' + shlex.join(argv)
     if cmd == '/feature-retry':
         item = store.one('SELECT id FROM features WHERE id=? AND project=?', (tail.strip(), project['id']))

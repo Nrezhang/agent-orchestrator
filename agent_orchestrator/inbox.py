@@ -62,6 +62,17 @@ def present(items, chats, tasks, questions):
     return result
 
 
+CHECK_NOTICE_PREFIX = 'Checks need configuration or attention for '
+
+
+def configuration_notice(q):
+    # Older ledgers stored configuration errors only in the notice text.
+    suffixes = (": Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                ": Project check must be a nonempty argument list in checks.json")
+    return q.get('category') == 'check_configuration' or (
+        q['kind'] == 'notice' and q['detail'].startswith(CHECK_NOTICE_PREFIX) and q['detail'].endswith(suffixes))
+
+
 def terminal_items(notices, tasks, chats, project, configured):
     """Build project-scoped actions from recorded IDs and the current worker state."""
     tasks = {t['id']: t for t in tasks if t['project'] == project}
@@ -71,14 +82,9 @@ def terminal_items(notices, tasks, chats, project, configured):
         if q['project'] != project:
             continue
         detail = q['detail']
-        prefix = 'Checks need configuration or attention for '
-        # Older ledgers stored configuration errors only in the notice text.
-        suffixes = (": Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
-                    ": Project check must be a nonempty argument list in checks.json")
-        if q.get('category') == 'check_configuration' or (
-                q['kind'] == 'notice' and detail.startswith(prefix) and detail.endswith(suffixes)):
+        if configuration_notice(q):
             task = tasks.get(q.get('task_id'), {})
-            title = detail.removeprefix(prefix).rsplit(': ', 1)[0]
+            title = detail.removeprefix(CHECK_NOTICE_PREFIX).rsplit(': ', 1)[0]
             missing.append((q['id'], task.get('id'), task.get('title', title)))
             continue
         task = tasks.get(q.get('task_id') or q['task'], {})
@@ -97,7 +103,7 @@ def terminal_items(notices, tasks, chats, project, configured):
                 if not any(c['parent'] == worker['id'] and c['status'] == 'running' for c in chats.values()):
                     actions.append('review')
         if kind == 'notice' and ('still needs corrections after ' in detail or
-                                 detail.startswith(('Could not resume ', prefix, 'Workflow follow-up needs attention:'))):
+                                 detail.startswith(('Could not resume ', CHECK_NOTICE_PREFIX, 'Workflow follow-up needs attention:'))):
             kind, title = 'error', 'Blocker needs attention'
         if kind == 'error' and not activity_chat:
             activity_chat = q['chat']
@@ -137,3 +143,12 @@ def require_task_action(store, number, task_id, action):
         if item['task'] == task_id and action in item['actions']:
             return
     raise ValueError('This item changed. Return to Inbox for current actions.')
+
+
+def require_configuration_group(store, project, numbers):
+    chats = store.chats(project)
+    rows = store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
+                         WHERE c.project=? AND i.closed IS NULL ORDER BY i.created,i.id""", (project,))
+    notices = present(rows, chats, [], store.rows('SELECT * FROM lead_questions WHERE inbox_id IS NOT NULL'))
+    if not numbers or [q['id'] for q in notices if configuration_notice(q)] != numbers:
+        raise ValueError('This item changed. Return to Inbox for current actions.')

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -229,14 +230,14 @@ class InboxDetail(ModalScreen):
     def compose(self):
         item = self.item
         with Vertical(id='inbox-dialog'):
-            yield Static(Text(clean(item['title'] + ' · ' + item['context'])), classes='dialog-title')
             with VerticalScroll(id='inbox-detail'):
-                yield Static(Text(clean(item['detail'])))
+                title = clean(item['title'] + ' · ' + item['context'])
+                yield Static(Text.assemble((title, 'bold'), '\n\n', clean(item['detail'])))
+                yield Static('', id='action-status', markup=False)
             if any(a in item['actions'] for a in ('configure', 'check')):
                 yield Input(placeholder='Check command and arguments', id='check-input')
             for action in item['actions']:
                 yield Button(ACTIONS[action], id='inbox-' + action)
-            yield Static('', id='action-status', markup=False)
             yield Button('Back to Inbox', id='inbox-back')
 
     def action_close(self):
@@ -254,21 +255,26 @@ class InboxDetail(ModalScreen):
 
     async def apply(self, action):
         status = self.query_one('#action-status', Static)
+
+        def show_status(text):
+            status.update(text)
+            self.call_after_refresh(status.scroll_visible, animate=False)
+
         try:
             state = await asyncio.to_thread(read_state, self.app.root, self.lead, {})
             if self.app.lead_id != self.lead or self.item not in state.get('inbox', []) or action not in self.item['actions']:
-                status.update('This item changed. Return to Inbox for current actions.')
+                show_status('This item changed. Return to Inbox for current actions.')
                 return
             if action in ('answer', 'activity'):
                 self.dismiss((action, self.item))
                 return
             if self.app.demo:
-                status.update('Preview only. Open a project to take this action.')
+                show_status('Preview only. Open a project to take this action.')
                 return
             if action in ('configure', 'check'):
                 args = self.query_one(Input).value.strip()
                 if not args:
-                    status.update('Enter a check command and its arguments.')
+                    show_status('Enter a check command and its arguments.')
                     self.query_one(Input).focus()
                     return
                 command = '/feature-check ' + args if action == 'configure' else f"/verify {self.item['task']} {args}"
@@ -279,12 +285,13 @@ class InboxDetail(ModalScreen):
                     await asyncio.to_thread(background, self.app.root, self.lead, f'/dismiss {number}')
                 self.dismiss()
                 return
-            status.update('Working…')
-            await asyncio.to_thread(background, self.app.root, self.lead, command, check_if_missing=action == 'configure',
+            show_status('Working…')
+            await asyncio.to_thread(background, self.app.root, self.lead, command,
+                                    configuration_ids=self.item['members'] if action == 'configure' else None,
                                     inbox_id=self.item['id'] if action in ('check', 'review') else None)
             self.dismiss()
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            status.update(clean(str(exc)))
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            show_status(clean(str(exc)))
         finally:
             self.busy = False
 
@@ -324,7 +331,6 @@ class OverseerApp(App):
     #inbox-detail { height: 1fr; }
     #inbox-dialog Button { width: 100%; height: 1; min-height: 1; border: none; }
     #inbox-dialog Button:focus { text-style: bold reverse; }
-    .dialog-title { text-style: bold; height: auto; }
     #questions { height: 1fr; }
     #usage { height: auto; max-height: 3; padding: 0 1; color: $text-muted; background: $panel; }
     .narrow #workspace { layout: vertical; }
