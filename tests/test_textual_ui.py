@@ -261,9 +261,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Launchpad answer')
 
-    async def test_typing_and_sending_during_switch_preserve_both_drafts(self):
+    def delayed_other_project(self):
         import threading
-        from textual.events import MouseDown, MouseUp, Paste
         from agent_orchestrator.textual_ui import read_state
 
         self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
@@ -274,9 +273,47 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         def delayed_read(root, selected, revisions, project):
             if project == 'other':
                 reading.set()
-                release.wait(5)
+                release.wait()
             return read_state(root, selected, revisions, project)
 
+        return reading, release, delayed_read
+
+    async def test_switch_back_before_read_finishes_resets_decision_recipient(self):
+        reading, release, delayed_read = self.delayed_other_project()
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
+            project = app.query_one('#project-select', Select)
+            decision = app.query_one('#decision-select', Select)
+            composer = app.query_one(Composer)
+            number = app.pending_decisions()[0]['id']
+            composer.load_text('Message for Lead')
+            decision.value = number
+            await pilot.pause()
+            composer.load_text('Answer to decision')
+            with patch('agent_orchestrator.textual_ui.read_state', side_effect=delayed_read):
+                project.value = 'other'
+                try:
+                    self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                    project.value = 'p-demo'
+                    await pilot.pause()
+                    self.assertEqual(app.pending_project, 'p-demo')
+                finally:
+                    release.set()
+                await app.workers.wait_for_complete()
+            await pilot.pause()
+            self.assertEqual((app.selected, decision.value), ('lead', 0))
+            self.assertEqual(composer.text, 'Message for Lead')
+            with patch('agent_orchestrator.textual_ui.background') as send:
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', 'Message for Lead')
+            decision.value = number
+            await pilot.pause()
+            self.assertEqual(composer.text, 'Answer to decision')
+
+    async def test_typing_and_sending_during_switch_preserve_both_drafts(self):
+        from textual.events import MouseDown, MouseUp, Paste
+        reading, release, delayed_read = self.delayed_other_project()
         app = OverseerApp(self.store, 'lead')
         async with app.run_test(size=(120, 45)) as pilot:
             project = app.query_one('#project-select', Select)

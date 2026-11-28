@@ -360,13 +360,14 @@ class OverseerApp(App):
             for id_, (revision, messages) in state['messages'].items():
                 self.revisions[id_], self.messages[id_] = revision, messages
             lead = state['lead']
-            if self.lead_id != lead['id']:
+            if self.lead_id != lead['id'] or self.pending_project == lead['project']:
                 composer = self.query_one('#composer', Composer)
                 if self.lead_id:
                     self.drafts[self.draft_key()] = composer.text
                 self.query_one('#notice', Static).update('')
                 self.lead_id = lead['id']
                 self.decision_id = 0
+                self.decision_signature = None
                 composer.load_text(self.drafts.get(self.lead_id, ''))
             self.update_decisions()
             queued = next((q['count'] for q in state['queued'] if q['chat'] == self.lead_id), 0)
