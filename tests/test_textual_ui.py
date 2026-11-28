@@ -116,8 +116,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.message("lead", "agent", json.dumps({
             "summary": "One decision", "question": "Which color?", "tasks": [],
             "options": [{"label": "Sky blue", "value": "blue"}, {"label": "Mint", "value": "green"}]}))
-        self.store.message("lead", "agent", json.dumps({"features": [
-            {"title": "Color picker", "criteria": "Shows the chosen color", "tasks": [{"title": "Build picker"}]}]}))
+        self.store.message("lead", "agent", json.dumps({"question": "Use the saved palette?", "features": [
+            {"title": "Color picker", "criteria": "Shows the chosen color", "depends_on": "Palette",
+             "tasks": [{"title": "Build picker", "prompt": "Export chosen colors",
+                        "skill": "textual-tui", "definition_of_done": "Verify the CSV round trip"}]}]}))
+        example = '{"question":"Color?", "response":"Blue", "examples":["sky"]}'
+        self.store.message("frontend", "agent", example)
+        blank_error = "{'message': '', 'code': 'quota_exceeded'}"
+        self.store.message("frontend", "error", blank_error)
         self.store.message("frontend", "agent", '{"verdict":"fail","findings":["Missing default color"]}')
         self.store.message("frontend", "tool", event_text({
             "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
@@ -141,9 +147,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(reply, pane)
                     self.assertNotIn(encoded, pane)
                 for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
-                                "Shows the chosen color", "• Build picker"):
+                                "Use the saved palette?", "Shows the chosen color", "Depends on: Palette", "• Build picker",
+                                "Scope: Export chosen colors", "Definition of done: Verify the CSV round trip"):
                     self.assertIn(snippet, lead)
-                for snippet in ("Changes needed\n• Missing default color", "$ cat settings\nNo such file",
+                for snippet in (example, "Needs attention\n" + blank_error, "Changes needed\n• Missing default color",
+                                "$ cat settings\nNo such file",
                                 "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
                                 "Expected blue, got green", "Needs attention\nConnection lost"):
                     self.assertIn(snippet, worker)

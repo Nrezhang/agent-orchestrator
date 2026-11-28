@@ -101,17 +101,20 @@ def agent_text(text: str) -> str:
         return text
     if set(plan) <= {"answer", "question"} and isinstance(plan.get("answer"), str) and plan["answer"]:
         return plan["answer"]
+    sections = [plan["summary"]] if isinstance(plan.get("summary"), str) else []
     if isinstance(plan.get("question"), str) and plan["question"]:
-        sections = [s for s in (plan.get("summary"), plan["question"]) if isinstance(s, str) and s]
+        if not set(plan) <= {"answer", "summary", "question", "options", "tasks", "features", "review_skill"}:
+            return text
+        sections.append(plan["question"])
         options = choices(plan)
         if options:
             sections.append("\n".join("• " + option["label"] for option in options))
-        return "\n\n".join(sections)
+        if not (plan.get("features") or plan.get("tasks")):
+            return "\n\n".join(sections)
     if "verdict" in plan:
         heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed" if plan["verdict"] == "pass" else "Review update"
         findings = plan.get("findings", [])
         return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if isinstance(findings, list) and findings else "")
-    sections = [plan["summary"]] if isinstance(plan.get("summary"), str) else []
     if isinstance(plan.get("features"), list):
         groups = plan["features"]
     elif sections and any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
@@ -123,11 +126,22 @@ def agent_text(text: str) -> str:
             continue
         if group is not plan:
             sections.extend(v for v in (group.get("title") or group.get("id"), group.get("criteria")) if isinstance(v, str))
+            dependency = group.get("depends_on")
+            if isinstance(dependency, str) and dependency:
+                sections.append("Depends on: " + dependency)
         tasks = group.get("tasks")
         if isinstance(tasks, list):
-            titles = [t["title"] for t in tasks if isinstance(t, dict) and isinstance(t.get("title"), str)]
-            if titles:
-                sections.append("Proposed tasks:\n" + "\n".join("• " + title for title in titles))
+            entries = []
+            for task in tasks:
+                if not isinstance(task, dict) or not isinstance(task.get("title"), str):
+                    continue
+                lines = ["• " + task["title"]]
+                for key, label in (("prompt", "Scope"), ("definition_of_done", "Definition of done")):
+                    if isinstance(task.get(key), str) and task[key]:
+                        lines.append(f"  {label}: {task[key]}")
+                entries.append("\n".join(lines))
+            if entries:
+                sections.append("Proposed tasks:\n" + "\n".join(entries))
     return "\n\n".join(sections) or text
 
 
@@ -161,7 +175,7 @@ def activity_text(role: str, text: str, details: bool) -> str:
             error = ast.literal_eval(text)
         except (ValueError, SyntaxError, RecursionError):
             return text
-        if isinstance(error, dict) and isinstance(error.get("message"), str):
+        if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
             return error["message"] + ("\n" + text if details else "")
     return text
 
