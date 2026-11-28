@@ -66,14 +66,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await check('lead', 'Ready', 'default')
             await check('frontend', 'Working', 'bright_blue')
             await check('design', 'Awaiting review', 'orange1')
-            await check('qa', 'Turn finished', 'medium_purple')
+            await check('qa', 'Turn finished', 'green')
             self.store.write("INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts) "
                              "VALUES('t-design','qa','fail','rev','snapshot',1)")
             await app.refresh_state()
             await check('qa', 'Changes needed', 'red')
             self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
             await app.refresh_state()
-            await check('design', 'Verified (recorded)', 'green')
+            await check('design', 'Verified (recorded)', 'light_sea_green')
 
     async def test_usage_bar_refreshes_totals_and_marks_partial_cost(self):
         from agent_orchestrator.textual_ui import usage_text

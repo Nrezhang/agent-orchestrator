@@ -24,8 +24,8 @@ from .tui import agent_text, background, brief, clean, desk_text, display_status
 
 
 STATUS_STYLES = {
-    'running': 'bright_blue', 'finished': 'medium_purple', 'needs_review': 'orange1',
-    'verified (recorded)': 'green', 'failed': 'red', 'blocked': 'red',
+    'running': 'bright_blue', 'finished': 'green', 'needs_review': 'orange1',
+    'verified (recorded)': 'light_sea_green', 'failed': 'red', 'blocked': 'red',
     'interrupted': 'red', 'changes_needed': 'red',
 }
 
