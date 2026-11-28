@@ -125,7 +125,7 @@ def question_subject(item):
 
 
 DIRECT_REQUEST = re.compile(
-    r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|new request|new message)\b', re.I)
+    r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|new request|new message|what|how|why|when)\b', re.I)
 
 
 def route_reply(items, text):
@@ -184,7 +184,7 @@ def match_reply(items, text):
         return (exact[0]['id'], []) if len(exact) == 1 else (None, exact)
     if not reply or reply.endswith('?'):
         return None, []
-    if DIRECT_REQUEST.match(reply) or re.match(r'^(?:please[, ]+)?(?:what|how|why|when)\b', reply):
+    if DIRECT_REQUEST.match(reply):
         return None, []
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)

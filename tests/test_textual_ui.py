@@ -302,6 +302,29 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(title, clarification)
             self.assertEqual(composer.text, reply)
 
+    async def test_status_inquiry_goes_to_lead_while_title_question_stays_open(self):
+        from agent_orchestrator.textual_ui import ReplyDestination
+        title = self.store.question('lead', 'What should the pull request title be?', 'decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('What is the progress?')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertNotIsInstance(app.screen, ReplyDestination)
+            self.assertEqual(self.store.one('SELECT prompt,kind FROM lead_queue'),
+                             {'prompt': 'What is the progress?', 'kind': 'autoplan'})
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            composer.load_text('Prevent duplicate worker dispatch')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [title])
+            self.assertEqual(composer.text, 'Prevent duplicate worker dispatch')
+            self.assertEqual(len(self.store.rows('SELECT id FROM lead_queue')), 1)
+
     async def test_work_request_can_be_a_pull_request_title(self):
         from textual.widgets import OptionList
         title = self.store.question('lead', 'What should the pull request title be?', 'decision')
