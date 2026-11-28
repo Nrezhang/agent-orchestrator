@@ -180,6 +180,8 @@ def match_reply(items, text):
     exact = [item for item in items if option_value(item, text) is not None]
     open_ended = [item for item in items if not choices(item) and re.match(
         r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
+    unclassified = [item for item in open_ended if question_subject(item) not in
+                    ('branch', 'path', 'database', 'color', 'colour')]
     if reply.isdecimal():
         numeric = [item for item in items if item in exact or re.search(
             r'\b(?:how (?:many|much|long)|what (?:number|count|quantity|limit)|(?:what|which) (?:\w+ )?version)\b',
@@ -196,8 +198,7 @@ def match_reply(items, text):
             topic = value_topic(wording)
             subjects = {question_subject(item) for item in exact + mentioned} - {''}
             # Unknown subjects on either side cannot rule out another destination.
-            possible = [item for item in open_ended if ((exact or mentioned) and not topic and
-                        (not subjects or not question_subject(item))) or
+            possible = [item for item in open_ended if item in unclassified or (not subjects and not topic) or
                         question_subject(item) in subjects or
                         (topic and re.search(topic, question_subject(item) or item['question'], re.I))]
             plausible = [item for item in items if item in exact or item in possible or item in mentioned]
@@ -248,7 +249,8 @@ def match_reply(items, text):
             rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
         requested = [item for item in open_ended if preference and preference.group() == 'use' and re.match(
             r'(?:which|what) .+\buse\?$', item['question'].splitlines()[0], re.I)]
-        candidates = [item for item in items if item in named or item in requested or item in typed]
+        candidates = [item for item in items if item in named or item in requested or item in typed
+                      or (typed and item in unclassified)]
         if candidates:
             if len(candidates) == 1 and (named or (typed and not purpose)):
                 return candidates[0]['id'], []

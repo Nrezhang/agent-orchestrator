@@ -118,6 +118,20 @@ class LeadChat(unittest.TestCase):
         preview['question'] = 'Which color should the preview use?'
         self.assertEqual(route_reply([report, preview], 'SQLite'), (1, []))
 
+    def test_typed_values_keep_unclassified_destinations_with_or_without_options(self):
+        from agent_orchestrator.inbox import route_reply
+        for options in (['SQLite', 'Postgres'], []):
+            reports = {'id': 1, 'question': 'Which database should reports use?', 'options': options}
+            for question in ('Choose a storage engine for events.', 'Name a storage engine for events.',
+                             'Specify the storage engine for events.', 'Describe the storage engine for events.',
+                             'Which storage engine should events use?'):
+                events = {'id': 2, 'question': question, 'options': []}
+                with self.subTest(options=options, question=question):
+                    for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
+                        self.assertEqual(route_reply([reports], reply), (1, []))
+                        self.assertEqual(route_reply([reports, events], reply), (None, [reports, events]))
+                        self.assertEqual(route_reply([events, reports], reply), (None, [events, reports]))
+
     def test_punctuated_unclassified_replies_need_a_question_destination(self):
         self.store.write('UPDATE inbox SET closed=1')
         self.running('busy')
