@@ -136,6 +136,49 @@ class Features(unittest.TestCase):
         self.assertEqual(gh.call_count, 1)
         self.assertTrue(features.feature(self.store, 'f-test')['pr'].endswith('/2'))
 
+    def test_followup_requires_the_recorded_open_pr_before_push(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        recorded = 'https://github.com/Test/Repo/pull/7#discussion'
+        self.store.write("UPDATE features SET pr=? WHERE id=?", (recorded, item['id']))
+        other = dict(url='https://github.com/test/repo/pull/8', state='OPEN', headRefName=item['branch'],
+                     baseRefName=item['target_branch'], isCrossRepository=False)
+        original_git = engine.git
+
+        def git(cwd, *args):
+            self.assertNotEqual(args[0], 'push', 'Follow-up attempted to push without its recorded PR')
+            return original_git(cwd, *args)
+
+        with patch.object(features, 'github_repo', return_value='test/repo'), patch.object(engine, 'git', side_effect=git):
+            for result in ([other], []):
+                with self.subTest(result=result), patch.object(features, 'gh', return_value=dumps(result)) as gh:
+                    with self.assertRaisesRegex(ValueError, 'recorded PR'):
+                        features.publish(self.store, item)
+                    gh.assert_called_once()
+                    self.assertEqual(features.feature(self.store, item['id'])['pr'], recorded)
+
+    def test_merge_confirmed_during_followup_publication_is_preserved(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=? WHERE id=?", (url + '#issuecomment-123', item['id']))
+        original_git = engine.git
+
+        def git(cwd, *args):
+            if args[0] == 'push':
+                features.refresh_pr(self.store, url)
+                return ''
+            return original_git(cwd, *args)
+        listed = dict(url=url, state='OPEN', headRefName=item['branch'], baseRefName=item['target_branch'],
+                      isCrossRepository=False)
+        with patch.object(features, 'github_repo', return_value='test/repo'), patch.object(engine, 'git', side_effect=git), \
+                patch.object(features, 'gh', side_effect=[dumps([listed]), dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})]):
+            features.advance(self.store, item['id'])
+        self.assertEqual(features.feature(self.store, item['id'])['status'], 'merged')
+        self.assertEqual(self.store.one("SELECT state FROM pull_requests WHERE url=?", (url,))['state'], 'MERGED')
+
     def test_dirty_worker_and_stale_evidence_cannot_publish(self):
         _, cwd = self.worker('frontend')
         self.worker('backend')

@@ -295,6 +295,8 @@ def publish(store, item):
                              "--state", "all", "--json", "url,state,headRefName,baseRefName,isCrossRepository", "--limit", "100"))
     if not isinstance(existing, list) or len(existing) > 1 or any(not isinstance(pr, dict) for pr in existing):
         raise ValueError("Could not identify a unique feature pull request")
+    if item["pr"] and (not existing or pr_url(existing[0].get("url")) != pr_url(item["pr"])):
+        raise ValueError("Branch lookup did not return this feature's recorded PR")
     if existing and existing[0].get("state") != "OPEN":
         raise ValueError("This feature PR is already closed or merged; start a new feature for further work")
     if existing and (existing[0].get("headRefName") != item["branch"] or existing[0].get("baseRefName") != item["target_branch"]):
@@ -323,11 +325,12 @@ def publish(store, item):
     if not url or not url.startswith(pr_prefix):
         raise ValueError("GitHub did not return a pull request URL")
     with store.db:
-        store.db.execute("UPDATE features SET status='pr_open',pr=?,error='',updated=? WHERE id=?",
-                         (url, time.time(), item["id"]))
+        store.db.execute("""UPDATE features SET status=CASE (SELECT state FROM pull_requests WHERE url=?)
+            WHEN 'MERGED' THEN 'merged' WHEN 'CLOSED' THEN 'closed' ELSE 'pr_open' END,
+            pr=?,error='',updated=? WHERE id=?""", (url, url, time.time(), item["id"]))
         store.db.execute("UPDATE tasks SET pr=? WHERE feature=? OR id=?", (url, item["id"], task["id"]))
     lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (item["project"],))
-    store.message(lead["id"], "desk", f"Feature ready: {item['title']}\n{url}")
+    store.message(lead["id"], "desk", f"Feature PR: {item['title']}\n{url}")
 
 
 def retry(store, feature_id):

@@ -104,8 +104,7 @@ def execute(store, lead: dict, operation: dict) -> str:
 def _repair(store, task, instructions: str, automatic: bool, feature_locked=False) -> str:
     from . import features
 
-    integration = _integration_feature(store, task['id'])
-    owner = integration or (store.one('SELECT * FROM features WHERE id=?', (task['feature'],)) if task.get('feature') else None)
+    owner = _repair_owner(store, task)
     if owner and not feature_locked:
         with features.locked(store, owner['id']) as acquired:
             if not acquired:
@@ -117,6 +116,19 @@ def _repair(store, task, instructions: str, automatic: bool, feature_locked=Fals
     return _start_repair(store, task, instructions, automatic)
 
 
+def _repair_owner(store, task):
+    integration = _integration_feature(store, task['id'])
+    if integration or not task['feature']:
+        return integration
+    return store.one("SELECT * FROM features WHERE id=? AND project=?", (task['feature'], task['project']))
+
+
+def _repair_pr_finished(store, task, owner):
+    url = owner['pr'] if owner else task['pr']
+    return (owner and owner['status'] in ('closed', 'merged')) or bool(store.rows(
+        "SELECT 1 FROM pull_requests WHERE url=pr_url(?) AND state IN ('CLOSED','MERGED')", (url,)))
+
+
 def _start_repair(store, task, instructions: str, automatic: bool) -> str:
     from . import engine
 
@@ -125,17 +137,22 @@ def _start_repair(store, task, instructions: str, automatic: bool) -> str:
         if automatic:
             return ''
         raise ValueError('Wait for the task worker and reviewers before requesting a repair')
-    if automatic:
-        with store.db:
+    store.db.execute("BEGIN IMMEDIATE")
+    with store.db:
+        owner = _repair_owner(store, task)
+        if _repair_pr_finished(store, task, owner):
+            if automatic:
+                return ''
+            raise ValueError('This PR is closed or merged. Start a new feature for further work.')
+        if automatic:
             claimed = store.db.execute("""UPDATE tasks SET status='blocked',repair_attempts=repair_attempts+1
                 WHERE id=? AND status='needs_review' AND repair_attempts<?""", (task['id'], MAX_AUTOMATIC_REPAIRS)).rowcount
-        if not claimed:
-            return ''
-    integration = _integration_feature(store, task['id'])
-    owner = integration or (store.one('SELECT * FROM features WHERE id=?', (task['feature'],)) if task.get('feature') else None)
-    if owner:
-        store.write("UPDATE features SET status=?,error='',updated=? WHERE id=?",
-                    ('repairing' if integration else 'building', time.time(), owner['id']))
+            if not claimed:
+                return ''
+        integration = owner and owner['integration_task'] == task['id']
+        if owner:
+            store.db.execute("UPDATE features SET status=?,error='',updated=? WHERE id=?",
+                             ('repairing' if integration else 'building', time.time(), owner['id']))
     prompt = ('Correct this task in its existing worktree. Keep its original scope and acceptance criteria.\n'
               f"Task: {task['title']}\nOriginal scope: {task['prompt']}\n"
               f"Acceptance criteria: {task.get('definition_of_done', '')}\nFindings/direction:\n{instructions}")
@@ -155,7 +172,7 @@ def _start_repair(store, task, instructions: str, automatic: bool) -> str:
 def _automatic_repair(store, task, findings: str, integration_locked=False) -> None:
     from . import features
 
-    owner = _integration_feature(store, task['id']) or (store.one('SELECT * FROM features WHERE id=?', (task['feature'],)) if task.get('feature') else None)
+    owner = _repair_owner(store, task)
     if owner and not integration_locked:
         with features.locked(store, owner['id'], wait=True) as acquired:
             if not acquired or store.one('SELECT status FROM features WHERE id=?', (owner['id'],))['status'] in ('integrating', 'publishing'):
@@ -170,12 +187,15 @@ def _automatic_repair_locked(store, task, findings: str) -> None:
     if task['status'] != 'needs_review':
         return
     lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (task['project'],))
-    integration = _integration_feature(store, task['id'])
+    owner = _repair_owner(store, task)
+    integration = owner and owner['integration_task'] == task['id']
     if task['repair_attempts'] >= MAX_AUTOMATIC_REPAIRS:
+        if _repair_pr_finished(store, task, owner):
+            return
         store.write("UPDATE tasks SET status='blocked',updated=? WHERE id=?", (time.time(), task['id']))
         if integration:
             store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?",
-                        ('Automatic repair budget exhausted. ' + findings[:1600], time.time(), integration['id']))
+                        ('Automatic repair budget exhausted. ' + findings[:1600], time.time(), owner['id']))
         store.question(lead['id'], f"{task['title']} still needs corrections after {MAX_AUTOMATIC_REPAIRS} automatic attempts. "
                        "Inspect the findings and ask the Lead to repair this task with specific direction.\n" + findings)
         return
@@ -185,7 +205,7 @@ def _automatic_repair_locked(store, task, findings: str) -> None:
             store.message(lead['id'], 'desk', message + ' Checks and independent review will run again after it finishes.')
     except (OSError, ValueError) as exc:
         if integration:
-            store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?", (str(exc), time.time(), integration['id']))
+            store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?", (str(exc), time.time(), owner['id']))
         store.question(lead['id'], f"Could not resume {task['title']}: {exc}")
 
 

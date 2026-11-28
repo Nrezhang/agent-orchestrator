@@ -78,8 +78,10 @@ retry the waiting feature to refresh its dependency status.
 
 Follow-up implementation can start from the feature's verified integration
 revision and update the same open PR after fresh combined checks and review.
+Before pushing a follow-up, Overseer checks that the branch lookup returns the
+recorded PR and that it is open. A missing or different PR blocks publication.
 Once GitHub confirms closure or merge, start a new feature for further work.
-This also applies when an earlier follow-up is still building.
+This also applies to repairs requested by task ID and to follow-ups already building.
 
 ## Failure and recovery
 
