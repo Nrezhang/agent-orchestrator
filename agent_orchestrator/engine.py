@@ -755,7 +755,9 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
 
 
 def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
-    item = store.one("SELECT * FROM lead_questions WHERE id=? AND status='awaiting_user'", (question_id,))
+    item = store.one("SELECT * FROM lead_questions WHERE id=?", (question_id,))
+    if item["status"] != "awaiting_user":
+        raise ValueError("This decision is no longer awaiting an answer")
     decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
     resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
     store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))

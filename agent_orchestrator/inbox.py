@@ -19,7 +19,7 @@ def choices(item):
 def present(items, chats, tasks, questions):
     by_chat = {chat['id']: chat for chat in chats}
     by_worker = {task['chat']: task for task in tasks if task.get('chat')}
-    decisions = {q['inbox_id']: q for q in questions if q['status'] == 'awaiting_user'}
+    decisions = {q['inbox_id']: q for q in questions if q['inbox_id'] is not None}
     result = []
     for item in items:
         chat = by_chat.get(item['chat'], {})
@@ -32,7 +32,10 @@ def present(items, chats, tasks, questions):
         summary = text
         action = 'Inspect the details with the Lead. Dismiss this notice only if it is resolved or outdated.'
         command = f"/dismiss {item['id']}"
-        if decision or item.get('category') == 'decision':
+        if decision and decision['status'] != 'awaiting_user':
+            kind, title = 'response', 'Decision response received'
+            action, command = 'Follow the responding agent’s progress.', '/tasks'
+        elif decision or item.get('category') == 'decision':
             kind, title = 'decision', 'Your decision is needed'
             action = 'Reply in the Lead chat to resume the waiting agent.'
             command = f"/answer {item['id']} YOUR RESPONSE"
@@ -55,7 +58,7 @@ def present(items, chats, tasks, questions):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or source.get('name', 'Agent'), project=chat.get('project'),
-                           action=action, command=command, task=task.get('id'), options=choices(item)))
+                           action=action, command=command, task=task.get('id'), options=[] if kind == 'response' else choices(item)))
     return result
 
 
@@ -80,10 +83,11 @@ def terminal_items(notices, tasks, chats, project, configured):
         kind = q['kind']
         title = q['title']
         actions = []
+        activity_chat = None
         if kind == 'decision':
             actions.append('answer')
-        elif task and worker.get('status') == 'running':
-            actions.append('activity')
+        elif worker.get('status') == 'running':
+            activity_chat = worker['id']
         elif kind in ('review', 'verification') or detail.startswith('Automatic review could not start:'):
             if task.get('status') == 'needs_review' and worker:
                 actions.append('check')
@@ -92,9 +96,11 @@ def terminal_items(notices, tasks, chats, project, configured):
         if kind == 'notice' and ('still needs corrections after ' in detail or
                                  detail.startswith(('Could not resume ', prefix, 'Workflow follow-up needs attention:'))):
             kind, title = 'error', 'Blocker needs attention'
-        if kind == 'error' and not actions and worker:
+        if kind == 'error' and not activity_chat:
+            activity_chat = q['chat']
+        if activity_chat:
             actions.append('activity')
-        if kind not in ('verification', 'decision'):
+        if kind not in ('verification', 'decision', 'response'):
             actions.append('dismiss')
         findings = q.get('findings')
         if kind == 'review' and findings:
@@ -104,11 +110,11 @@ def terminal_items(notices, tasks, chats, project, configured):
                     '\n'.join(f'{key}: {value}' for key, value in f.items()) if isinstance(f, dict)
                     else str(f)) for i, f in enumerate(values, 1))
         items.append(dict(id=q['id'], project=project, chat=q['chat'], task=task.get('id'),
-                          worker=worker.get('id'), kind=kind, title=title,
+                          activity_chat=activity_chat, kind=kind, title=title,
                           context=task.get('title') or q['context'], detail=detail, actions=actions))
     if missing:
         affected = dict.fromkeys(f'{title} ({tid})' if tid else title for _, tid, title in missing)
-        items.append(dict(id=missing[0][0], project=project, chat=None, task=None, worker=None,
+        items.append(dict(id=missing[0][0], project=project, chat=None, task=None, activity_chat=None,
                           kind='notice' if configured else 'configuration',
                           title='Project check configured' if configured else 'Project check needed',
                           context='Affected tasks', detail='\n'.join(affected),

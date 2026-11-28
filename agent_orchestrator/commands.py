@@ -4,7 +4,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features, planning
+from . import engine, skills, lead_chat, features, planning, lead_actions
 from .store import Store, dumps
 from .inbox import choices
 
@@ -23,7 +23,7 @@ HELP = """Describe work in the lead chat, or use:
 /feature-retry FEATURE_ID  retry integration/publication after resolving a blocker
 /dispatch TASK_ID          start a worker in a separate Git worktree
 /dispatch all              dispatch all planned independent tasks
-/review TASK_ID [SKILL]     independent QA review (default verification-before-completion)
+/review TASK_ID [SKILL]     independent QA review using the assigned skill unless overridden
 /verify TASK_ID COMMAND    run an explicit check in the worker's worktree
 /link TASK_ID PR_URL       attach a pull request to a task
 /inbox                     show questions, failed runs and pending reviews
@@ -116,7 +116,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if len(args) not in (1, 2):
             raise ValueError("Usage: /review TASK_ID [QA_SKILL]")
         owned_task(store, chat, args[0])
-        return "Review started: " + engine.review(store, args[0], args[1] if len(args) == 2 else "verification-before-completion")
+        return "Review started: " + engine.review(store, args[0], args[1] if len(args) == 2 else lead_actions.review_skill(store, args[0]))
     if cmd == "/verify":
         args = shlex.split(tail)
         if len(args) < 2:
@@ -139,7 +139,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if not tail.strip().isdigit():
             raise ValueError("Usage: /dismiss INBOX_NUMBER")
         item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
-        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
+        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],)):
             raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
         store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
         return "Inbox item dismissed."
@@ -161,7 +161,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
         if splits:
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
+        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],))
         if decisions:
             return engine.answer_worker_decision(store, decisions[0]["id"], answer)
         target = store.chat(item["chat"])

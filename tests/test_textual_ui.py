@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from textual.widgets import TabbedContent, RichLog, Select, OptionList, Input, Static
 from textual.containers import VerticalScroll
-from agent_orchestrator import demo
+from agent_orchestrator import commands, demo, engine
 from agent_orchestrator.store import Store
-from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
+from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard, read_state
 
 
 async def wait_for_log_row(pilot, log, text):
@@ -189,6 +189,61 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Project check configured', str(listing.get_option_at_index(1).prompt))
                 self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
                 self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    def test_two_reviewers_can_deliver_only_one_mediated_answer(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write("UPDATE inbox SET category='decision' WHERE id=?", (number,))
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        second = Store(self.store.root)
+        self.addCleanup(second.close)
+        resume = engine.resume_question_agent
+
+        def answer_while_first_is_delivering(*args, **kwargs):
+            run = resume(*args, **kwargs)
+            state = read_state(second.root, 'lead', {})
+            item = next(i for i in state['inbox'] if i['id'] == number)
+            self.assertNotIn('answer', item['actions'])
+            self.assertNotIn('dismiss', item['actions'])
+            self.assertEqual(item['task'], 't-nav')
+            with self.assertRaisesRegex(ValueError, 'no longer awaiting'):
+                commands.execute(second, 'lead', f'/answer {number} Second reply')
+            return run
+
+        with patch.object(engine, 'resume_question_agent', side_effect=answer_while_first_is_delivering), \
+                patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                patch('agent_orchestrator.engine.subprocess.Popen') as launch, \
+                patch.object(commands.lead_chat, 'submit') as lead_submit:
+            launch.return_value.pid = 12345
+            commands.execute(self.store, 'lead', f'/answer {number} First reply')
+            launch.assert_called_once()
+            lead_submit.assert_not_called()
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'First reply')
+
+    async def test_inbox_review_uses_assignment_and_failure_opens_reporting_chat(self):
+        number = self.store.question('qa', 'Run failed: reviewer could not read the worktree')
+        self.store.write("UPDATE chats SET status='failed' WHERE id='qa'")
+        self.store.write("INSERT INTO automatic_reviews(task,skill) VALUES('t-design','find-bugs')")
+        app = OverseerApp(self.store, 'lead')
+        with patch.object(engine, 'review', return_value='fake-review') as review:
+            async with app.run_test(size=(100, 40)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                await pilot.click('#inbox-activity')
+                await pilot.pause()
+                self.assertEqual(app.query_one('#team-tabs').active, 'activity')
+                self.assertEqual(app.selected, 'qa')
+                await pilot.click('#--content-tab-questions-pane')
+                notice = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")
+                listing.highlighted = listing.get_option_index(str(notice['id']))
+                listing.focus()
+                await pilot.press('enter')
+                await pilot.click('#inbox-review')
+                await pilot.pause()
+                review.assert_called_once()
+                self.assertEqual(review.call_args.args[1:], ('t-design', 'find-bugs'))
 
     async def test_review_details_repair_activity_and_stale_actions(self):
         findings = [dict(severity='medium', detail='Read every wrapped word. ' * 5) for _ in range(30)]

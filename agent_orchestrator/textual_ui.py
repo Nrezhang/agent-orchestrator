@@ -213,7 +213,7 @@ class AgentCard(Static, can_focus=True):
         self.action_open()
 
 
-ACTIONS = {'answer': 'Answer decision', 'activity': 'Open worker Activity', 'configure': 'Configure project check',
+ACTIONS = {'answer': 'Answer decision', 'activity': 'Open agent Activity', 'configure': 'Configure project check',
            'check': 'Run check', 'review': 'Request independent review', 'dismiss': 'Dismiss notice'}
 
 
@@ -527,7 +527,7 @@ class OverseerApp(App):
         if result:
             action, item = result
             if action == 'activity':
-                await self.open_agent(AgentCard.Open(item['worker']))
+                await self.open_agent(AgentCard.Open(item['activity_chat']))
             else:
                 self.query_one('#decision-select', Select).value = item['id']
                 self.select_decision(item['id'])

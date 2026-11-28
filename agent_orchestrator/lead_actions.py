@@ -94,11 +94,14 @@ def execute(store, lead: dict, operation: dict) -> str:
     if action == 'check':
         code = engine.operator_verify(store, task['id'], features.check_command(store, lead['project']))
         return f"Check for {task['title']} {'passed' if code == 0 else f'failed (exit {code})'}."
-    assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task['id'],))
-    integration = _integration_feature(store, task['id'])
-    skill = integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
-    engine.review(store, task['id'], skill)
+    engine.review(store, task['id'], review_skill(store, task['id']))
     return f"Independent review started for {task['title']}."
+
+
+def review_skill(store, task_id):
+    assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task_id,))
+    integration = _integration_feature(store, task_id)
+    return integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
 
 
 def _repair(store, task, instructions: str, automatic: bool, feature_locked=False) -> str:
