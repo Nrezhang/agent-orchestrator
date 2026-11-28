@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import curses
 from functools import lru_cache
 import json
 import locale
 import re
+import shlex
 import sys
 import time
 import unicodedata
 
 from . import commands
 from .graph import active_tree
+from .inbox import choices
 from .store import Store
 
 
@@ -65,21 +68,31 @@ def wrap(text: str, columns: int) -> list[str]:
     return lines
 
 
-def desk_text(text: str) -> str:
-    """Present useful system feedback without runner IDs or skill paths."""
-    if text.startswith("0 tasks added."):
+def desk_text(text: str, details: bool = False) -> str:
+    """Present system feedback and expand recorded skill paths on request."""
+    heading, newline, body = text.partition("\n")
+    if heading == "Message queued for Lead:":
+        return text
+    if newline and re.fullmatch(r".+ \([\w-]+\) finished\.", heading):
+        heading = re.sub(r" \(c-[\w-]+\) finished\.$", " finished.", heading)
+        return heading + newline + agent_text(body)
+    count = re.fullmatch(r"(\d+) tasks added\.(?: Use /features to see their progress\.| /tasks to inspect; /dispatch TASK_ID to run\.)?", text)
+    if count:
+        return "" if count[1] == "0" else f"{count[1]} tasks added to the team."
+    if re.fullmatch(r"Using [^\n]+ \| [^\n]+", text):
+        return text if details else ""
+    if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text == "Workspace assistant | current folder":
         return ""
-    if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text.startswith("Using ") or text == "Workspace assistant | current folder":
-        return ""
-    text = re.sub(r" \(c-[\w-]+\)", "", text)
-    text = re.sub(r"(\d+) tasks added\..*", r"\1 tasks added to the team.", text)
-    text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
     try:
         value = json.loads(text)
-    except (ValueError, TypeError):
-        return text
+    except (ValueError, TypeError, RecursionError):
+        value = None
     if isinstance(value, dict) and value and all(isinstance(path, str) and path.endswith("SKILL.md") for path in value.values()):
+        if details:
+            return "Available skills:\n" + "\n".join(f"{name}: {path}" for name, path in value.items())
         return "Available skills: " + ", ".join(value)
+    if text == "Nothing deployed, merged, or pushed.":
+        return "Your changes are still local; nothing has been published."
     return text
 
 
@@ -92,20 +105,134 @@ def agent_text(text: str) -> str:
         value = value[4:-3]
     try:
         plan = json.loads(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return text
-    if isinstance(plan, dict) and set(plan).issubset({"answer", "question"}):
-        value = plan.get("answer") or plan.get("question")
-        if isinstance(value, str):
-            return value
-    if isinstance(plan, dict) and "verdict" in plan:
-        heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed" if plan["verdict"] == "pass" else "Review update"
-        findings = plan.get("findings", [])
-        return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if isinstance(findings, list) and findings else "")
-    if not isinstance(plan, dict) or not isinstance(plan.get("summary"), str) or not any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
+    if not isinstance(plan, dict):
         return text
-    titles = [task["title"] for task in plan.get("tasks", []) if isinstance(task, dict) and isinstance(task.get("title"), str)]
-    return plan["summary"] + ("\n\nProposed tasks:\n" + "\n".join(f"• {title}" for title in titles) if titles else "")
+    if set(plan) <= {"answer", "question"} and isinstance(plan.get("answer"), str) and plan["answer"]:
+        return plan["answer"]
+    if set(plan) == {"operation"}:
+        operation = plan["operation"]
+        if (not isinstance(operation, dict) or set(operation) - {"action", "feature", "task", "instructions"}
+                or operation.get("action") not in ("status", "repair", "check", "review", "retry")
+                or not all(isinstance(v, str) and v.strip() for v in operation.values())):
+            return text
+        return "\n".join(f"{key.capitalize()}: {operation[key]}" for key in
+                         ("action", "feature", "task", "instructions") if key in operation)
+    sections = [plan["summary"]] if isinstance(plan.get("summary"), str) else []
+    if isinstance(plan.get("question"), str) and plan["question"]:
+        if not set(plan) <= {"answer", "summary", "question", "options", "tasks", "features", "review_skill"}:
+            return text
+        sections.append(plan["question"])
+        try:
+            options = choices(plan)
+        except RecursionError:
+            return text
+        if options:
+            sections.append("\n".join("• " + option["label"] for option in options))
+        if not (plan.get("features") or plan.get("tasks")):
+            return "\n\n".join(sections)
+    if plan.get("verdict") in ("pass", "fail") and isinstance(plan.get("findings"), list):
+        findings = plan["findings"]
+        heading = "Changes needed" if findings or plan["verdict"] == "fail" else "Review passed"
+        return "\n".join([heading, *sections, *("• " + str(item) for item in findings)])
+    if "searches" in plan or "installs" in plan:
+        if not set(plan) <= {"summary", "searches", "installs"}:
+            return text
+        searches, installs = plan.get("searches", []), plan.get("installs", [])
+        if not isinstance(searches, list) or not isinstance(installs, list):
+            return text
+        for query in searches:
+            if not isinstance(query, str):
+                return text
+            sections.append("Search: " + query)
+        for item in installs:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("skill", "source", "reason")):
+                return text
+            sections.append(f"Install: {item['skill']}\nSource: {item['source']}\nReason: {item['reason']}")
+        return "\n\n".join(sections) or text
+    if isinstance(plan.get("features"), list):
+        groups = plan["features"]
+        if not set(plan) <= {"features", "review_skill", "summary", "question", "options"}:
+            return text
+        for group in groups:
+            if (not isinstance(group, dict) or not isinstance(group.get("id") or group.get("title"), str)
+                    or not isinstance(group.get("tasks"), list)):
+                return text
+    elif sections and isinstance(plan.get("tasks"), list):
+        if not set(plan) <= {"summary", "tasks", "question", "options", "review_skill"}:
+            return text
+        groups = [plan]
+    else:
+        return text
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        if group is not plan:
+            if isinstance(group.get("title"), str):
+                sections.append(group["title"])
+            if isinstance(group.get("id"), str):
+                sections.append("Feature ID: " + group["id"])
+            if isinstance(group.get("criteria"), str):
+                sections.append(group["criteria"])
+            dependency = group.get("depends_on")
+            if isinstance(dependency, str) and dependency:
+                sections.append("Depends on: " + dependency)
+        tasks = group.get("tasks")
+        if isinstance(tasks, list):
+            entries = []
+            for task in tasks:
+                if (not isinstance(task, dict) or not isinstance(task.get("title"), str)
+                        or not set(task) <= {"title", "skill", "prompt", "definition_of_done"}
+                        or not all(isinstance(v, str) for v in task.values())):
+                    return text
+                lines = ["• " + task["title"]]
+                for key, label in (("skill", "Skill"), ("prompt", "Scope"), ("definition_of_done", "Definition of done")):
+                    if isinstance(task.get(key), str) and task[key]:
+                        lines.append(f"  {label}: {task[key]}")
+                entries.append("\n".join(lines))
+            if entries:
+                sections.append("Proposed tasks:\n" + "\n".join(entries))
+    if isinstance(plan.get("review_skill"), str) and plan["review_skill"]:
+        sections.append("Review skill: " + plan["review_skill"])
+    return "\n\n".join(sections) or text
+
+
+def activity_text(role: str, text: str, details: bool) -> str:
+    """Describe the ledger record using only the outcome it actually contains."""
+    if role == "check":
+        match = re.match(r"exit (-?\d+):[ \t]+", text)
+        if match:
+            try:
+                argv, end = json.JSONDecoder().raw_decode(text, match.end())
+            except (ValueError, RecursionError):
+                return text
+            if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+                trailing, _, output = text[end:].partition("\n")
+                if trailing.strip():
+                    return text
+                passed = match[1] == "0"
+                result = "Passed" if passed else f"Failed (exit {match[1]})"
+                heading = f"{result}: {shlex.join(argv)}"
+                return heading + ("\n" + output if output and (details or not passed) else "")
+    if role == "tool" and text.startswith("Changes: "):
+        try:
+            changes, end = json.JSONDecoder().raw_decode(text, len("Changes: "))
+        except (ValueError, RecursionError):
+            return text
+        if isinstance(changes, list) and changes and all(isinstance(c, dict) and
+                isinstance(c.get("path"), str) and isinstance(c.get("kind"), str) for c in changes):
+            summary = "\n".join(f"{c['kind'].capitalize()}: {c['path']}" for c in changes)
+            return summary + text[end:] + ("\n" + text if details else "")
+    if role == "error" and text.startswith("{"):
+        # The runner also stores provider error dictionaries using Python's repr.
+        try:
+            error = ast.literal_eval(text)
+        except (ValueError, TypeError, SyntaxError, RecursionError):
+            return text
+        if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+            return error["message"] + ("\n" + text if details else "")
+    return text
 
 
 def conversation_label(entry: dict) -> str:
@@ -245,10 +372,10 @@ def read_input(win, buffer):
     return buffer.feed(keys)
 
 
-def background(root: object, chat: str, text: str, images=()) -> str:
+def background(root: object, chat: str, text: str, images=(), *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
     store = Store(root)
     try:
-        result = commands.execute(store, chat, text, images)
+        result = commands.execute(store, chat, text, images, configuration_ids=configuration_ids, inbox_id=inbox_id, inbox_revision=inbox_revision)
         store.message(chat, "desk", result)
         return result
     except (ValueError, OSError) as exc:

@@ -76,7 +76,11 @@ A 500 ms timer reads a consistent SQLite snapshot through a read-only connection
 Explicit planner questions carry an inbox category; mediated decisions retain
 their `lead_questions` association. Both are protected from dismissal and accept
 a targeted reply from the decision selector or the numbered answer command. Review reminders, QA findings,
-failures and legacy prose remain notices with full evidence available. Counts use
+failures and legacy prose remain notices with full evidence available. The terminal
+groups missing-check notices by project. New task-specific blockers record their
+task ID, and QA notices retain the original findings array. Older QA notices
+look up matching reviewer output when opened and otherwise display the original
+notice. QA notices identify a running repair and its worker in the Inbox list and details. Inbox actions reread the ledger and use the existing command handlers, including attachment retries to the recorded recipient. Decision replies remain pending until provider turn activity confirms delivery. Counts use
 the selected project; task verification status is separate from agent execution.
 
 Usage bars aggregate recorded tokens and priced-run coverage across projects.
@@ -93,8 +97,8 @@ The localhost snapshot additionally supplies a `graph` array with `graph_parent`
 
 ## Terminal summary presentation
 
-Conversation summaries are a display-only transformation. Structured plans and review verdicts become readable text; code and tool logs are collapsed, and long messages are capped with an explicit full-message hint. Ctrl-R restores original messages in either pane without modifying the ledger. Transcript caches include the output mode. Cards omit skill identifiers and repeated project names, preserve recorded parent relationships, and use brief agent summaries instead of raw tool output. Review failures remain visible as “Changes needed.”
+Command events retain available exit codes and provider status in the ledger, including commands with empty output. File-change events retain their status and error details, which remain visible alongside changed paths in both activity modes. MCP tool events identify the server and tool and retain available status and error details. Textual formats ordered ledger messages at display time. Both conversations show full replies and literal user text. Structured plans, questions and review verdicts become readable text. Ctrl-R expands activity details, including successful check output. Transcript caches include the output mode. Cards omit skill identifiers and repeated project names, preserve recorded parent relationships, and use brief agent summaries instead of raw tool output. Review failures remain visible as “Changes needed.”
 
-Activity and question logs render only after their tab is visible and has a usable content width. Transcript cache keys include that width, so reopening tabs and resizing rewraps the original messages instead of retaining zero-width wrapping. Tree gutters show sibling continuation and final-child branches based on normalized parent relationships; gutter heights follow the cards, including their spacing. Deep paths display their last four branch levels while each card retains its explicit parent label. ANSI escape sequences are removed before control-character filtering so installer colors do not leak into chat as escape-code fragments.
+Activity logs render only after their tab is visible and has a usable content width. Transcript cache keys include that width, so reopening tabs and resizing rewraps the original messages instead of retaining zero-width wrapping. Tree gutters show sibling continuation and final-child branches based on normalized parent relationships; gutter heights follow the cards, including their spacing. Deep paths display their last four branch levels while each card retains its explicit parent label. ANSI escape sequences are removed before control-character filtering so installer colors do not leak into chat as escape-code fragments.
 
 ConversationLog extends RichLog with Textual selection offsets, selection extraction, and visual highlighting while preserving styled messages. Updates to a selected conversation wait until selection clears, and changing the selected agent clears old selection coordinates. Ctrl-C uses the screen selection; the editor retains its own copy shortcut. Clipboard writes use Textual's terminal protocol and, on macOS, an asynchronous pbcopy process with a timeout. Tests mock clipboard writes and use synthetic text. Outgoing messages have bordered, tinted panels; delegated prompts say “Instructions” rather than attributing them to the user.
