@@ -95,11 +95,13 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                 SELECT r.chat,r.status,r.started,r.ended,ROW_NUMBER() OVER (PARTITION BY r.chat ORDER BY
                     r.status='running' DESC,r.started DESC,r.rowid DESC) AS position
                 FROM runs r JOIN chats c ON c.id=r.chat WHERE c.role='reviewer'
+                    AND (r.kind LIKE 'review:%' OR r.status='running')
             ) WHERE position=1""")}
         verdicts = {r['chat']: r for r in rows("""
             SELECT r.chat,r.verdict,r.ts FROM reviews r JOIN tasks t ON t.id=r.task
             JOIN chats c ON c.id=r.chat AND c.parent=t.chat AND c.project=t.project
             ORDER BY r.ts,r.id""")}
+        previews = {m['chat']: m for m in activity}
         for reviewer in chats:
             if reviewer['role'] != 'reviewer':
                 continue
@@ -107,8 +109,19 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
             review = verdicts.get(reviewer['id'], {})
             reviewer['review_time'] = max(reviewer['created'], run.get('ended') or run.get('started', 0), review.get('ts', 0))
             reviewer['status'] = run.get('status', reviewer['status'])
-            if review.get('ts', 0) >= run.get('started', 0):
-                reviewer['verdict'] = review.get('verdict')
+            chat_id = reviewer['id']
+            preview = previews.get(chat_id)
+            started = run.get('started', 0)
+            if review and review['ts'] >= started:
+                reviewer['verdict'] = review['verdict']
+                if preview and preview['ts'] > review['ts']:
+                    # Later inbox replies stay in Activity. The card describes the recorded review.
+                    prior = rows("""SELECT text,ts FROM messages WHERE chat=? AND role='agent'
+                                    AND ts BETWEEN ? AND ? ORDER BY id DESC LIMIT 1""",
+                                 (chat_id, started, review['ts']))
+                    previews[chat_id] = prior[0] if prior else {}
+            if preview and preview['ts'] < started:
+                previews.pop(chat_id)
         usage = rows('''SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
             SUM(cost) estimated_cost, COUNT(*) runs, COUNT(cost) priced_runs FROM runs''')[0]
@@ -117,8 +130,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                 'usage': usage,
                 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
                 'tasks': tasks,
-                'activity': {m['chat']: m['text'] for m in activity
-                             if m['ts'] >= runs.get(m['chat'], {}).get('started', 0)},
+                'activity': {id_: m['text'] for id_, m in previews.items() if m},
                 'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
                                      chats, tasks, rows('SELECT * FROM lead_questions'))}
     finally:
@@ -526,7 +538,7 @@ class OverseerApp(App):
                     findings = (line.removeprefix('• ').strip() for line in lines[1:])
                     summary = next((finding for finding in findings if finding), '')
                 if status not in ('running', 'failed', 'interrupted'):
-                    verdict = chat.get('verdict') or {'Changes needed': 'fail', 'Review passed': 'pass'}.get(heading)
+                    verdict = chat.get('verdict')
                     if verdict in ('pass', 'fail'):
                         status = 'changes_needed' if verdict == 'fail' else 'review_passed'
                 summary = clip(summary, 65)

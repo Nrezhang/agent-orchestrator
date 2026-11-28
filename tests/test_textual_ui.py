@@ -313,6 +313,24 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertIn('review-4', app.cards)
         self.assertEqual(self.store.rows('SELECT * FROM reviews'), evidence)
 
+    async def test_followup_chat_cannot_replace_recorded_review(self):
+        write = self.store.write
+        start = self.store.chat('qa')['created'] + 1
+        for id_, kind, offset in [('review-run', 'review:t-design', 0), ('reply-run', 'chat', 3)]:
+            write("""INSERT INTO runs(id,chat,prompt,kind,status,started,ended)
+                     VALUES(?,'qa','',?,'finished',?,?)""", (id_, kind, start + offset, start + offset + 2))
+        for offset, message in [(1, '{"verdict":"fail","findings":["Keyboard focus is lost"]}'),
+                                (4, '{"verdict":"pass","findings":[]}')]:
+            write("INSERT INTO messages(chat,role,text,ts) VALUES('qa','agent',?,?)", (message, start + offset))
+        write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                 VALUES('t-design','qa','fail','abc','fingerprint',?)""", (start + 2,))
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 60)) as pilot:
+            card = app.cards['qa']
+            self.assertEqual(card.last_content[1:], ('Changes needed', '', 'Keyboard focus is lost'))
+            await pilot.click(card)
+            await wait_for_log_row(pilot, app.query_one('#agent-log', RichLog), 'Review passed')
+
     def test_terminal_color_codes_are_removed_without_changing_words(self):
         from agent_orchestrator.tui import clean
         self.assertEqual(clean('\x1b[38;5;248mProgress\x1b[0m\nNext'), 'Progress\nNext')
