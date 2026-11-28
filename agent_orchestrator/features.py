@@ -224,10 +224,14 @@ def refresh_pr(store, url):
     with store.db:
         if store.db.execute("UPDATE pull_requests SET state=?,merge_commit=? WHERE url=? AND attempted=?",
                             (state, oid, url, now)).rowcount:
-            status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}[state]
-            store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr_url(pr)=? AND status!=?
-                AND (status IN ('pr_open','merged','closed') OR (status='blocked' AND ?!='OPEN'))""",
-                (status, now, url, status, state))
+            if state == "OPEN":
+                store.db.execute("""UPDATE features SET status=CASE WHEN error='' THEN 'pr_open' ELSE 'blocked' END,
+                    updated=? WHERE pr_url(pr)=? AND (status IN ('merged','closed')
+                    OR (status='pr_open' AND error!=''))""", (now, url))
+            else:
+                store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr_url(pr)=?
+                    AND status IN ('pr_open','merged','closed','blocked') AND status!=?""",
+                    (state.lower(), now, url, state.lower()))
 
 
 def _recover_operation(store, feature_id):
@@ -344,8 +348,13 @@ def retry(store, feature_id):
                 JOIN pull_requests p ON p.url=pr_url(f.pr) WHERE f.id=? AND p.state IN ('CLOSED','MERGED')""",
                                   (feature_id,))
             if terminal:
-                store.db.execute("UPDATE features SET status=?,updated=? WHERE id=? AND status='blocked'",
-                                 (terminal[0]["status"], time.time(), feature_id))
+                store.db.execute("""UPDATE features SET status=?,updated=?,
+                    error=CASE WHEN status='repairing' AND error='' THEN
+                        'The PR closed or merged before Overseer could check and publish the repair.' ELSE error END
+                    WHERE id=? AND (status='blocked' OR (status='repairing' AND NOT EXISTS (
+                        SELECT 1 FROM tasks t JOIN runs r ON r.chat=t.chat
+                        WHERE t.id=features.integration_task AND r.status='running')))""",
+                    (terminal[0]["status"], time.time(), feature_id))
                 return terminal[0]["pr"]
         result = _retry(store, feature_id)
     if feature(store, feature_id)["status"] == "building" and store.rows(

@@ -227,6 +227,50 @@ class Features(unittest.TestCase):
         gh.assert_not_called()
         self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
 
+    def test_reopening_pr_allows_retry_of_failed_followup_check(self):
+        self.worker('frontend')
+        self.worker('backend')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=?,check_command=? WHERE id='f-test'",
+                         (url, dumps([sys.executable, '-c', 'raise SystemExit(1)'])))
+        failed = self.integrate()
+        self.assertEqual(failed['status'], 'blocked')
+        with patch.object(features, 'gh', side_effect=['{"state":"CLOSED"}', '{"state":"OPEN"}']):
+            features.refresh_pr(self.store, url)
+            self.assertEqual(features.retry(self.store, 'f-test'), url)
+            self.store.write("UPDATE pull_requests SET attempted=0 WHERE url=?", (url,))
+            features.refresh_pr(self.store, url)
+        reopened = features.feature(self.store, 'f-test')
+        self.assertEqual((reopened['status'], reopened['error']), ('blocked', failed['error']))
+        with patch.object(engine, 'review', side_effect=self.review) as review:
+            features.retry(self.store, 'f-test')
+        task = failed['integration_task']
+        checks = self.store.rows("SELECT exit_code FROM checks WHERE task=? ORDER BY id", (task,))
+        self.assertEqual([check['exit_code'] for check in checks], [1, 0])
+        review.assert_called_once_with(self.store, task, 'qa')
+
+    def test_integration_repair_finishing_after_merge_reconciles_feature(self):
+        from agent_orchestrator.lead_actions import after_worker
+
+        self.worker('frontend')
+        self.worker('backend')
+        task = self.integrate()['integration_task']
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=?,status='repairing' WHERE id='f-test'", (url,))
+        self.store.write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+            VALUES('repair',?,'Repair integration','chat','running',?)""",
+                         (self.store.task(task)['chat'], time.time()))
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+        self.assertEqual(features.retry(self.store, 'f-test'), url)
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'repairing')
+        self.store.write("UPDATE runs SET status='finished' WHERE id='repair'")
+        with patch.object(engine, 'verify') as verify, patch.object(engine, 'review') as review:
+            after_worker(self.store, task)
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'merged')
+        verify.assert_not_called()
+        review.assert_not_called()
+
     def test_pr_closes_while_followup_integration_check_is_running(self):
         from concurrent.futures import ThreadPoolExecutor
         from agent_orchestrator.textual_ui import read_state

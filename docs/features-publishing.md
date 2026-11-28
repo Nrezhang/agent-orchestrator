@@ -83,6 +83,8 @@ recorded PR and that it is open. A missing or different PR blocks publication.
 Once GitHub confirms closure or merge, start a new feature for further work.
 This also applies to repairs requested by task ID and to follow-ups already building.
 Retrying a blocked feature with a confirmed closed or merged PR returns its link and preserves the failure details.
+If GitHub reopens that PR, the failed follow-up becomes blocked again so retry can rerun its checks and review.
+An integration repair already running when the PR closes or merges can finish. Overseer then records the terminal PR status and skips further checks and publication.
 
 ## Failure and recovery
 
