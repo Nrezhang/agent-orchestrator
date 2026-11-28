@@ -32,7 +32,7 @@ from .tui import activity_text, agent_text, background, clean, clip, desk_text, 
 
 
 STATUS_STYLES = {
-    'running': 'bright_blue', 'finished': 'green', 'needs_review': 'orange1',
+    'verification_blocked': 'orange1', 'running': 'bright_blue', 'finished': 'green', 'needs_review': 'orange1',
     'verified (recorded)': 'light_sea_green', 'failed': 'red', 'blocked': 'red',
     'interrupted': 'red', 'changes_needed': 'red', 'review_passed': 'green',
 }
@@ -855,7 +855,7 @@ class OverseerApp(App):
                 heading = lines[0] if lines else ''
                 relation = ''
                 summary = heading or ('Review in progress' if status == 'running' else 'Updates will appear here')
-                if heading in ('Changes needed', 'Review passed', 'Review update'):
+                if heading in ('Changes needed', 'Review passed', 'Review update', 'Verification unavailable'):
                     findings = (line.removeprefix('• ').strip() for line in lines[1:])
                     summary = next((finding for finding in findings if finding), '')
                 if status not in ('running', 'failed', 'interrupted'):

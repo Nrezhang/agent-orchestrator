@@ -115,7 +115,7 @@ def _repair(store, task, instructions: str, automatic: bool, feature_locked=Fals
             if not acquired:
                 raise ValueError('Wait for feature integration or publication before requesting a repair')
             current = store.one('SELECT * FROM features WHERE id=?', (owner['id'],))
-            if current['status'] in ('integrating', 'publishing'):
+            if current['status'] in ('integrating', 'publishing', 'drafting'):
                 raise ValueError('Wait for feature integration or publication before requesting a repair')
             return _start_repair(store, task, instructions, automatic)
     return _start_repair(store, task, instructions, automatic)
@@ -180,7 +180,7 @@ def _automatic_repair(store, task, findings: str, integration_locked=False) -> N
     owner = _repair_owner(store, task)
     if owner and not integration_locked:
         with features.locked(store, owner['id'], wait=True) as acquired:
-            if not acquired or store.one('SELECT status FROM features WHERE id=?', (owner['id'],))['status'] in ('integrating', 'publishing'):
+            if not acquired or store.one('SELECT status FROM features WHERE id=?', (owner['id'],))['status'] in ('integrating', 'publishing', 'drafting'):
                 return
             _automatic_repair_locked(store, task, findings)
     else:
@@ -201,6 +201,8 @@ def _automatic_repair_locked(store, task, findings: str) -> None:
         if integration:
             store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?",
                         ('Automatic repair budget exhausted. ' + findings[:1600], time.time(), owner['id']))
+        from . import recovery
+        recovery.triage(store, task, findings)
         store.question(lead['id'], f"{task['title']} still needs corrections after {MAX_AUTOMATIC_REPAIRS} automatic attempts. "
                        "Inspect the findings and ask the Lead to repair this task with specific direction.\n" + findings, task_id=task['id'])
         return

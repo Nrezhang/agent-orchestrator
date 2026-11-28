@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import commands, demo, engine, features, skills, tui, web
-from .store import Store, dumps
+from .store import Store, dumps, data_dir
 
 
 def parser() -> argparse.ArgumentParser:
@@ -57,6 +57,7 @@ def parser() -> argparse.ArgumentParser:
     watcher = sub.add_parser("watch", help="monitor completions; optionally send desktop notifications")
     watcher.add_argument("--notify", action="store_true")
     watcher.add_argument("--interval", type=float, default=3)
+    sub.add_parser("_maintain", help=argparse.SUPPRESS)
     runner = sub.add_parser("_run", help=argparse.SUPPRESS)
     runner.add_argument("id")
     return p
@@ -114,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 store.close()
         return 0
+    if args.command == '_maintain' and not (data_dir() / 'orchestrator.sqlite3').exists():
+        return 0
     store = Store()
     try:
         if args.command in (None, "open"):
@@ -126,6 +129,9 @@ def main(argv: list[str] | None = None) -> int:
             engine.recover(store)
             with features.monitor_prs(store.root):
                 tui.launch(store, chat)
+        elif args.command == '_maintain':
+            from . import recovery
+            recovery.maintain(store)
         elif args.command == "_run":
             engine.run(store, args.id)
         elif args.command == "status":

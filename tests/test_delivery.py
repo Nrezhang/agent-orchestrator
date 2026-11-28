@@ -34,6 +34,12 @@ if 'You are the engineering lead' in prompt:
     final = json.dumps({'features':groups,'review_skill':'qa'})
 elif 'independent reviewer' in prompt:
     assert not subprocess.check_output(['git','status','--porcelain']).strip()
+    malformed = Path(os.environ['DELIVERY_PRS']).with_name('malformed-review')
+    if os.environ.get('DELIVERY_MALFORMED_REVIEW') and not malformed.exists():
+        malformed.write_text('attempted')
+        print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'invalid review'}}), flush=True)
+        print(json.dumps({'type':'turn.completed'}), flush=True)
+        sys.exit(0)
     marker = Path(os.environ['DELIVERY_PRS']).with_name('failed-review')
     if os.environ.get('DELIVERY_FAIL_COMBINED') and 'Acceptance criteria: alpha works independently' in prompt and not marker.exists():
         marker.write_text('reviewed')
@@ -41,6 +47,11 @@ elif 'independent reviewer' in prompt:
     else:
         final = json.dumps({'verdict':'pass','findings':[]})
 else:
+    interrupted = Path(os.environ['DELIVERY_PRS']).with_name('interrupted-worker')
+    if os.environ.get('DELIVERY_NETWORK_ONCE') and not interrupted.exists():
+        interrupted.write_text('attempted')
+        print(json.dumps({'type':'error', 'message':'Network stream disconnected temporarily'}), flush=True)
+        sys.exit(1)
     match = re.search(r'FILE:(\S+) CONTENT:(\S+)', prompt)
     if 'Task: Integration: Alpha' in prompt:
         path, content = 'alpha.txt', 'alpha-v2'
@@ -66,20 +77,30 @@ GH = r'''
 import fcntl, json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-assert args[:2] in (['pr','list'], ['pr','create']), args
-head = args[args.index('--head')+1]
+assert args[:2] in (['pr','list'], ['pr','create'], ['pr','ready'], ['pr','edit']), args
+head = args[args.index('--head')+1] if '--head' in args else None
 path = Path(os.environ['DELIVERY_PRS'])
 with path.open('a+') as handle:
     fcntl.flock(handle, fcntl.LOCK_EX)
     handle.seek(0)
     prs = json.loads(handle.read() or '[]')
     matches = [item for item in prs if item['headRefName']==head]
+    if args[1] in ('ready', 'edit'):
+        item = next(item for item in prs if item['url']==args[2])
+        if args[1]=='ready':
+            item['isDraft'] = '--undo' in args
+        else:
+            item['body'] = Path(args[args.index('--body-file')+1]).read_text()
+        handle.seek(0)
+        handle.truncate()
+        handle.write(json.dumps(prs))
+        sys.exit(0)
     if args[1]=='list':
         print(json.dumps(matches))
     else:
         assert not matches, 'A duplicate PR was attempted'
         item = {'url':'https://github.com/fixture/project/pull/'+str(len(prs)+1),
-                'state':'OPEN','headRefName':head,'baseRefName':args[args.index('--base')+1], 'isCrossRepository':False}
+                'state':'OPEN','headRefName':head,'baseRefName':args[args.index('--base')+1], 'isCrossRepository':False, 'isDraft':'--draft' in args, 'body':Path(args[args.index('--body-file')+1]).read_text()}
         prs.append(item)
         handle.seek(0)
         handle.truncate()
@@ -126,6 +147,7 @@ class Delivery(unittest.TestCase):
         (self.repo / 'check.py').write_text('from pathlib import Path\nfiles=list(Path(".").glob("*.txt"))\nassert files\nfor p in files: assert p.read_text().strip() in ("alpha-v1","alpha-v2","beta-v1")\n')
         self.git('add','.')
         self.git('commit','-m','Fixture project')
+        self.git('push', str(self.root / 'remote.git'), 'main')
         self.store = Store()
         self.addCleanup(self.store.close)
         self.project = engine.project(self.store, self.repo)
@@ -161,6 +183,29 @@ class Delivery(unittest.TestCase):
         self.fail('Delivery stalled: ' + json.dumps({'features': self.store.rows('SELECT * FROM features'),
             'tasks': self.store.tasks(), 'inbox': self.store.rows('SELECT * FROM inbox'),
             'errors': self.store.rows("SELECT text FROM messages WHERE role='error'")}))
+
+    def test_malformed_review_recovers_and_publishes_without_a_code_repair(self):
+        os.environ['DELIVERY_MALFORMED_REVIEW'] = '1'
+        commands.execute(self.store, self.lead['id'], 'Add a search box to the dashboard')
+        feature, = self.wait_delivery(2, feature_count=1)
+        retries = self.store.rows("SELECT * FROM workflow_retries WHERE key LIKE 'review:%'")
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(retries[0]['status'], 'done')
+        self.assertEqual(retries[0]['attempts'], 1)
+        self.assertTrue(all(task['repair_attempts'] == 0 for task in self.store.tasks()))
+        prs = json.loads((self.root / 'prs.json').read_text())
+        self.assertEqual(len(prs), 1)
+        self.assertFalse(prs[0]['isDraft'])
+        self.assertIn('configured feature check and independent review passed', prs[0]['body'])
+
+    def test_transient_worker_failure_resumes_and_publishes_unattended(self):
+        os.environ['DELIVERY_NETWORK_ONCE'] = '1'
+        commands.execute(self.store, self.lead['id'], 'Add a search box to the dashboard')
+        feature, = self.wait_delivery(2, feature_count=1)
+        retries = self.store.rows("SELECT * FROM workflow_retries WHERE key LIKE 'run:%'")
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(retries[0]['status'], 'done')
+        self.assertTrue(all(task['repair_attempts'] == 0 for task in self.store.tasks()))
 
     def test_two_features_publish_separate_prs_and_followup_reuses_existing_pr(self):
         commands.execute(self.store, self.lead['id'], 'Build alpha and beta as separate features')

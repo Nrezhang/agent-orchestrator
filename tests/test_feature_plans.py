@@ -37,6 +37,39 @@ class FeaturePlans(unittest.TestCase):
         return dict(title=title, criteria='Works as requested', tasks=[
             {'title': title, 'prompt': 'Implement it', 'skill': 'testing'}], **extra)
 
+    def test_overlapping_features_wait_for_every_predecessor(self):
+        groups = [self.group('Navigation'), self.group('Colors'), self.group('Combined')]
+        for group, paths in zip(groups, [['ui.py'], ['style.py'], ['ui.py', 'style.py']]):
+            group['tasks'][0]['expected_files'] = paths
+        planning.record(self.store, self.lead, {'features': groups}, '', automatic=True)
+        first, second, combined = self.store.rows('SELECT * FROM features ORDER BY rowid')
+        self.assertEqual([first['status'], second['status'], combined['status']], ['building', 'building', 'waiting'])
+        dependencies = self.store.rows('SELECT prerequisite FROM feature_dependencies WHERE feature=?', (combined['id'],))
+        self.assertEqual({row['prerequisite'] for row in dependencies}, {first['id'], second['id']})
+        self.assertFalse(features.release_dependencies(self.store, combined['id']))
+        features.retry(self.store, combined['id'])
+        self.assertEqual(features.feature(self.store, combined['id'])['status'], 'waiting')
+
+    def test_same_feature_tasks_queue_on_file_or_directory_overlap(self):
+        group = self.group('UI')
+        group['tasks'] = [dict(title=title, skill='testing', prompt='Implement', expected_files=files)
+                          for title, files in [('First', ['ui/']), ('Second', ['ui/cards.py']), ('Independent', ['api.py'])]]
+        planning.record(self.store, self.lead, {'features': [group]}, '', automatic=True)
+        first, second, independent = self.store.rows('SELECT * FROM tasks ORDER BY rowid')
+        self.assertTrue(planning.task_ready(self.store, first))
+        self.assertFalse(planning.task_ready(self.store, second))
+        self.assertTrue(planning.task_ready(self.store, independent))
+        self.store.write("UPDATE tasks SET status='verified' WHERE id=?", (first['id'],))
+        self.assertTrue(planning.task_ready(self.store, second))
+
+    def test_invalid_expected_paths_roll_back_the_plan(self):
+        for path in ('../outside.py', '/absolute.py', 'ui/*.py'):
+            group = self.group('UI')
+            group['tasks'][0]['expected_files'] = [path]
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'relative file'):
+                planning.record(self.store, self.lead, {'features': [group]}, '', automatic=True)
+            self.assertEqual(self.store.rows('SELECT * FROM features'), [])
+
     def test_multiple_features_dependencies_and_followup_preserve_membership(self):
         groups = [self.group('Search'), self.group('Export', depends_on='Search')]
         planning.record(self.store, self.lead, {'features': groups}, '', automatic=True)

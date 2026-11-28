@@ -93,6 +93,28 @@ def close_split(store, number, answer):
         raise ValueError("This split decision has already been answered")
 
 
+def expected_files(task):
+    paths = task.get('expected_files', [])
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() or
+            Path(path).is_absolute() or '..' in Path(path).parts or any(c in path for c in '*?[') for path in paths):
+        raise ValueError('Expected files must be relative file paths or directory prefixes without globs')
+    return list(dict.fromkeys(str(Path(path)) for path in paths))
+
+
+def overlaps(left, right):
+    return any(a == b or a.startswith(b.rstrip('/') + '/') or b.startswith(a.rstrip('/') + '/')
+               or a == '.' or b == '.' for a in left for b in right)
+
+
+def task_ready(store, task):
+    paths = json.loads(task['expected_files'])
+    if not paths or not task['feature']:
+        return True
+    earlier = store.rows("""SELECT expected_files FROM tasks WHERE feature=? AND rowid<
+        (SELECT rowid FROM tasks WHERE id=?) AND status!='verified'""", (task['feature'], task['id']))
+    return not any(overlaps(paths, json.loads(row['expected_files'])) for row in earlier)
+
+
 def record(store, lead, plan, default_title, automatic=False, *, decision=None, validate_only=False):
     from . import engine, features
 
@@ -144,8 +166,16 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
                     raise ValueError("Feature integration is active. Retry the follow-up after it finishes.")
                 fid, task_base = feature["id"], feature["base"]
                 if feature["pr"] and feature["integration_task"]:
-                    task_base = store.one("SELECT revision FROM reviews WHERE task=? AND verdict='pass' ORDER BY id DESC LIMIT 1",
-                                          (feature["integration_task"],))["revision"]
+                    reviewed = store.rows("SELECT revision FROM reviews WHERE task=? AND verdict='pass' ORDER BY id DESC LIMIT 1",
+                                          (feature['integration_task'],))
+                    if reviewed:
+                        task_base = reviewed[0]['revision']
+                    else:
+                        integration = store.task(feature['integration_task'])
+                        cwd = store.chat(integration['chat'])['cwd']
+                        if engine.git(cwd, 'status', '--porcelain'):
+                            raise ValueError('Commit or resolve the current draft integration before adding a follow-up')
+                        task_base = engine.git(cwd, 'rev-parse', 'HEAD')
                 criteria = group.get("criteria", "")
                 if not isinstance(criteria, str):
                     raise ValueError("Feature acceptance criteria must be text")
@@ -177,15 +207,24 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
                 done = task.get("definition_of_done", "")
                 if not isinstance(done, str):
                     raise ValueError("Definition of done must be text")
+                files = expected_files(task)
                 path = skills.resolve(task["skill"])
                 tid = uid("t-")
                 store.db.execute("""INSERT INTO tasks(id,project,title,prompt,skill,skill_path,definition_of_done,
-                    feature,base,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    feature,base,status,expected_files,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (tid, project, task["title"][:200], task["prompt"][:16000], task["skill"], str(path), done[:8000],
-                     fid, task_base, "queued" if automatic else "planned", now, now))
+                     fid, task_base, "queued" if automatic else "planned", dumps(files), now, now))
                 if automatic:
                     store.db.execute("INSERT INTO automatic_reviews(task,skill) VALUES(?,?)", (tid, group_review))
                 task_count += 1
+            paths = [path for task in group['tasks'] for path in expected_files(task)]
+            for other in store.rows("""SELECT f.id,t.expected_files FROM features f JOIN tasks t ON t.feature=f.id
+                    WHERE f.project=? AND f.id!=? AND f.status NOT IN ('closed','merged')""", (project, fid)):
+                if overlaps(paths, json.loads(other['expected_files'])):
+                    # Only new features acquire predecessors. Follow-ups retain their original dependency graph.
+                    if not group.get('id'):
+                        store.db.execute('INSERT OR IGNORE INTO feature_dependencies VALUES(?,?)', (fid, other['id']))
+                        store.db.execute("UPDATE features SET status='waiting' WHERE id=?", (fid,))
         if isinstance(plan.get("question"), str) and plan["question"].strip():
             store.db.execute("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,'decision',?)",
                              (lead["id"], plan["question"], now, dumps(options)))
