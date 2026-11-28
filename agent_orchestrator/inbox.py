@@ -103,6 +103,8 @@ def route_project_reply(db, project, text):
 
 def value_topic(value):
     """Recognize complete values whose type identifies a question's subject."""
+    if re.fullmatch(r'main|master|trunk|develop|[\w-]+(?:/[\w.-]+)+', value):
+        return r'\b(?:branch|path)\b'
     if re.fullmatch(r'postgres(?:ql)?|sqlite|mysql|mariadb|mongodb|redis|duckdb', value):
         return r'\bdatabase\b'
     if re.fullmatch(r'(?:(?:light|dark|deep|pale|midnight|navy|sky|forest|olive|bright)[ -])?'
@@ -110,6 +112,12 @@ def value_topic(value):
                     r'#[0-9a-f]{3}(?:[0-9a-f]{3})?', value):
         return r'\bcolou?r\b'
     return None
+
+
+def question_subject(item):
+    question = item['question'].splitlines()[0].casefold()
+    match = re.match(r'(?:what|which) (.+?)(?: (?:should|can|will|do|does|would|is|are)\b|\?$)', question)
+    return match[1].split()[-1] if match else ''
 
 
 def route_reply(items, text):
@@ -128,14 +136,19 @@ def route_reply(items, text):
             r'\b(?:how (?:many|much|long)|what (?:number|count|quantity|limit)|(?:what|which) (?:\w+ )?version)\b',
             item['question'].splitlines()[0], re.I)]
         if numeric:
-            candidates = [item for item in items if item in numeric or item in open_ended]
+            candidates = [item for item in items if item in numeric or item in open_ended
+                          and question_subject(item) not in ('color', 'colour', 'database')]
             return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     wording = choice_wording(text)
     if wording and not reply.isdecimal() and not confirmation:
         phrase = re.escape(wording)
         mentioned = [item for item in items if re.search(rf'(?<!\w){phrase}(?!\w)', item['question'], re.I)]
         if exact or mentioned:
-            plausible = [item for item in items if item in exact or item in open_ended or item in mentioned]
+            topic = value_topic(wording)
+            subjects = {question_subject(item) for item in exact + mentioned} - {''}
+            possible = [item for item in open_ended if question_subject(item) in subjects or
+                        (topic and re.search(topic, question_subject(item)))]
+            plausible = [item for item in items if item in exact or item in possible or item in mentioned]
             if len(plausible) > 1:
                 return None, plausible
     if exact:
@@ -148,19 +161,16 @@ def route_reply(items, text):
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
     if action:
-        # "What should the worker run?" invites an imperative answer.
+        # Match the requested action and its object before treating an instruction as an answer.
         verb = action.group(1)
         candidates = []
         subject = reply[action.end():].strip()
         for item in items:
             question = item['question'].splitlines()[0].casefold()
-            requested = re.match(r'(?:which|what) (.+?) (?:should|can|will|do|does|would)\b', question)
-            if not requested:
+            noun = question_subject(item)
+            if not noun or not re.search(rf'\b{verb}\?$', question) or re.search(r"\b(?:not|never|avoid)\b|n't\b", question):
                 continue
-            noun = requested[1].split()[-1]
-            if verb == 'run' and noun == 'command' and subject:
-                candidates.append(item)
-            elif re.search(rf'\b{verb}\?$', question) and re.search(rf'\b{re.escape(noun)}\b', subject):
+            if subject and ((verb == 'run' and noun == 'command') or re.search(rf'\b{re.escape(noun)}\b', subject)):
                 candidates.append(item)
         return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     if confirmation:
@@ -181,7 +191,7 @@ def route_reply(items, text):
     subject = reply[preference.end():].strip(' ,.!') if preference else reply.rstrip('.!')
     value, purpose, _ = subject.partition(' to ')
     topic = value_topic(value)
-    typed = [item for item in open_ended if topic and re.search(topic, item['question'], re.I)]
+    typed = [item for item in open_ended if topic and re.search(topic, question_subject(item) or item['question'], re.I)]
     if preference or typed:
         named = [item for item in related if subject and re.search(
             rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
@@ -197,4 +207,6 @@ def route_reply(items, text):
         return None, related or items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
+    if not related and not topic and re.fullmatch(r'[\w.+/-]+(?: [\w.+/-]+)?', reply):
+        return None, open_ended
     return None, related

@@ -106,6 +106,22 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
                          'Keep the current database')
 
+    def test_run_instruction_leaves_avoid_question_open(self):
+        self.running('busy')
+        number = self.store.question('lead', 'What command should the worker avoid?', 'decision')
+        commands.execute(self.store, 'lead', 'Run pytest -q')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Run pytest -q')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_unfamiliar_short_answer_offers_destination(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which milestone should we target?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Aurora')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIn('New message to Lead', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
     def test_shared_action_needs_a_matching_object(self):
         self.running('busy')
         number = self.store.question('lead', 'Which button should we remove?', 'decision')

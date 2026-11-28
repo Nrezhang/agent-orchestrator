@@ -193,6 +193,21 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await app.workers.wait_for_complete()
             self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'private')
 
+    async def test_exact_database_option_with_unrelated_open_color_question(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        database = self.store.question('lead', 'Which database?', 'decision', options=['SQLite', 'Postgres'])
+        color = self.store.question('lead', 'Which color should the header use?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('SQLite')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (database,))['answer'], 'SQLite')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (color,))['closed'])
+
     async def test_enter_sees_new_decision_and_preserves_ambiguous_database_reply(self):
         self.store.write('UPDATE inbox SET closed=1')
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
