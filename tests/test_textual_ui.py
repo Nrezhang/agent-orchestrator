@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import TabbedContent, RichLog
+from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
@@ -114,6 +114,59 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await app.workers.wait_for_complete()
                 self.assertFalse(app.sending)
+
+    async def test_decision_selection_is_explicit_and_keeps_new_message_draft(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write('UPDATE inbox SET options=? WHERE id=?',
+                         ('[{"label":"Hide archived","value":"Keep archived projects hidden"}]', number))
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('New unrelated feature')
+                self.assertEqual(app.decision_id, 0)
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                self.assertEqual(composer.text, '')
+                app.query_one('#decision-option', Select).value = 'Keep archived projects hidden'
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Keep archived projects hidden')
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                app.query_one('#decision-select', Select).value = 0
+                await pilot.pause()
+                self.assertEqual(composer.text, 'New unrelated feature')
+
+    async def test_clear_cutoff_updates_view_without_deleting_history(self):
+        from agent_orchestrator.lead_chat import clear
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            before = self.store.transcript('lead')
+            clear(self.store, 'lead')
+            await app.refresh_state()
+            self.assertEqual(app.messages['lead'], [])
+            self.assertEqual(self.store.transcript('lead'), before)
+            self.store.message('lead', 'agent', 'After clearing')
+            await app.refresh_state()
+            self.assertEqual([m['text'] for m in app.messages['lead']], ['After clearing'])
+
+    async def test_failed_decision_send_restores_its_answer_draft(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background', side_effect=ValueError('Decision was already answered')):
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause()
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('My intended answer')
+                composer.focus()
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                self.assertEqual(composer.text, 'My intended answer')
 
     async def test_new_output_updates_without_losing_draft(self):
         app = OverseerApp(self.store, 'lead', demo=True)

@@ -39,6 +39,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id),
                 role TEXT NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS lead_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL REFERENCES chats(id),
+                prompt TEXT NOT NULL, kind TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
                 chat TEXT REFERENCES chats(id), title TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -93,6 +96,17 @@ class Store:
                 if "category" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
                     self.db.execute("ALTER TABLE inbox ADD COLUMN category TEXT NOT NULL DEFAULT 'notice'")
 
+        for table, column, definition in (
+            ('chats', 'display_after', 'INTEGER NOT NULL DEFAULT 0'),
+            ('chats', 'context_after', 'INTEGER NOT NULL DEFAULT 0'),
+            ('inbox', 'options', "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
+                self.db.execute('BEGIN IMMEDIATE')
+                with self.db:
+                    if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
+                        self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+
     def rows(self, sql: str, args: tuple = ()) -> list[dict]:
         return [dict(row) for row in self.db.execute(sql, args)]
 
@@ -112,9 +126,9 @@ class Store:
                    (chat, role, text, time.time()))
         self.write("UPDATE chats SET updated=? WHERE id=?", (time.time(), chat))
 
-    def question(self, chat: str, text: str, category: str = "notice") -> int:
-        return self.write("INSERT INTO inbox(chat,question,created,category) VALUES(?,?,?,?)",
-                   (chat, text, time.time(), category))
+    def question(self, chat: str, text: str, category: str = "notice", options=None) -> int:
+        return self.write("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,?,?)",
+                   (chat, text, time.time(), category, dumps(options or [])))
 
     def chat(self, id_: str) -> dict:
         return self.one("SELECT * FROM chats WHERE id=?", (id_,))

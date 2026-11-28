@@ -15,7 +15,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.strip import Strip
 from textual.css.query import NoMatches
-from textual.widgets import Button, Footer, Label, RichLog, Static, TabbedContent, TabPane, TextArea
+from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
 from .inbox import present
@@ -84,9 +84,10 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         lead = lead_for(chats, chat)
         messages = {}
         for id_ in {lead['id'], chat['id']}:
-            revision = db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0]
+            cutoff = next(c for c in chats if c['id'] == id_).get('display_after', 0)
+            revision = (db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0], cutoff)
             if id_ not in revisions or revisions[id_] != revision:
-                messages[id_] = (revision, list(reversed(rows('SELECT * FROM messages WHERE chat=? ORDER BY id DESC LIMIT 150', (id_,)))))
+                messages[id_] = (revision, list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150', (id_, cutoff)))))
         activity = rows("SELECT chat,text FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE role='agent' GROUP BY chat)")
         usage = rows('''SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
@@ -94,6 +95,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         tasks = rows('SELECT * FROM tasks ORDER BY created')
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage,
+                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
                 'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
@@ -204,6 +206,8 @@ class OverseerApp(App):
     .section-title { height: 2; text-style: bold; }
     RichLog { height: 1fr; background: $surface; padding: 1 2; }
     #composer { height: 6; border: round $primary; margin-top: 1; }
+    #decision-select, #decision-option { height: 3; }
+    #decision-question { height: auto; max-height: 4; color: $warning; }
     #composer:focus { border: heavy $accent; }
     #compose-actions { height: 3; align-vertical: middle; }
     #compose-help { width: 1fr; color: $text-muted; padding: 1 0; }
@@ -245,6 +249,8 @@ class OverseerApp(App):
         self.sending = False
         self.question_content = None
         self.layout_size = None
+        self.decision_id = 0
+        self.decision_signature = None
 
     def compose(self) -> ComposeResult:
         yield Static('Overseer', id='heading', markup=False)
@@ -252,6 +258,9 @@ class OverseerApp(App):
             with Vertical(id='main'):
                 yield Label('Chat with Lead', classes='section-title')
                 yield ConversationLog(id='chat', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
+                yield Select([('New message to Lead', 0)], allow_blank=False, id='decision-select')
+                yield Static('', id='decision-question', markup=False)
+                yield Select([], prompt='Choose a suggested answer, or type your own', id='decision-option')
                 yield Composer(id='composer', soft_wrap=True, tab_behavior='focus')
                 with Horizontal(id='compose-actions'):
                     yield Static('Enter sends · Shift-Enter new line', id='compose-help')
@@ -272,6 +281,9 @@ class OverseerApp(App):
         yield Footer()
 
     async def on_mount(self):
+        self.query_one('#decision-select').display = False
+        self.query_one('#decision-option').display = False
+        self.query_one('#decision-question').display = False
         self.query_one('#composer').border_title = 'Message Lead'
         self.query_one('#composer').focus()
         self.layout_size = self.size
@@ -304,9 +316,13 @@ class OverseerApp(App):
             if self.lead_id != lead['id']:
                 composer = self.query_one('#composer', Composer)
                 if self.lead_id:
-                    self.drafts[self.lead_id] = composer.text
+                    self.drafts[self.draft_key()] = composer.text
                 self.lead_id = lead['id']
+                self.decision_id = 0
                 composer.load_text(self.drafts.get(self.lead_id, ''))
+            self.update_decisions()
+            queued = next((q['count'] for q in state['queued'] if q['chat'] == self.lead_id), 0)
+            self.query_one('#compose-help', Static).update(f'{queued} messages queued · Enter sends' if queued else 'Enter sends · Shift-Enter new line')
             heading = f"Overseer  /  {lead['project_name']}    {sum(c['status'] == 'running' for c in state['chats'])} working"
             self.query_one('#heading', Static).update(heading)
             self.query_one('#usage', Static).update(usage_text(state['usage']))
@@ -324,6 +340,57 @@ class OverseerApp(App):
     def tab_opened(self):
         # Hidden panes have zero width. Wait for layout before wrapping their text.
         self.call_after_refresh(self.render_conversations)
+
+    def draft_key(self):
+        return f'{self.lead_id}:decision:{self.decision_id}' if self.decision_id else self.lead_id
+
+    def pending_decisions(self):
+        return [q for q in self.state.get('questions', []) if q['kind'] == 'decision'
+                and q['project'] == self.state.get('lead', {}).get('project')]
+
+    def update_decisions(self):
+        decisions = self.pending_decisions()
+        signature = (self.lead_id, decisions)
+        if signature == self.decision_signature:
+            return
+        self.decision_signature = signature
+        if self.decision_id and not any(q['id'] == self.decision_id for q in decisions):
+            self.select_decision(0)
+        selector = self.query_one('#decision-select', Select)
+        selector.set_options([('New message to Lead', 0)] + [(f"Reply to #{q['id']}: {clean(q['summary'])[:90]}", q['id']) for q in decisions])
+        selector.value = self.decision_id
+        selector.display = bool(decisions)
+        self.render_decision()
+
+    def select_decision(self, number):
+        if number == self.decision_id:
+            return
+        composer = self.query_one('#composer', Composer)
+        self.drafts[self.draft_key()] = composer.text
+        self.decision_id = number
+        composer.load_text(self.drafts.get(self.draft_key(), ''))
+        self.render_decision()
+
+    def render_decision(self):
+        decision = next((q for q in self.pending_decisions() if q['id'] == self.decision_id), None)
+        self.query_one('#composer').border_title = f'Reply to decision #{self.decision_id}' if decision else 'Message Lead'
+        question = self.query_one('#decision-question', Static)
+        question.display = bool(decision)
+        question.update(clean(decision['detail']) if decision else '')
+        options = self.query_one('#decision-option', Select)
+        options.set_options([(clean(option['label']), option['value']) for option in decision['options']] if decision else [])
+        options.display = bool(decision and decision['options'])
+
+    @on(Select.Changed, '#decision-select')
+    def decision_selected(self, event):
+        if event.value == self.query_one('#decision-select', Select).value and isinstance(event.value, int):
+            self.select_decision(event.value)
+
+    @on(Select.Changed, '#decision-option')
+    def decision_option_selected(self, event):
+        if isinstance(event.value, str) and self.decision_id:
+            self.query_one('#composer', Composer).load_text(event.value)
+            self.query_one('#composer').focus()
 
     def render_conversations(self):
         if not self.state or not self.query('#chat'):
@@ -502,13 +569,17 @@ class OverseerApp(App):
             return
         self.sending = True
         target = self.lead_id
+        draft_key = self.draft_key()
+        original = text
+        if self.decision_id:
+            text = f'/answer {self.decision_id} {text}'
         composer.load_text('')
-        self.drafts[target] = ''
+        self.drafts[draft_key] = ''
         self.query_one('#send', Button).disabled = True
         self.query_one('#notice', Static).update('Sending to Lead…')
-        self.run_worker(self.deliver(target, text), exit_on_error=False)
+        self.run_worker(self.deliver(target, text, original, draft_key), exit_on_error=False)
 
-    async def deliver(self, target, text):
+    async def deliver(self, target, text, original=None, draft_key=None):
         try:
             await asyncio.to_thread(background, self.root, target, text)
             if not self.query('#notice'):
@@ -516,11 +587,11 @@ class OverseerApp(App):
             self.query_one('#notice', Static).update('')
             await self.refresh_state()
         except Exception as exc:
-            self.drafts[target] = text
+            self.drafts[draft_key or target] = original or text
             if not self.query('#notice'):
                 return
-            if self.lead_id == target and not self.query_one('#composer', Composer).text:
-                self.query_one('#composer', Composer).load_text(text)
+            if self.draft_key() == (draft_key or target) and not self.query_one('#composer', Composer).text:
+                self.query_one('#composer', Composer).load_text(original or text)
             self.query_one('#notice', Static).update('Could not send: ' + str(exc))
         finally:
             self.sending = False

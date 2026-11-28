@@ -138,7 +138,7 @@ def import_plan(store: Store, chat: dict, text: str) -> int:
         store.db.executemany("""INSERT INTO tasks
             (id,project,title,prompt,skill,skill_path,definition_of_done,created,updated) VALUES(?,?,?,?,?,?,?,?,?)""", validated)
     if isinstance(obj.get("question"), str) and obj["question"].strip():
-        store.question(chat["id"], obj["question"], category="decision")
+        store.question(chat["id"], obj["question"], category="decision", options=obj.get("options"))
     return len(tasks)
 
 
@@ -151,9 +151,10 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
+    requested_kind = kind
     if not prompt.strip():
         raise ValueError("A message is required")
     root = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
@@ -166,6 +167,11 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     try:
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
+            if queued_id is not None:
+                consumed = store.db.execute("DELETE FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
+                                            (queued_id, chat_id, prompt, requested_kind)).rowcount
+                if not consumed:
+                    raise ValueError("Queued message already consumed")
             if kind.startswith("mediate:"):
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
@@ -414,7 +420,9 @@ def run(store: Store, run_id: str) -> None:
                       "or a material scope change. Escalate only a decision the user actually needs to make. "
                       "Do not modify files or spawn agents. Return ONLY JSON: "
                       "{\"answer\":\"concrete direction for the worker\"} or "
-                      "{\"question\":\"concise user decision, options and recommendation\"}.\n")
+                      "{\"question\":\"concise user decision and recommendation\","
+                      "\"options\":[{\"label\":\"choice shown to the user\",\"value\":\"answer for the worker\"}]}. "
+                      "Supply two or three concise options when helpful; free-text answers remain available.\n")
             prompt = prefix
         prompt += "\n\nHuman request:\n" + job["prompt"]
         label = "Lead coordinator | current folder" if job["kind"] == "workspace" else f"Using {chat['skill']} | {chat['branch'] or 'project lead'}"
@@ -570,6 +578,8 @@ def enqueue(store: Store, project_id: str) -> int:
 
 
 def pump(store: Store) -> int:
+    from . import lead_chat
+    lead_chat.pump(store)
     pump_questions(store)
     pump_reviews(store)
     started = 0
@@ -630,6 +640,8 @@ def recover(store: Store) -> int:
             store.question(run_["chat"], "Runner was interrupted. Inspect the worker tree and resume this chat.")
         count += 1
     recover_questions(store)
+    from . import lead_chat
+    lead_chat.pump(store)
     return count
 
 
@@ -665,14 +677,20 @@ def pump_reviews(store: Store) -> None:
             store.question(item["chat"], f"Automatic review could not start: {exc}. Use /review to retry.")
 
 
-def escalate_question(store: Store, item: dict, question: str) -> None:
+def escalate_question(store: Store, item: dict, question: str, options=None) -> None:
+    if options is not None and (not isinstance(options, list) or len(options) > 8
+            or any(not isinstance(option, dict) or set(option) != {'label', 'value'}
+                   or any(not isinstance(option[key], str) or not option[key].strip() or len(option[key]) > 1000
+                          for key in ('label', 'value')) for option in options)):
+        raise ValueError('Decision options require a short label and answer value')
     with store.db:
         claimed = store.db.execute("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id=? AND status IN ('pending','routing') AND inbox_id IS NULL", (item["id"],)).rowcount
         if not claimed:
             return
-        number = store.db.execute("INSERT INTO inbox(chat,question,created) VALUES(?,?,?)", (item["lead"], question, time.time())).lastrowid
+        number = store.db.execute("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,?,?)",
+                                  (item["lead"], question, time.time(), 'decision', dumps(options or []))).lastrowid
         store.db.execute("UPDATE lead_questions SET inbox_id=? WHERE id=?", (number, item["id"]))
-    store.message(item["lead"], "desk", "Decision needed: " + question + f"\nReply here, or use /answer {number} YOUR DECISION.")
+    store.message(item["lead"], "desk", "Decision needed: " + question + f"\nSelect decision #{number} above the composer, or use /answer {number} YOUR DECISION.")
 
 
 def pump_questions(store: Store) -> None:
@@ -685,7 +703,9 @@ def pump_questions(store: Store) -> None:
             continue
         source = store.chat(item["worker"])
         task = store.one("SELECT title,prompt FROM tasks WHERE chat=?", (source["parent"] if source["role"] == "reviewer" else source["id"],))
-        vision = "\n".join(msg["role"] + ": " + msg["text"] for msg in store.transcript(item["lead"], 150) if msg["role"] in ("you", "agent"))
+        cutoff = store.chat(item['lead']).get('context_after', 0)
+        vision = "\n".join(msg["role"] + ": " + msg["text"] for msg in store.transcript(item["lead"], 150)
+                           if msg['id'] > cutoff and msg["role"] in ("you", "agent"))
         if len(vision) > 40000:
             vision = vision[:8000] + "\n[Earlier discussion omitted]\n" + vision[-32000:]
         prompt = f"User vision and prior decisions:\n{vision}\nTask: {task['title']}\nScope: {task['prompt']}\nWorker question: {item['question']}"
@@ -705,7 +725,7 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
         resume_question_agent(store, item, "Lead direction for your question: " + item["question"] + "\n" + answer)
         store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
     elif isinstance(question, str) and question.strip() and not answer:
-        escalate_question(store, item, question)
+        escalate_question(store, item, question, response.get('options'))
     else:
         raise ValueError("Lead must return an answer or a user decision question")
 

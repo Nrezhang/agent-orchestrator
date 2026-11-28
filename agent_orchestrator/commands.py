@@ -4,8 +4,9 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills
+from . import engine, skills, lead_chat
 from .store import Store, dumps
+from .inbox import choices
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -28,6 +29,8 @@ HELP = """Describe work in the lead chat, or use:
 /report                    ask the lead to assess ledger progress and blockers
 /usage                     tokens, estimated cost, runtime and inbox waiting
 /recover                   mark dead runners as interrupted
+/clear                     clear the Lead view; keep its context and history
+/reset                     start fresh Lead context when idle; keep history/tasks
 /help                      show this guide
 /quit                      close the console; background runs continue
 
@@ -42,19 +45,12 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
-        if chat["role"] == "lead":
-            decisions = store.rows("""SELECT i.id FROM inbox i WHERE i.closed IS NULL AND
-                ((i.chat=? AND i.category='decision') OR i.id IN
-                 (SELECT inbox_id FROM lead_questions WHERE lead=? AND status='awaiting_user'))
-                ORDER BY i.created""", (chat_id, chat_id))
-            if len(decisions) == 1:
-                return execute(store, chat_id, f"/answer {decisions[0]['id']} {line}")
-            if len(decisions) > 1:
-                raise ValueError("Several decisions are pending. Use /inbox, then /answer NUMBER YOUR DECISION.")
-        return "Started " + engine.start(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
+        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
     cmd, _, tail = line.partition(" ")
     if cmd == "/help":
         return HELP
+    if cmd in ('/clear', '/reset'):
+        return lead_chat.clear(store, chat_id, reset=cmd == '/reset')
     if cmd == "/bootstrap":
         return skills.bootstrap(root)
     if cmd == "/setup":
@@ -78,7 +74,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
         prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))
         kind = {"/plan": "plan", "/run": "autoplan", "/report": "chat"}[cmd]
-        return "Lead started " + engine.start(store, lead["id"], prompt, kind)
+        return lead_chat.submit(store, lead["id"], prompt, kind)
     if cmd == "/task":
         skill, _, title = tail.partition(" ")
         if not title.strip():
@@ -136,6 +132,11 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             raise ValueError("That inbox item belongs to a different project")
         if item["question"].startswith("Review required:"):
             raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
+        options = choices(item)
+        if answer.strip().isdigit() and 1 <= int(answer.strip()) <= len(options):
+            answer = options[int(answer.strip()) - 1]['value']
+        else:
+            answer = next((option['value'] for option in options if option['label'] == answer.strip()), answer)
         decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
         if decisions:
             return engine.answer_worker_decision(store, decisions[0]["id"], answer)
@@ -144,7 +145,10 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if target["role"] == "lead":
             previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
             kind = previous[0]["kind"] if previous else "autoplan"
-        result = engine.start(store, item["chat"], answer, kind)
+            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
+            result = lead_chat.submit(store, item['chat'], prompt, kind)
+        else:
+            result = engine.start(store, item["chat"], answer, kind)
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":
