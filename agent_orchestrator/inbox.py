@@ -195,7 +195,9 @@ def match_reply(items, text):
         if exact or mentioned:
             topic = value_topic(wording)
             subjects = {question_subject(item) for item in exact + mentioned} - {''}
-            possible = [item for item in open_ended if question_subject(item) in subjects or
+            # An unclassified option cannot rule out an open-ended destination.
+            possible = [item for item in open_ended if (exact and not subjects and not topic) or
+                        question_subject(item) in subjects or
                         (topic and re.search(topic, question_subject(item) or item['question'], re.I))]
             plausible = [item for item in items if item in exact or item in possible or item in mentioned]
             if len(plausible) > 1:
