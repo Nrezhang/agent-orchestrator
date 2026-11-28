@@ -61,6 +61,11 @@ def present(items, chats, tasks, questions):
     return result
 
 
+def choice_wording(text):
+    reply = ' '.join(text.casefold().split())
+    return re.sub(r'^(?:yes|yeah|yep|please),? ', '', reply.rstrip('.!')).removesuffix(' please')
+
+
 def option_value(item, text):
     """Resolve a whole response, never approve from a keyword inside a request."""
     options = choices(item)
@@ -68,7 +73,7 @@ def option_value(item, text):
     for index, option in enumerate(options, 1):
         if str(index) == reply.lstrip('0'):
             return option['value']
-    wording = re.sub(r'^(?:yes|yeah|yep|please),? ', '', reply.rstrip('.!')).removesuffix(' please')
+    wording = choice_wording(text)
     for label in (text.strip().casefold(), wording):
         for option in options:
             if label == option['label'].casefold():
@@ -96,6 +101,17 @@ def route_project_reply(db, project, text):
     return route_reply([dict(row) for row in rows], text)
 
 
+def value_topic(value):
+    """Recognize complete values whose type identifies a question's subject."""
+    if re.fullmatch(r'postgres(?:ql)?|sqlite|mysql|mariadb|mongodb|redis|duckdb', value):
+        return r'\bdatabase\b'
+    if re.fullmatch(r'(?:(?:light|dark|deep|pale|midnight|navy|sky|forest|olive|bright)[ -])?'
+                    r'(?:blue|green|red|yellow|orange|purple|pink|black|white|gr[ae]y|brown|teal)|'
+                    r'#[0-9a-f]{3}(?:[0-9a-f]{3})?', value):
+        return r'\bcolou?r\b'
+    return None
+
+
 def route_reply(items, text):
     """Return a bound decision ID or a list of questions needing clarification."""
     if not items:
@@ -114,22 +130,20 @@ def route_reply(items, text):
         if numeric:
             candidates = [item for item in items if item in numeric or item in open_ended]
             return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
-    value_phrase = re.fullmatch(r'[\w-]+(?: [\w-]+){0,3}[.!]?', reply) and not reply.isdecimal() and not confirmation
-    if value_phrase and (exact or not re.search(r'\s', reply)):
-        phrase = re.escape(reply.rstrip('.!'))
-        # A named choice can also answer a different question in free text.
-        plausible = [item for item in items if item in exact or item in open_ended or
-                     re.search(rf'(?<!\w){phrase}(?!\w)', item['question'], re.I)]
-        if len(plausible) > 1:
-            return None, plausible
+    wording = choice_wording(text)
+    if wording and not reply.isdecimal() and not confirmation:
+        phrase = re.escape(wording)
+        mentioned = [item for item in items if re.search(rf'(?<!\w){phrase}(?!\w)', item['question'], re.I)]
+        if exact or mentioned:
+            plausible = [item for item in items if item in exact or item in open_ended or item in mentioned]
+            if len(plausible) > 1:
+                return None, plausible
     if exact:
         return (exact[0]['id'], []) if len(exact) == 1 else (None, exact)
     if not reply or reply.endswith('?'):
         return None, []
     if re.match(r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|'
                 r'what|how|why|when|new request|new message)\b', reply):
-        return None, []
-    if re.match(r'^(?:please )?use\s+.+\s+to\s+[a-z]+\b', reply):
         return None, []
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
@@ -164,30 +178,23 @@ def route_reply(items, text):
     if alternatives:
         return (alternatives[0]['id'], []) if len(alternatives) == 1 else (None, alternatives)
     preference = re.match(r"^(?:i prefer|i choose|let['’]s go with|keep|use|yes|no)\b", reply)
-    if preference:
-        subject = reply[preference.end():].strip(' ,.!')
-        if subject:
-            named = [item for item in related if re.search(
-                rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
-            requested = [item for item in open_ended if preference.group() == 'use' and re.match(
-                r'(?:which|what) .+\buse\?$', item['question'].splitlines()[0], re.I)]
-            candidates = [item for item in items if item in named or item in requested]
-            if candidates:
-                if len(candidates) == 1 and (named or re.fullmatch(r'[\w.+-]+', subject)):
-                    return candidates[0]['id'], []
-                return None, candidates
+    subject = reply[preference.end():].strip(' ,.!') if preference else reply.rstrip('.!')
+    value, purpose, _ = subject.partition(' to ')
+    topic = value_topic(value)
+    typed = [item for item in open_ended if topic and re.search(topic, item['question'], re.I)]
+    if preference or typed:
+        named = [item for item in related if subject and re.search(
+            rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
+        requested = [item for item in open_ended if preference and preference.group() == 'use' and re.match(
+            r'(?:which|what) .+\buse\?$', item['question'].splitlines()[0], re.I)]
+        candidates = [item for item in items if item in named or item in requested or item in typed]
+        if candidates:
+            if len(candidates) == 1 and (named or (typed and not purpose)):
+                return candidates[0]['id'], []
+            return None, candidates
         if preference.group() in ('keep', 'use'):
             return None, []
         return None, related or items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
-    if re.fullmatch(r'(?:(?:light|dark|deep|pale|midnight|navy|sky|forest|olive|bright)[ -])?'
-                    r'(?:blue|green|red|yellow|orange|purple|pink|black|white|gr[ae]y|brown|teal)|'
-                    r'#[0-9a-f]{3}(?:[0-9a-f]{3})?', reply.rstrip('.!')):
-        colors = [item for item in open_ended if re.search(r'\bcolou?r\b', item['question'], re.I)]
-        if colors:
-            return (colors[0]['id'], []) if len(colors) == 1 else (None, colors)
-    if not related:
-        # An answer can introduce entirely new vocabulary. Ask before consuming it.
-        related = open_ended
     return None, related

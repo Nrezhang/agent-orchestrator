@@ -64,6 +64,26 @@ class LeadChat(unittest.TestCase):
         commands.execute(self.store, 'lead', 'Midnight blue')
         self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'Midnight blue')
 
+    def test_use_requires_subject_evidence_and_unrelated_request_enters_queue(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which color should the header use?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Use PostgreSQL')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        request = 'Translate the onboarding guide into Spanish'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_database_choice_with_additional_instruction_requires_clarification(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which database should the worker use?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Use PostgreSQL to store events')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIn('New message to Lead', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
     def test_shared_topic_alone_cannot_close_a_decision(self):
         self.running('busy')
         number = self.store.question('lead', 'Should exports be public?', 'decision')

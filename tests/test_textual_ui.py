@@ -205,15 +205,19 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 second = self.store.question('lead', 'Which database should store events?', 'decision')
                 self.assertNotIn(second, [q['id'] for q in app.state['questions']])
                 composer = app.query_one(Composer)
-                composer.load_text('SQLite')
-                composer.focus()
-                await pilot.press('enter')
-                self.assertEqual([q['id'] for q in app.screen.questions], [first, second])
-                self.assertEqual(composer.text, 'SQLite')
-                self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                for reply in ('SQLite', 'Yes, SQLite'):
+                    composer.load_text(reply)
+                    composer.focus()
+                    await pilot.press('enter')
+                    self.assertEqual([q['id'] for q in app.screen.questions], [first, second])
+                    self.assertEqual(composer.text, reply)
+                    self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                    self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE closed IS NULL')['n'], 2)
+                    if reply == 'SQLite':
+                        await pilot.press('escape')
                 await pilot.press('down', 'enter')
                 await app.workers.wait_for_complete()
-                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'SQLite')
+                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'Yes, SQLite')
                 self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
 
     async def test_number_can_answer_quantity_or_select_split_option(self):
