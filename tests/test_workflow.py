@@ -155,6 +155,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(restored['attachments'], queued['attachments'])
         self.assertEqual(restored['failure'], 'spawn failed')
         self.assertEqual(self.store.one("SELECT attachments FROM runs WHERE status='failed'")['attachments'], queued['attachments'])
+        # Give the detached runner Git but no Codex executable on PATH.
+        import shutil
+        isolated_bin = self.root / 'no-codex'
+        isolated_bin.mkdir()
+        (isolated_bin / 'git').symlink_to(shutil.which('git'))
+        with patch.dict(os.environ, {'PATH': str(isolated_bin)}):
+            missing_codex_run = commands.execute(self.store, chat, retry).split()[-1]
+            self.assertEqual(self.wait(missing_codex_run)['status'], 'failed')
+        restored = self.store.one('SELECT * FROM lead_queue')
+        self.assertIn('codex', restored['failure'])
+        self.assertEqual(restored['id'], queued['id'])
+        self.assertEqual(restored['attachments'], queued['attachments'])
+        self.assertEqual(self.store.one('SELECT retry_queue FROM inbox WHERE closed IS NULL')['retry_queue'], queued['id'])
         run = commands.execute(self.store, chat, retry).split()[-1]
         self.assertEqual(self.wait(run)['attachments'], queued['attachments'])
         trace = json.loads((self.root / 'trace.json').read_text())
@@ -180,6 +193,23 @@ class Workflow(unittest.TestCase):
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.rows('SELECT id FROM runs WHERE chat!=?', (chat,)), [])
         self.assertFalse(any('two.gif' in m['text'] for m in self.store.transcript(self.lead['id'])))
+
+    def test_detached_runner_finishes_decision_handoff_without_the_submitting_console(self):
+        chat = self.lead['id']
+        decision = self.store.question(chat, 'Which design?', category='decision')
+        queued = self.store.write("""INSERT INTO lead_queue(chat,prompt,kind,decision_id,decision_answer)
+                                  VALUES(?, 'Use the second design', 'chat', ?, 'Second')""", (chat, decision))
+        # Start directly to bypass the console's post-launch decision update.
+        with patch.dict(os.environ, {'STUB_MODE': 'incomplete'}):
+            run = engine.start(self.store, chat, 'Use the second design', queued_id=queued)
+            self.assertEqual(self.wait(run)['status'], 'failed')
+        self.assertTrue(json.loads((self.root / 'trace.json').read_text())['prompt'].endswith('Use the second design'))
+        item = self.store.one('SELECT * FROM inbox WHERE id=?', (decision,))
+        self.assertEqual(item['answer'], 'Second')
+        self.assertEqual(item['answer_queue'], queued)
+        self.assertIsNotNone(item['closed'])
+        self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+        self.assertEqual(self.store.rows('SELECT id FROM inbox WHERE retry_queue=?', (queued,)), [])
 
     def test_busy_worker_releases_unowned_images(self):
         import base64

@@ -259,6 +259,24 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await wait_for_log_row(pilot, log, f'/retry {queued}')
             self.assertNotIn(f"/answer {notice['id']} ", '\n'.join(line.text for line in log.lines))
 
+    async def test_bare_uri_preserves_literal_apostrophes_among_shell_paths(self):
+        from textual.events import Paste
+        import shlex
+
+        folder = Path(self.temp.name)
+        wanted = folder / "team's draft's.png"
+        other = folder / 'teams drafts.png'
+        wanted.write_bytes(b'wanted')
+        other.write_bytes(b'other')
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            uri = folder.as_uri() + "/team's%20draft's.png"
+            app.query_one(Composer).post_message(Paste(shlex.quote(str(other)) + ' ' + uri))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [other, wanted])
+            self.assertEqual(app.query_one(Composer).text, '')
+
     async def test_undecodable_file_uris_never_attach_a_replacement_filename(self):
         from textual.events import Paste
 

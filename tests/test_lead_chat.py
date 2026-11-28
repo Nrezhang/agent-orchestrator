@@ -171,6 +171,31 @@ class LeadChat(unittest.TestCase):
             engine.pump_questions(self.store)
         self.assertIn('KEEP ORIGINAL VISION', start.call_args.args[2])
 
+    def test_recovery_restores_decision_after_reservation_before_delivery(self):
+        from agent_orchestrator import engine
+
+        decision = self.store.question('lead', 'Which design?', category='decision')
+        queued = self.store.write("""INSERT INTO lead_queue(chat,prompt,kind,decision_id,decision_answer)
+                                    VALUES('lead','First design','chat',?,'First design')""", (decision,))
+        self.store.write('UPDATE inbox SET answer_queue=? WHERE id=?', (queued, decision))
+        with patch.object(engine, 'has_commit', return_value=True), patch.object(engine.subprocess, 'Popen') as popen:
+            popen.return_value.pid = 999999
+            run = engine.start(self.store, 'lead', 'First design', queued_id=queued)
+        self.store.close()
+        self.store = Store(Path(self.temp.name))
+        with patch.object(engine.os, 'kill', side_effect=ProcessLookupError):
+            engine.recover(self.store)
+        self.assertEqual(self.store.one('SELECT status FROM runs WHERE id=?', (run,))['status'], 'interrupted')
+        restored = self.store.one('SELECT * FROM lead_queue WHERE id=?', (queued,))
+        self.assertEqual(restored['decision_id'], decision)
+        self.assertEqual(restored['decision_answer'], 'First design')
+        self.assertIsNotNone(restored['failure'])
+        self.assertIsNone(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'])
+        with patch.object(engine, 'start', return_value='r-retry') as start:
+            commands.execute(self.store, 'lead', f'/retry {queued}')
+            start.assert_called_once_with(self.store, 'lead', 'First design', 'chat', queued_id=queued)
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (decision,))['answer'], 'First design')
+
     def test_run_reservation_consumes_queue_once_and_rolls_back_when_busy(self):
         from agent_orchestrator import engine
         queued = self.store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', ('lead', 'Queued', 'chat'))

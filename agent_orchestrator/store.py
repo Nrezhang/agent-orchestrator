@@ -89,7 +89,7 @@ class Store:
         """)
 
         columns = {
-            "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'"},
+            "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
             "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT",
                            "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT"},
             "lead_questions": {"response_run": "TEXT"},

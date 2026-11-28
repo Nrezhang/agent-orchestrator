@@ -1,6 +1,8 @@
 """Local terminal image drops and private copies for durable delivery."""
 
+import io
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -19,12 +21,22 @@ def drop_paths(text):
     """Recognize only complete lists of local absolute image paths."""
     if not text.lstrip().startswith(('/', "'", '"', 'file://')):
         return []
-    try:
-        words = shlex.split(text)
-    except ValueError:
-        return []
+    stream = io.StringIO(text)
+    lexer = shlex.shlex(stream, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    token = re.compile(r'[^ \t\r\n]+')
     paths = []
-    for word in words:
+    while match := token.search(text, stream.tell()):
+        if match.group().startswith('file://'):
+            # A bare URI has its own escaping. Apostrophes are filename characters.
+            word = match.group()
+            stream.seek(match.end())
+        else:
+            try:
+                word = lexer.get_token()
+            except ValueError:
+                return []
         if word.startswith('file://'):
             try:
                 uri = urlsplit(word)

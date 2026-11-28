@@ -1,5 +1,6 @@
 """Durable human messages and non-destructive conversation controls."""
 
+import json
 import time
 
 from . import attachments, engine
@@ -40,7 +41,8 @@ def deliver(store, queued):
     if remaining:
         if remaining[0]['failure'] is not None:
             raise ValueError(remaining[0]['failure'])
-        close_decision(store, remaining[0])
+        with store.db:
+            close_decision(store, remaining[0])
         return 'Message saved. Lead will read it after the current turn.'
     return 'Message recorded. See Lead updates or the inbox for its status.'
 
@@ -59,14 +61,13 @@ def close_decision(store, item):
     if item['decision_id'] is None:
         return
     now = time.time()
-    with store.db:
-        closed = store.db.execute("""UPDATE inbox SET answer=?,closed=?,answer_queue=? WHERE id=? AND closed IS NULL
-            AND (answer_queue IS NULL OR answer_queue=?)""",
-            (item['decision_answer'], now, item['id'], item['decision_id'], item['id'])).rowcount
-        if closed:
-            store.db.execute("""UPDATE inbox SET closed=? WHERE closed IS NULL AND retry_queue IN
-                (SELECT id FROM lead_queue WHERE decision_id=? AND id!=? AND failure IS NOT NULL)""",
-                (now, item['decision_id'], item['id']))
+    closed = store.db.execute("""UPDATE inbox SET answer=?,closed=?,answer_queue=? WHERE id=? AND closed IS NULL
+        AND answer_queue=?""",
+        (item['decision_answer'], now, item['id'], item['decision_id'], item['id'])).rowcount
+    if closed:
+        store.db.execute("""UPDATE inbox SET closed=? WHERE closed IS NULL AND retry_queue IN
+            (SELECT id FROM lead_queue WHERE decision_id=? AND id!=? AND failure IS NOT NULL)""",
+            (now, item['decision_id'], item['id']))
 
 
 def pump(store, submitting=None):
@@ -90,12 +91,26 @@ def pump(store, submitting=None):
                     submission_error = exc
                 failed = True
             else:
-                close_decision(store, item)
+                with store.db:
+                    close_decision(store, item)
         if not failed:
             break
     if submission_error:
         raise submission_error
     return started
+
+
+def restore_submission(store, run_id, exc):
+    """Restore a submission only while its prompt has not been handed to Codex."""
+    row = store.db.execute('SELECT pending_submission FROM runs WHERE id=?', (run_id,)).fetchone()
+    if not row[0]:
+        return False
+    item = json.loads(row[0])
+    store.db.execute("""INSERT INTO lead_queue(id,chat,prompt,kind,attachments,decision_id,decision_answer)
+        VALUES(:id,:chat,:prompt,:kind,:attachments,:decision_id,:decision_answer)""", item)
+    store.db.execute('UPDATE runs SET pending_submission=NULL WHERE id=?', (run_id,))
+    record_failure(store, item, exc)
+    return True
 
 
 def record_failure(store, item, exc):
