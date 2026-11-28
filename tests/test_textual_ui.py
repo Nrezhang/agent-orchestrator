@@ -175,6 +175,26 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(assignment in worker, details)
             self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
 
+    async def test_split_question_and_status_after_freeform_error(self):
+        split = ("Use separate feature PRs?\n- Logging: record changes\n- Totals: show counts"
+                 "\n\nOriginal request: Log 2 tasks added. Then show totals (c-demo)"
+                 "\nSelect decision #1 to choose.")
+        self.store.message('lead', 'desk', split)
+        self.store.message('lead', 'error', '{[1, 2]}')
+        self.store.message('lead', 'agent', dumps({'operation': {
+            'action': 'status', 'feature': 'f-demo', 'task': 't-demo', 'instructions': 'Include check results'}}))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(160, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Action: status')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                body = '\n'.join(line.text.rstrip() for line in log.lines)
+                self.assertIn(split, body)
+                self.assertIn('Needs attention\n{[1, 2]}', body)
+                self.assertIn('Lead replies\nAction: status\nFeature: f-demo\nTask: t-demo\nInstructions: Include check results', body)
+
     async def test_skills_command_expands_paths_and_keeps_replies_readable(self):
         path = '/fixture (c-test)/example/SKILL.md'
         reply = '{"answer":"The reply stays readable."}'

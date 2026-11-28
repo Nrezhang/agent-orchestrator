@@ -76,9 +76,10 @@ def desk_text(text: str, details: bool = False) -> str:
     if newline and re.fullmatch(r".+ \([\w-]+\) finished\.", heading):
         heading = re.sub(r" \(c-[\w-]+\) finished\.$", " finished.", heading)
         return heading + newline + agent_text(body)
-    if text.startswith("0 tasks added."):
-        return ""
-    if text.startswith("Using "):
+    count = re.fullmatch(r"(\d+) tasks added\.(?: Use /features to see their progress\.| /tasks to inspect; /dispatch TASK_ID to run\.)?", text)
+    if count:
+        return "" if count[1] == "0" else f"{count[1]} tasks added to the team."
+    if re.fullmatch(r"Using [^\n]+ \| [^\n]+", text):
         return text if details else ""
     if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text == "Workspace assistant | current folder":
         return ""
@@ -90,9 +91,8 @@ def desk_text(text: str, details: bool = False) -> str:
         if details:
             return "Available skills:\n" + "\n".join(f"{name}: {path}" for name, path in value.items())
         return "Available skills: " + ", ".join(value)
-    text = re.sub(r" \(c-[\w-]+\)", "", text)
-    text = re.sub(r"(\d+) tasks added\..*", r"\1 tasks added to the team.", text)
-    text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
+    if text == "Nothing deployed, merged, or pushed.":
+        return "Your changes are still local; nothing has been published."
     return text
 
 
@@ -111,6 +111,14 @@ def agent_text(text: str) -> str:
         return text
     if set(plan) <= {"answer", "question"} and isinstance(plan.get("answer"), str) and plan["answer"]:
         return plan["answer"]
+    if set(plan) == {"operation"}:
+        operation = plan["operation"]
+        if (not isinstance(operation, dict) or set(operation) - {"action", "feature", "task", "instructions"}
+                or operation.get("action") not in ("status", "repair", "check", "review", "retry")
+                or not all(isinstance(v, str) and v.strip() for v in operation.values())):
+            return text
+        return "\n".join(f"{key.capitalize()}: {operation[key]}" for key in
+                         ("action", "feature", "task", "instructions") if key in operation)
     sections = [plan["summary"]] if isinstance(plan.get("summary"), str) else []
     if isinstance(plan.get("question"), str) and plan["question"]:
         if not set(plan) <= {"answer", "summary", "question", "options", "tasks", "features", "review_skill"}:
@@ -220,7 +228,7 @@ def activity_text(role: str, text: str, details: bool) -> str:
         # The runner also stores provider error dictionaries using Python's repr.
         try:
             error = ast.literal_eval(text)
-        except (ValueError, SyntaxError, RecursionError):
+        except (ValueError, TypeError, SyntaxError, RecursionError):
             return text
         if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
             return error["message"] + ("\n" + text if details else "")
