@@ -91,6 +91,20 @@ class LeadChat(unittest.TestCase):
                     self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
                     self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
 
+    def test_inline_alternatives_keep_plausible_open_ended_destinations(self):
+        from agent_orchestrator.inbox import route_reply
+        report = {'id': 1, 'question': 'Should the reports use Small or Large?', 'options': []}
+        for question in ('Which size should the preview use?', 'Choose a size for the preview.'):
+            preview = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('Small', 'Large'):
+                    self.assertEqual(route_reply([report], reply), (1, []))
+                    self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
+                    self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
+        report['question'] = 'Should the reports use SQLite or Postgres?'
+        preview['question'] = 'Which color should the preview use?'
+        self.assertEqual(route_reply([report, preview], 'SQLite'), (1, []))
+
     def test_punctuated_unclassified_replies_need_a_question_destination(self):
         self.store.write('UPDATE inbox SET closed=1')
         self.running('busy')

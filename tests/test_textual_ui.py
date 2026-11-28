@@ -294,15 +294,17 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(queued['chat'], 'frontend')
             self.assertTrue(queued['prompt'].endswith('\nSQLite'))
 
-    async def test_unclassified_exact_option_preserves_draft_until_destination_chosen(self):
+    async def test_option_and_inline_alternative_preserve_draft_until_destination_chosen(self):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
-        for report_question, preview_question in (
-                ('Choose a size for the report.', 'Which size should the preview use?'),
-                ('Which size should the report use?', 'Choose a size for the preview.')):
+        options = [{'label': 'Small', 'value': 'report-small'}, 'Large']
+        for report_question, preview_question, report_options in (
+                ('Choose a size for the report.', 'Which size should the preview use?', options),
+                ('Which size should the report use?', 'Choose a size for the preview.', options),
+                ('Should the reports use Small or Large?', 'Which size should the preview use?', None)):
             self.store.write('UPDATE inbox SET closed=1')
             self.store.write('DELETE FROM lead_queue')
             report = self.store.question('lead', report_question, 'decision',
-                                         options=[{'label': 'Small', 'value': 'report-small'}, 'Large'])
+                                         options=report_options)
             preview = self.store.question('lead', preview_question, 'decision')
             app = OverseerApp(self.store, 'lead')
             async with app.run_test(size=(120, 42)) as pilot:

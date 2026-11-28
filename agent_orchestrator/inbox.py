@@ -196,7 +196,7 @@ def match_reply(items, text):
             topic = value_topic(wording)
             subjects = {question_subject(item) for item in exact + mentioned} - {''}
             # Unknown subjects on either side cannot rule out another destination.
-            possible = [item for item in open_ended if (exact and not topic and
+            possible = [item for item in open_ended if ((exact or mentioned) and not topic and
                         (not subjects or not question_subject(item))) or
                         question_subject(item) in subjects or
                         (topic and re.search(topic, question_subject(item) or item['question'], re.I))]
