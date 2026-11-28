@@ -3,9 +3,14 @@
 import json
 
 
-PENDING_INBOX = """SELECT i.*, CASE WHEN i.question LIKE 'Automatic review could not start:%' THEN EXISTS
-    (SELECT 1 FROM reviews r JOIN tasks t ON t.id=r.task WHERE t.chat=i.chat AND r.ts>=i.created)
-    ELSE 0 END AS reviewed_since FROM inbox i WHERE i.closed IS NULL"""
+REVIEW_NOTICES = """SELECT i.id, i.created, CASE WHEN c.role='reviewer' THEN c.parent ELSE c.id END AS worker
+    FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.closed IS NULL AND i.category='notice' AND
+    (i.question LIKE 'Automatic review could not start:%' OR (c.role='reviewer' AND
+     (i.question LIKE 'Run failed:%' OR i.question LIKE 'Runner was interrupted.%' OR i.question LIKE 'Could not dispatch%')))"""
+
+PENDING_INBOX = f"""SELECT i.*, n.worker AS review_worker, EXISTS
+    (SELECT 1 FROM reviews r JOIN tasks t ON t.id=r.task WHERE t.chat=n.worker AND r.ts>=n.created) AS reviewed_since
+    FROM inbox i LEFT JOIN ({REVIEW_NOTICES}) n ON n.id=i.id WHERE i.closed IS NULL"""
 
 
 def choices(item):
@@ -71,12 +76,10 @@ def activity_actions(item):
         return ['check', 'review'] if item['task'] else []
     if item.get('category') == 'delivery':
         return ['retry', 'dismiss']
-    if item['detail'].startswith('Automatic review could not start:'):
+    if item.get('review_worker'):
         if item['task_status'] == 'needs_review' and not item.get('reviewed_since'):
             return ['review', 'dismiss']
         return ['dismiss']
-    if item['task'] and item['kind'] == 'error' and item.get('source_role') == 'reviewer':
-        return ['review', 'dismiss']
     if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error'):
         return ['repair', 'dismiss']
     return ['dismiss']

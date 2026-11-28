@@ -521,6 +521,45 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=lambda *a, 
         self.assertEqual([m['text'] for m in self.store.transcript(worker) if m['role'] == 'you' and m['text'] == direction], [direction])
         self.assertEqual(self.store.rows("SELECT id FROM lead_queue WHERE chat=?", (worker,)), [])
 
+    def test_runner_crash_before_provider_launch_or_during_handoff(self):
+        _, worker = self.worker()
+        script = """
+import os, sys
+from unittest.mock import Mock, patch
+from agent_orchestrator import engine, lead_chat
+from agent_orchestrator.store import Store
+store = Store()
+def launch(argv, **kwargs):
+    if argv[0] == 'codex':
+        if sys.argv[2] == 'before launch':
+            os._exit(73)
+        provider = Mock()
+        provider.stdin.write.side_effect = lambda prompt: os._exit(74)
+        return provider
+    engine.run(store, argv[-1])
+with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=launch):
+    lead_chat.submit(store, sys.argv[1], sys.argv[2])
+"""
+        for direction, code in [('before launch', 73), ('during handoff', 74)]:
+            with self.subTest(direction=direction):
+                result = subprocess.run([sys.executable, '-c', script, worker, direction])
+                self.assertEqual(result.returncode, code)
+                self.store.close()
+                self.store = Store()
+                engine.recover(self.store)
+                runs = self.store.rows("SELECT id,status FROM runs WHERE chat=? AND prompt=? ORDER BY started", (worker, direction))
+                self.assertEqual(runs[0]['status'], 'interrupted')
+                if code == 73:
+                    self.assertEqual(len(runs), 2)
+                    self.assertEqual(self.wait(runs[1]['id'])['status'], 'finished')
+                    self.assertEqual([m['text'] for m in self.store.transcript(worker)
+                                      if m['role'] == 'you' and m['text'] == direction], [direction])
+                else:
+                    self.assertEqual(len(runs), 1)
+                    notice = self.store.one("SELECT * FROM inbox WHERE chat=? AND category='delivery' AND closed IS NULL", (worker,))
+                    self.assertEqual(json.loads(notice['options'])[0]['value'], direction)
+                self.assertEqual(self.store.rows("SELECT id FROM lead_queue WHERE chat=?", (worker,)), [])
+
     def test_activity_reviewer_answer_resumes_original_read_only_review(self):
         task, worker = self.worker()
         script = STUB.replace('elif "independent reviewer" in prompt:', '\n'.join([
@@ -596,6 +635,28 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=lambda *a, 
         self.assertEqual(self.store.task(task)['status'], 'verified')
         self.assertEqual(len(self.store.rows("SELECT id FROM runs WHERE kind=?", ('review:' + task,))), 1)
 
+    def test_review_supersedes_an_earlier_reviewers_failure(self):
+        task, worker = self.worker()
+        reviewer = self.wait(engine.review(self.store, task, 'verification-before-completion'))['chat']
+        notice = self.store.question(reviewer, 'Run failed: invalid verdict')
+        def request():
+            return commands.activity(self.store, self.project['id'], reviewer, notice, 'review', '')
+        engine.verify(self.store, task, ['git', 'status', '--short'])
+        # The worker can still need review if the verified revision changes.
+        (Path(self.store.chat(worker)['cwd']) / 'result.txt').write_text('updated')
+        engine.certify(self.store, task)
+        self.assertIn('review started', request())
+        run = self.store.one("SELECT id FROM runs WHERE kind=? ORDER BY started DESC LIMIT 1", ('review:' + task,))
+        self.assertEqual(self.wait(run['id'])['status'], 'finished')
+        self.assertIsNotNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (notice,))['closed'])
+        self.store.write("UPDATE inbox SET closed=NULL WHERE id=?", (notice,))
+        with self.assertRaises(ValueError):
+            request()
+        engine.verify(self.store, task, ['git', 'status', '--short'])
+        self.assertEqual(self.store.task(task)['status'], 'verified')
+        with self.assertRaises(ValueError):
+            request()
+
     def test_activity_repair_consumes_current_notice_and_rejects_stale_findings(self):
         task, worker = self.worker()
         stub = self.root / 'bin/codex'
@@ -642,6 +703,11 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=lambda *a, 
             return self.wait(result.split()[-1])
         with patch.dict(os.environ, {'PATH': str(isolated)}):
             self.assertEqual(send('direction', None, direction)['status'], 'failed')
+        failure = self.store.one("SELECT id FROM inbox WHERE chat=? AND category='delivery' AND closed IS NULL", (reviewer,))
+        stub = self.root / 'bin/codex'
+        stub.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint('{\"type\":\"error\",\"message\":\"Authorization failed\"}')\nsys.exit(1)\n")
+        self.assertEqual(send('retry', failure['id'], direction)['status'], 'failed')
+        stub.write_text(STUB)
         notice = self.store.one("SELECT * FROM inbox WHERE chat=? AND category='delivery' AND closed IS NULL", (reviewer,))
         original = choices(notice)[0]['value']
         self.assertEqual(original, direction)

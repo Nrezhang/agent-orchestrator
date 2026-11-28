@@ -184,6 +184,26 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertNotIn('Should archived projects', ''.join(line.text for line in app.query_one('#questions').lines))
 
+    async def test_resolved_answer_keeps_draft_until_user_chooses_an_action(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                app.query_one('#agent-action', Select).value = ('answer', number)
+                await pilot.pause()
+                editor = app.query_one('#agent-composer', Composer)
+                editor.load_text('Keep this answer')
+                self.store.write("UPDATE inbox SET closed=123 WHERE id=?", (number,))
+                await app.refresh_state()
+                editor.focus()
+                await pilot.press('enter')
+                self.assertTrue(app.query_one('#agent-send').disabled)
+                self.assertIn('Choose how to use your draft', str(app.query_one('#agent-status').render()))
+                self.assertEqual(editor.text, 'Keep this answer')
+                send.assert_not_called()
+
     async def test_activity_failure_and_draft_follow_recipient(self):
         app = OverseerApp(self.store, 'lead')
         with patch('agent_orchestrator.textual_ui.background', side_effect=ValueError('stale item')) as send:

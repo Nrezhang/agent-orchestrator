@@ -216,7 +216,7 @@ def activity(store, project, chat_id, item_id, action, text):
     if action == 'repair':
         operation['instructions'] = text.strip() or entry['detail']
         return lead_actions.execute(store, lead, operation, repair_item=item_id)
-    if action == 'review' and entry['detail'].startswith('Automatic review could not start:'):
+    if action == 'review' and entry.get('review_worker'):
         return lead_actions.execute(store, lead, operation, review_item=item_id)
     result = lead_actions.execute(store, lead, operation)
     if action == 'check':

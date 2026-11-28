@@ -467,9 +467,11 @@ class OverseerApp(App):
         if key is None:
             return
         queued = next((q['count'] for q in self.state['queued'] if q['chat'] == key[1]), 0)
-        self.query_one('#agent-status', Static).update(self.activity_status.get(key, '') + (f' · {queued} queued' if queued else ''))
-        self.query_one('#agent-send', Button).disabled = key in self.activity_sending or bool(
-            key[3] and not any(q['id'] == key[3] for q in self.activity_signature[1]))
+        unavailable = key[3] is not None and not any(
+            q['id'] == key[3] and key[2] in activity_actions(q) for q in self.activity_signature[1])
+        status = 'This action is no longer available. Choose how to use your draft.' if unavailable else self.activity_status.get(key, '')
+        self.query_one('#agent-status', Static).update(status + (f' · {queued} queued' if queued else ''))
+        self.query_one('#agent-send', Button).disabled = key in self.activity_sending or unavailable
 
     @on(Select.Changed, '#agent-action')
     def activity_selected(self, event):

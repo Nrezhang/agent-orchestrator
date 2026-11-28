@@ -80,7 +80,7 @@ def fail_queued(store, item, error):
 
 
 def delivery_failure(store, chat, prompt, error):
-    store.question(chat, f'Run failed: queued message could not start: {error}\nMessage: {prompt}',
+    store.question(chat, f'Run failed: message delivery was not confirmed: {error}\nMessage: {prompt}',
                    category='delivery', options=[{'label': 'Original message', 'value': prompt}])
 
 

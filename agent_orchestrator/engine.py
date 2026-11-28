@@ -178,8 +178,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                     raise BusyTurn("Wait for the active worker or reviewer of this task")
             if review_item is not None:
                 from .inbox import PENDING_INBOX
-                pending = store.rows(PENDING_INBOX + """ AND i.id=? AND i.chat=? AND NOT reviewed_since
-                    AND EXISTS (SELECT 1 FROM tasks WHERE chat=i.chat AND status='needs_review')""",
+                pending = store.rows(PENDING_INBOX + """ AND i.id=? AND review_worker=? AND NOT reviewed_since
+                    AND EXISTS (SELECT 1 FROM tasks WHERE chat=review_worker AND status='needs_review')""",
                     (review_item, chat["parent"]))
                 if not pending:
                     raise ValueError("This review notice has already been superseded")
@@ -432,9 +432,8 @@ def run(store: Store, run_id: str) -> None:
     with store.db:
         if not store.db.execute("UPDATE runs SET pid=? WHERE id=? AND status='running'", (os.getpid(), run_id)).rowcount:
             return
-        store.db.execute("""INSERT INTO messages(chat,role,text,ts)
-            SELECT chat,'you',prompt,? FROM lead_queue WHERE reserved_run=?""", (time.time(), run_id))
-        store.db.execute("DELETE FROM lead_queue WHERE reserved_run=?", (run_id,))
+        reserved = store.rows("SELECT * FROM lead_queue WHERE reserved_run=?", (run_id,))
+    queued = reserved[0] if reserved else None
     job = store.one("SELECT * FROM runs WHERE id=?", (run_id,))
     chat = store.chat(job["chat"])
     from . import lead_actions, planning
@@ -491,6 +490,9 @@ def run(store: Store, run_id: str) -> None:
             with (store.root / "logs" / f"{run_id}.stderr").open("a") as stderr:
                 proc = subprocess.Popen(codex_argv(chat, job["kind"] == "workspace", policy), cwd=chat["cwd"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=stderr, text=True, env=env, start_new_session=True)
+                if queued:
+                    # Beyond this point a crash can leave provider acceptance unknown.
+                    store.write("UPDATE lead_queue SET handoff_started=1 WHERE reserved_run=?", (run_id,))
                 proc.stdin.write(prompt)
                 proc.stdin.close()
                 for line in proc.stdout:
@@ -501,7 +503,12 @@ def run(store: Store, run_id: str) -> None:
                     if not isinstance(event, dict):
                         continue
                     kind = event.get("type")
-                    if kind == "thread.started":
+                    if queued and kind in ("item.started", "item.completed", "turn.completed"):
+                        with store.db:
+                            store.db.execute("DELETE FROM lead_queue WHERE reserved_run=?", (run_id,))
+                            store.message(chat["id"], "you", queued["prompt"])
+                        queued = None
+                    if kind == "thread.started" and (not queued or not chat["thread"]):
                         store.write("UPDATE chats SET thread=? WHERE id=?", (event.get("thread_id"), chat["id"]))
                     elif kind == "item.started":
                         item = event.get("item", {})
@@ -579,8 +586,10 @@ def run(store: Store, run_id: str) -> None:
                 with store.db:
                     store.db.execute("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
                         VALUES(?,?,?,?,?,?)""", (task_id, chat["id"], verdict, *after, reviewed))
-                    store.db.execute("""UPDATE inbox SET closed=? WHERE chat=? AND closed IS NULL AND created<=?
-                        AND question LIKE 'Automatic review could not start:%'""", (reviewed, chat["parent"], reviewed))
+                    from .inbox import REVIEW_NOTICES
+                    store.db.execute(f"""UPDATE inbox SET closed=? WHERE id IN
+                        (SELECT id FROM ({REVIEW_NOTICES}) WHERE worker=? AND created<=?)""",
+                        (reviewed, chat["parent"], reviewed))
                 certify(store, task_id)
                 if verdict == "fail":
                     failed_review = (task_id, [str(f) for f in obj["findings"]] or ["Reviewer did not pass the current revision"])
@@ -613,6 +622,10 @@ def run(store: Store, run_id: str) -> None:
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (job["kind"].split(":", 1)[1],))
             if item["status"] == "routing":
                 escalate_question(store, item, f"Lead could not resolve this question: {exc}\n{item['question']}")
+        elif queued:
+            from . import lead_chat
+            with store.db:
+                lead_chat.fail_queued(store, queued, exc)
         elif proc is None and chat["role"] in ("worker", "reviewer"):
             from . import lead_chat
             lead_chat.delivery_failure(store, chat["id"], job["prompt"], exc)
@@ -710,8 +723,12 @@ def recover(store: Store) -> int:
                 continue
             store.db.execute("UPDATE chats SET status='interrupted' WHERE id=?", (run_["chat"],))
             store.db.execute("UPDATE tasks SET status='blocked' WHERE chat=?", (run_["chat"],))
-            reserved = store.db.execute("UPDATE lead_queue SET reserved_run=NULL WHERE reserved_run=?", (run_["id"],)).rowcount
-            if reserved:
+            reserved = store.rows("SELECT * FROM lead_queue WHERE reserved_run=?", (run_["id"],))
+            if reserved and reserved[0]["handoff_started"]:
+                from . import lead_chat
+                lead_chat.fail_queued(store, reserved[0], "Delivery is uncertain after interruption. Check the conversation before resending.")
+            elif reserved:
+                store.db.execute("UPDATE lead_queue SET reserved_run=NULL WHERE reserved_run=?", (run_["id"],))
                 store.db.execute("UPDATE lead_questions SET status='queued',response_run=NULL WHERE response_run=?", (run_["id"],))
         count += 1
         if reserved:
