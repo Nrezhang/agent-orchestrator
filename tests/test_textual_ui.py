@@ -9,7 +9,7 @@ from unittest.mock import patch
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
-from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
+from agent_orchestrator.textual_ui import OverseerApp, Composer
 
 
 async def wait_for_log_row(pilot, log, text):
@@ -115,6 +115,47 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await app.refresh_state()
                 await check('design', 'Verified (recorded)')
 
+    async def test_retiring_linked_standalone_task_selects_its_lead_and_keeps_draft(self):
+        from agent_orchestrator import commands, engine, features
+        other = Path(self.temp.name) / 'aaa'
+        other.mkdir()
+        other_project = engine.project(self.store, other)
+        url = 'https://github.com/test/repo/pull/3'
+        legacy = 'https://github.com/Test/REPO/pull/3/#issuecomment-123'
+        commands.execute(self.store, 'lead', '/link t-design ' + legacy)
+        self.assertEqual(self.store.task('t-design')['pr'], url)
+        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (legacy,))
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            editor = app.query_one(Composer)
+            editor.load_text('draft for launchpad')
+            with patch.object(features, 'gh', return_value='{"state":"MERGED"}') as lookup:
+                features.refresh_pr(self.store, self.store.task('t-design')['pr'])
+                lookup.assert_called_once_with(self.store.root, 'pr', 'view', url, '--json', 'state,mergeCommit')
+                features.refresh_pr(self.store, url)
+                self.assertEqual(lookup.call_count, 1)
+            await app.refresh_state()
+            self.assertEqual(app.selected, 'lead')
+            self.assertEqual(app.lead_id, 'lead')
+            self.assertEqual(editor.text, 'draft for launchpad')
+            self.assertNotIn('design', app.cards)
+            self.assertNotIn('qa', app.cards)
+            reminder = next(item for item in app.state['questions'] if item['kind'] == 'verification')
+            self.assertEqual(reminder['task'], 't-design')
+            selector = app.query_one('#project-select', Select)
+            selector.value = other_project['id']
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            self.assertEqual(list(app.cards), [app.lead_id])
+            self.assertNotEqual(app.lead_id, 'lead')
+            self.assertEqual(app.state['questions'], [])
+            selector.value = 'p-demo'
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            self.assertEqual(list(app.cards), ['lead', 'frontend'])
+            self.assertEqual(editor.text, 'draft for launchpad')
+
     async def test_usage_bar_refreshes_totals_and_marks_partial_cost(self):
         from agent_orchestrator.textual_ui import usage_text
         from textual.widgets import Static
@@ -215,6 +256,21 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.focused, app.cards['frontend'])
             app.save_screenshot(str(Path(self.temp.name) / 'workspace.svg'))
 
+    async def test_typing_immediately_after_enter_starts_next_draft(self):
+        from textual.events import Key
+
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test() as pilot:
+                composer = app.query_one(Composer)
+                composer.load_text('first')
+                composer.post_message(Key('enter', None))
+                composer.post_message(Key('n', 'n'))
+                await pilot.pause()
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', 'first')
+                self.assertEqual(composer.text, 'n')
+
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading
         started, release = threading.Event(), threading.Event()
@@ -302,19 +358,230 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.messages['lead'][-1]['text'], 'Fresh response')
             self.assertEqual(app.query_one(Composer).text, 'draft')
 
-    async def test_project_switch_restores_drafts(self):
-        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/other', 'other'))
-        self.store.write("INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated) VALUES(?,?,?,?,?,?,?,?,?)", ('other-lead', 'other', 'Lead', 'lead', 'find-skills', '', '/example/other', 1, 1))
-        app = OverseerApp(self.store, 'lead', demo=True)
-        async with app.run_test(size=(140, 45)) as pilot:
+    async def test_project_selector_scopes_team_conversations_decisions_and_drafts(self):
+        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/[blue]demo', '[blue]demo'))
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/alpha',1,1)""")
+        self.store.message('other-lead', 'agent', 'Alpha conversation')
+        number = self.store.question('other-lead', 'Alpha decision?', category='decision')
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(140, 52)) as pilot:
+                await pilot.pause()
+                project = app.query_one('#project-select', Select)
+                composer = app.query_one(Composer)
+                self.assertEqual((project.value, app.selected), ('p-demo', 'frontend'))
+                self.assertEqual(list(app.cards), ['lead', 'frontend', 'design', 'qa'])
+                self.assertEqual(app.state['chats'][-1]['graph_parent'], 'design')
+                self.assertIn('1 working', str(app.query_one('#heading').render()))
+                composer.load_text('Launchpad draft')
+                app.cards['qa'].focus()
+                await pilot.press('enter')
+                await wait_for_log_row(pilot, app.query_one('#agent-log'), 'Reviewing the design')
+                self.assertEqual((app.selected, app.lead_id), ('qa', 'lead'))
+                self.assertEqual(composer.text, 'Launchpad draft')
+                decision = app.pending_decisions()[0]['id']
+                app.query_one('#decision-select', Select).value = decision
+                await pilot.pause()
+                composer.load_text('Launchpad answer')
+                await pilot.click(project)
+                await pilot.press('up', 'enter')
+                self.assertEqual((project.value, app.selected, app.lead_id), ('other', 'other-lead', 'other-lead'))
+                self.assertEqual(project.query_one('#label').render().plain, '[blue]demo')
+                self.assertEqual(list(app.cards), ['other-lead'])
+                self.assertIn('0 working', str(app.query_one('#heading').render()))
+                self.assertIn('All projects · In 12,400', str(app.query_one('#usage').render()))
+                self.assertEqual(composer.text, '')
+                for log in ('#chat', '#agent-log'):
+                    await wait_for_log_row(pilot, app.query_one(log), 'Alpha conversation')
+                await pilot.click('#--content-tab-questions-pane')
+                inbox = app.query_one('#questions')
+                await wait_for_log_row(pilot, inbox, 'Alpha decision?')
+                self.assertNotIn('archived', ' '.join(line.text for line in inbox.lines))
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                composer.load_text('Alpha answer')
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer')
+                project.focus()
+                await pilot.press('enter', 'down', 'enter')
+                self.assertEqual((app.selected, app.lead_id), ('lead', 'lead'))
+                self.assertEqual(composer.text, 'Launchpad draft')
+                await wait_for_log_row(pilot, inbox, 'archived')
+                self.assertNotIn('Alpha decision', ' '.join(line.text for line in inbox.lines))
+                app.query_one('#decision-select', Select).value = decision
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Launchpad answer')
+
+    def delayed_other_project(self):
+        import threading
+        from agent_orchestrator.textual_ui import read_state
+
+        self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/other',1,1)""")
+        reading, release = threading.Event(), threading.Event()
+
+        def delayed_read(root, selected, revisions, project):
+            if project == 'other':
+                reading.set()
+                release.wait()
+            return read_state(root, selected, revisions, project)
+
+        return reading, release, delayed_read
+
+    async def test_switch_back_before_read_finishes_resets_decision_recipient(self):
+        reading, release, delayed_read = self.delayed_other_project()
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
+            project = app.query_one('#project-select', Select)
+            decision = app.query_one('#decision-select', Select)
+            composer = app.query_one(Composer)
+            number = app.pending_decisions()[0]['id']
+            composer.load_text('Message for Lead')
+            decision.value = number
+            await pilot.pause()
+            composer.load_text('Answer to decision')
+            with patch('agent_orchestrator.textual_ui.read_state', side_effect=delayed_read):
+                project.value = 'other'
+                try:
+                    self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                    project.value = 'p-demo'
+                    await pilot.pause()
+                    self.assertEqual(app.pending_project, 'p-demo')
+                finally:
+                    release.set()
+                await app.workers.wait_for_complete()
+            await pilot.pause()
+            self.assertEqual((app.selected, decision.value), ('lead', 0))
+            self.assertEqual(composer.text, 'Message for Lead')
+            with patch('agent_orchestrator.textual_ui.background') as send:
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', 'Message for Lead')
+            decision.value = number
+            await pilot.pause()
+            self.assertEqual(composer.text, 'Answer to decision')
+
+    async def test_typing_and_sending_during_switch_preserve_both_drafts(self):
+        from textual.events import MouseDown, MouseUp, Paste
+        reading, release, delayed_read = self.delayed_other_project()
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
+            project = app.query_one('#project-select', Select)
+            composer = app.query_one(Composer)
+            project.value = 'other'
+            await pilot.pause()
+            composer.load_text('Destination draft')
+            project.value = 'p-demo'
+            await pilot.pause()
+            composer.load_text('Source ')
+            await pilot.press('ctrl+l', 'end', *'draft', 'shift+enter', 'ctrl+z')
+            self.assertEqual(composer.text, 'Source draft')
+            with patch('agent_orchestrator.textual_ui.background') as send:
+                with patch('agent_orchestrator.textual_ui.read_state', side_effect=delayed_read):
+                    project.value = 'other'
+                    try:
+                        self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                        self.assertEqual(composer.text, 'Source draft')
+                        project.focus()
+                        await pilot.press('ctrl+l', 'ctrl+z')
+                        self.assertEqual(composer.text, 'Source draft')
+                        await pilot.press('ctrl+y')
+                        self.assertEqual(composer.text, 'Source draft')
+                        await pilot.press('x', 'shift+enter')
+                        self.assertIs(app.focused, composer)
+                        composer.post_message(Paste('pasted during switch'))
+                        await pilot.pause()
+                        self.assertEqual(composer.text, 'Source draft')
+                        composer.action_send()
+                        button = app.query_one('#send')
+                        x, y = button.region.offset + (1, 1)
+                        for mouse_event in (MouseDown, MouseUp):
+                            app.post_message(mouse_event(None, x, y, 0, 0, 1, False, False, False))
+                        await asyncio.wait_for(pilot.pause(), timeout=2)
+                        self.assertIs(app.focused, button)
+                        self.assertEqual(composer.text, 'Source draft')
+                        send.assert_not_called()
+                    finally:
+                        release.set()
+                    await pilot.pause()
+                await app.workers.wait_for_complete()
+                send.assert_not_called()
+                self.assertEqual(composer.text, 'Destination draft')
+                await pilot.press('ctrl+l', 'end', 'x')
+                self.assertEqual(composer.text, 'Destination draftx')
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx')
+                project.value = 'p-demo'
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Source draft')
+
+    async def test_pending_read_and_failed_send_stay_with_their_project(self):
+        import threading
+        from agent_orchestrator.textual_ui import read_state
+
+        self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/other',1,1)""")
+        reading, release_read = threading.Event(), threading.Event()
+        sending, release_send = threading.Event(), threading.Event()
+
+        def slow_read(*args):
+            state = read_state(*args)
+            reading.set()
+            release_read.wait(5)
+            return state
+
+        def failed_send(*args):
+            sending.set()
+            release_send.wait(5)
+            raise ValueError('Old project send failed')
+
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
             await pilot.pause()
             composer = app.query_one(Composer)
-            composer.load_text('first draft')
-            await app.open_agent(AgentCard.Open('other-lead'))
-            self.assertEqual(composer.text, '')
-            composer.load_text('second draft')
-            await app.open_agent(AgentCard.Open('lead'))
-            self.assertEqual(composer.text, 'first draft')
+            project = app.query_one('#project-select', Select)
+            with patch('agent_orchestrator.textual_ui.background', side_effect=failed_send) as send:
+                composer.load_text('Launchpad message')
+                composer.action_send()
+                self.assertTrue(await asyncio.to_thread(sending.wait, 3))
+                composer.load_text('Launchpad follow-up')
+                with patch('agent_orchestrator.textual_ui.read_state', side_effect=slow_read):
+                    pending = asyncio.create_task(app.refresh_state())
+                    try:
+                        self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                        project.value = 'other'
+                        async def wait_for_switch():
+                            while app.project_id != 'other':
+                                await asyncio.sleep(.01)
+                        await asyncio.wait_for(wait_for_switch(), timeout=3)
+                    finally:
+                        release_read.set()
+                        await pending
+                await pilot.pause()
+                self.assertEqual(app.lead_id, 'other-lead')
+                composer.load_text('Other draft')
+                release_send.set()
+                await app.workers.wait_for_complete()
+                self.assertEqual(composer.text, 'Other draft')
+                self.assertNotIn('Old project send failed', str(app.query_one('#notice').render()))
+                project.value = 'p-demo'
+                composer.action_send()  # The selector changed before its snapshot was loaded.
+                await pilot.pause()
+                send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
+                self.assertEqual(composer.text, 'Launchpad follow-up')
+                self.assertTrue(app.query_one('#retry').display)
+                send.side_effect = None
+                await pilot.click('#retry')
+                await app.workers.wait_for_complete()
+                self.assertEqual(send.call_count, 2)
+                send.assert_called_with(app.root, 'lead', 'Launchpad message')
+                self.assertFalse(app.query_one('#retry').display)
+                self.assertEqual(composer.text, 'Launchpad follow-up')
 
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading

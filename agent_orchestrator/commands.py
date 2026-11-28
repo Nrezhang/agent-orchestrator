@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from . import engine, skills, lead_chat, features, planning
-from .store import Store, dumps
+from .store import Store, dumps, pr_url
 from .inbox import choices
 
 HELP = """Describe work in the lead chat, or use:
@@ -127,10 +127,10 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         return f"Check recorded: exit {rc}. /review TASK_ID adds independent review."
     if cmd == "/link":
         args = shlex.split(tail)
-        if len(args) != 2 or not args[1].startswith("https://"):
+        if len(args) != 2 or not args[1].lower().startswith("https://"):
             raise ValueError("Usage: /link TASK_ID https://HOST/OWNER/REPO/pull/NUMBER")
         owned_task(store, chat, args[0])
-        store.write("UPDATE tasks SET pr=?,updated=? WHERE id=?", (args[1], time.time(), args[0]))
+        store.write("UPDATE tasks SET pr=?,updated=? WHERE id=?", (pr_url(args[1]) or args[1], time.time(), args[0]))
         return "Pull request linked"
     if cmd == "/inbox":
         return dumps(store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat

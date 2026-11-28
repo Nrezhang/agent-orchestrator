@@ -91,6 +91,106 @@ class Dashboard(unittest.TestCase):
         self.assertTrue(any(message["role"] == "you" for message in transcript))
         self.assertEqual(response["headers"]["Cache-Control"], "no-store")
 
+    def test_terminal_and_dashboard_retire_only_the_finished_team(self):
+        from agent_orchestrator import features
+        from agent_orchestrator.textual_ui import read_state
+
+        root = self.root / "state"
+        store = Store(root)
+        self.addCleanup(store.close)
+        for fid, number in [('design-feature', 1), ('second-feature', 2)]:
+            store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
+                review_skill,status,pr,created,updated) VALUES(?,'p-demo',?,'','base','main',?,
+                'qa','pr_open',?,0,0)""", (fid, fid, fid, f'https://github.com/Test/Repo/pull/{number}#discussion_r123'))
+        for chat, parent, role in [('integration', 'lead', 'worker'), ('integration-qa', 'integration', 'reviewer')]:
+            store.write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,status,created,updated)
+                VALUES(?,'p-demo',?,?,?,'qa','','','finished',0,0)""", (chat, parent, chat, role))
+        store.write("""INSERT INTO tasks(id,project,chat,title,prompt,skill,skill_path,status,created,updated)
+            VALUES('integrate','p-demo','integration','Integration','','qa','','verified',0,0)""")
+        store.write("UPDATE features SET integration_task='integrate' WHERE id='design-feature'")
+        store.write("UPDATE tasks SET feature='design-feature',status='verified' WHERE chat='design'")
+        store.write("UPDATE tasks SET feature='second-feature',status='verified' WHERE chat='frontend'")
+        store.write("UPDATE chats SET status='finished' WHERE id='frontend'")
+        store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        store.write("UPDATE lead_questions SET status='answered' WHERE worker='frontend'")
+        store.message('integration-qa', 'agent', 'Retained review')
+        url = 'https://github.com/test/repo/pull/1'
+        def assert_views(ids):
+            self.assertEqual({c['id'] for c in read_state(root, 'integration-qa', {})['chats']}, ids)
+            dashboard = json.loads(self.request('/api/state')['body'])
+            self.assertEqual({c['id'] for c in dashboard['graph']}, ids)
+        all_ids = {'lead', 'frontend', 'design', 'qa', 'integration', 'integration-qa'}
+        with patch.object(features, 'gh', side_effect=ValueError('PR not found')):
+            with self.assertRaises(ValueError):
+                features.refresh_pr(store, url)
+        assert_views(all_ids)
+        store.write("UPDATE pull_requests SET attempted=0")
+        with patch.object(features, 'gh', return_value='{"state":"OPEN"}'):
+            features.refresh_pr(store, url)
+        assert_views(all_ids)
+        store.write("UPDATE pull_requests SET attempted=0")
+        store.write("UPDATE tasks SET status='needs_review' WHERE id='integrate'")
+        store.write("""INSERT INTO lead_questions(id,worker,lead,question,status,created)
+                VALUES('q-review','integration-qa','lead','Which target?','awaiting_user',0)""")
+        with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+            features.refresh_pr(store, url)
+        with patch.object(features, 'gh', side_effect=AssertionError('lookup during rendering')):
+            assert_views({'lead', 'frontend', 'integration-qa'})
+            store.write("UPDATE lead_questions SET status='answered' WHERE id='q-review'")
+            assert_views({'lead', 'frontend'})
+            for phase in ('integrating', 'publishing'):
+                store.write("UPDATE features SET status=? WHERE id='design-feature'", (phase,))
+                assert_views({'lead', 'frontend', 'integration'})
+            store.write("UPDATE features SET status='closed' WHERE id='design-feature'")
+            store.write("UPDATE chats SET status='running' WHERE id='integration-qa'")
+            assert_views({'lead', 'frontend', 'integration-qa'})
+        store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+            VALUES('integrate','integration-qa','fail','head','source',0)""")
+        evidence = store.rows('SELECT * FROM reviews')
+        for chat_status in ('failed', 'interrupted'):
+            store.write("UPDATE chats SET status=? WHERE id IN ('design','qa','integration','integration-qa')",
+                        (chat_status,))
+            store.write("UPDATE tasks SET status='blocked' WHERE id IN ('t-design','integrate')")
+            for pr_state in ('OPEN', 'MERGED', 'CLOSED'):
+                with self.subTest(chat_status=chat_status, pr_state=pr_state):
+                    store.write("UPDATE pull_requests SET attempted=0")
+                    with patch.object(features, 'gh', return_value=json.dumps({'state': pr_state})):
+                        features.refresh_pr(store, url)
+                    assert_views(all_ids if pr_state == 'OPEN' else {'lead', 'frontend'})
+                    self.assertEqual(store.task('t-design')['status'], 'blocked')
+                    self.assertEqual(store.rows('SELECT * FROM reviews'), evidence)
+        transcript = json.loads(self.request('/api/chat?id=integration-qa')['body'])
+        self.assertEqual(transcript[-1]['text'], 'Retained review')
+
+    def test_member_remains_in_both_views_until_configured_check_exits(self):
+        from agent_orchestrator import engine, features, lead_actions
+        from agent_orchestrator.textual_ui import read_state
+
+        store = Store(self.root / 'state')
+        self.addCleanup(store.close)
+        url = 'https://github.com/test/repo/pull/1'
+        store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            pr,created,updated) VALUES('f','p-demo','Design','','base','main','branch','qa',?,0,0)""", (url,))
+        store.write("UPDATE tasks SET feature='f',status='needs_review' WHERE chat='design'")
+        features.configure_check(store, 'p-demo', ['check-design'])
+
+        def visible():
+            terminal = read_state(store.root, 'design', {})
+            graph = json.loads(self.request('/api/state')['body'])['graph']
+            return [any(c['id'] == 'design' for c in chats) for chats in (terminal['chats'], graph)]
+
+        def check(*args, **kwargs):
+            with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+                features.refresh_pr(store, url)
+            self.assertEqual(visible(), [True, True])
+            return subprocess.CompletedProcess(args[0], 0, 'passed')
+
+        with patch.object(engine, 'fingerprint', return_value=('head', 'source')), \
+                patch.object(engine.subprocess, 'run', side_effect=check) as command:
+            lead_actions.after_worker(store, 't-design')
+        command.assert_called_once()
+        self.assertEqual(visible(), [False, False])
+
     def test_host_and_unknown_chat_are_rejected(self):
         self.assertEqual(self.request("/api/state", "attacker.invalid")["status"], 403)
         self.assertEqual(self.request("/api/chat?id=missing")["status"], 404)
@@ -103,6 +203,20 @@ class Dashboard(unittest.TestCase):
         self.assertIn("Agent Orchestrator", html)
         self.assertIn("textContent", html)
         self.assertNotIn("innerHTML", html)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed to check dashboard JavaScript')
+    def test_browser_selection_follows_retired_agent_to_project_lead(self):
+        script = web.HTML.split('function reconcileSelection()', 1)[1].split('function goBack()', 1)[0]
+        checks = """
+const assert=require('node:assert/strict'), project='second';
+const state={graph:[{id:'unrelated',project:'first',role:'lead'},
+                    {id:'local',project:'second',role:'lead'}]};
+let opened='retired',selected=opened,detailSignature='old';
+assert.equal(reconcileSelection(),true);
+assert.deepEqual([opened,selected,detailSignature],['local','local','']);
+assert.equal(reconcileSelection(),false);
+"""
+        subprocess.run(['node', '-e', 'function reconcileSelection()' + script + checks], check=True)
 
     @unittest.skipUnless(shutil.which('node'), 'Node is needed to check dashboard JavaScript')
     def test_usage_footer_does_not_present_missing_or_partial_cost_as_total(self):

@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 import os
 import subprocess
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import commands, engine, planning
+from agent_orchestrator import commands, engine, features, planning
 from agent_orchestrator.store import Store
 
 
@@ -45,6 +46,22 @@ class FeaturePlans(unittest.TestCase):
         planning.record(self.store, self.lead, {'features': [self.group('Expand export', id=export['id'])]}, '')
         self.assertEqual([t['feature'] for t in self.store.tasks()], [search['id'], export['id'], export['id']])
         self.assertEqual(self.store.one('SELECT count(*) n FROM features')['n'], 2)
+
+    def test_followup_rechecks_confirmed_pr_state_while_feature_is_building(self):
+        for number, state in enumerate(('CLOSED', 'MERGED'), 1):
+            with self.subTest(state=state):
+                planning.record(self.store, self.lead, {'features': [self.group(state)]}, '')
+                feature = self.store.one("SELECT id FROM features WHERE title=?", (state,))
+                url = f'https://github.com/test/repo/pull/{number}/'
+                self.store.write("UPDATE features SET status='pr_open',pr=? WHERE id=?", (url, feature['id']))
+                followup = {'features': [self.group('Extend', id=feature['id'])]}
+                planning.record(self.store, self.lead, followup, '')
+                with patch.object(features, 'gh', return_value=json.dumps({'state': state})):
+                    features.refresh_pr(self.store, url)
+                self.assertEqual(features.feature(self.store, feature['id'])['status'], 'building')
+                with self.assertRaisesRegex(ValueError, 'PR is closed or merged'):
+                    planning.record(self.store, self.lead, followup, '', automatic=True)
+                self.assertEqual(len(self.store.rows('SELECT id FROM tasks WHERE feature=?', (feature['id'],))), 2)
 
     def test_invalid_later_feature_rolls_back_entire_request(self):
         groups = [self.group('Search'), self.group('Export', depends_on='missing')]

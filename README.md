@@ -67,7 +67,7 @@ Skill discovery and installation happen automatically when needed. Overseer inst
 
 Use `/plan REQUEST` to prepare a plan without dispatching workers, or `/report` for a progress assessment. `/plan` may discover and install skills. Independent work runs concurrently; implementation steps that need each other's changes are grouped in one task with shared contracts specified by the lead.
 
-Each worker gets a separate `orchestrator/t-…` branch and worktree. Closing the console leaves running agents and their task queue alive. Reopen `overseer` from any registered project to see the same global team overview.
+Each worker gets a separate `orchestrator/t-…` branch and worktree. Closing the console leaves running agents and their task queue alive. Reopen `overseer` from a project folder to see that project’s team.
 
 Try the UI without installing skills, calling a model or changing a project:
 
@@ -103,6 +103,8 @@ Overseer looks in the shared collection first (`.agents/skills` and `.codex/skil
 ## Terminal controls and commands
 
 The terminal splits equally down the middle at 100 columns or wider. The left pane is always the Lead chat and a multiline message editor. Enter or Send submits your message; Shift-Enter adds a new line (where supported by the terminal), and pasted line breaks are preserved. Ctrl-L focuses the editor. Selection, deletion, paste, undo, and cursor movement use Textual's text editor.
+
+The Project selector opens on the launcher’s project. Click it, or focus it with Tab and press Enter, then use the arrow keys and Enter to choose a registered project. Switching projects selects its Lead and updates the team, working count, chat, Inbox, and reply target together. The composer is read-only while the destination project loads. Each Lead message and decision reply keeps its own draft during navigation. If a send fails while you have a newer draft, return to the original Lead or decision and choose **Retry unsent** to resend the earlier message. The usage bar totals all projects.
 
 The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Each card labels its role and has a matching left border: violet for Planner, cyan for Implementer, and amber for Reviewer. Focused and selected cards have a heavy outline, and the selected card is labeled “Selected”. Cards show a status and a short progress summary.
 
