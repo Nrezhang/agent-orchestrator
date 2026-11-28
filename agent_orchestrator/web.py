@@ -37,8 +37,8 @@ def serve(root: object, port: int, monitor_limits: bool = False) -> None:
                             chat['activity'] = recent[0]['text'] if recent else ''
                     else:
                         id_ = parse_qs(url.query).get("id", [""])[0]
-                        store.chat(id_)
-                        result = store.transcript(id_)
+                        chat = store.chat(id_)
+                        result = [message for message in store.transcript(id_) if message['id'] > chat.get('display_after', 0)]
                     content, mime = json.dumps(result).encode(), "application/json"
                 except ValueError:
                     self.send_error(404)

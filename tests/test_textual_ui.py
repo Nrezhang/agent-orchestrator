@@ -5,10 +5,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import TabbedContent, RichLog
+from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
+
+
+async def wait_for_log_row(pilot, log, text):
+    async def find_row():
+        while True:
+            for index, line in enumerate(log.lines):
+                if text in line.text:
+                    return index
+            await pilot.pause()
+
+    return await asyncio.wait_for(find_row(), timeout=3)
 
 
 class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
@@ -115,6 +126,59 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await app.workers.wait_for_complete()
                 self.assertFalse(app.sending)
 
+    async def test_decision_selection_is_explicit_and_keeps_new_message_draft(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write('UPDATE inbox SET options=? WHERE id=?',
+                         ('[{"label":"Hide archived","value":"Keep archived projects hidden"}]', number))
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('New unrelated feature')
+                self.assertEqual(app.decision_id, 0)
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                self.assertEqual(composer.text, '')
+                app.query_one('#decision-option', Select).value = 'Keep archived projects hidden'
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Keep archived projects hidden')
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                app.query_one('#decision-select', Select).value = 0
+                await pilot.pause()
+                self.assertEqual(composer.text, 'New unrelated feature')
+
+    async def test_clear_cutoff_updates_view_without_deleting_history(self):
+        from agent_orchestrator.lead_chat import clear
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            before = self.store.transcript('lead')
+            clear(self.store, 'lead')
+            await app.refresh_state()
+            self.assertEqual(app.messages['lead'], [])
+            self.assertEqual(self.store.transcript('lead'), before)
+            self.store.message('lead', 'agent', 'After clearing')
+            await app.refresh_state()
+            self.assertEqual([m['text'] for m in app.messages['lead']], ['After clearing'])
+
+    async def test_failed_decision_send_restores_its_answer_draft(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background', side_effect=ValueError('Decision was already answered')):
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.pause()
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('My intended answer')
+                composer.focus()
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                self.assertEqual(composer.text, 'My intended answer')
+
     async def test_new_output_updates_without_losing_draft(self):
         app = OverseerApp(self.store, 'lead', demo=True)
         async with app.run_test(size=(80, 40)) as pilot:
@@ -217,9 +281,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertIn('╭', text)
             self.assertTrue(any(segment.style and segment.style.bgcolor for line in main.lines for segment in line))
             await pilot.click(app.cards['frontend'])
-            await pilot.pause()
-            activity = '\n'.join(line.text for line in app.query_one('#agent-log', RichLog).lines)
-            self.assertIn('Instructions → Build project navigation', activity)
+            log = app.query_one('#agent-log', RichLog)
+            await wait_for_log_row(pilot, log, 'Instructions → Build project navigation')
+            activity = '\n'.join(line.text for line in log.lines)
             self.assertNotIn('You →', activity)
 
     async def test_drag_select_and_copy_in_both_conversations(self):
@@ -240,14 +304,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause()
                 log = app.query_one(selector, RichLog)
 
-                async def copy_row():
-                    while True:
-                        for i, line in enumerate(log.lines):
-                            if line.text.startswith('COPY this'):
-                                return i
-                        await pilot.pause()
-
-                row = await asyncio.wait_for(copy_row(), timeout=3)
+                row = await wait_for_log_row(pilot, log, 'COPY this')
                 log.scroll_to(y=row, animate=False)
                 await pilot.pause()
                 y = row - int(log.scroll_y) + log.styles.padding.top
