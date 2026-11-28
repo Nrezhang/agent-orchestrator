@@ -9,7 +9,9 @@ request goes into the normal Lead queue. Notices and verification reminders
 are excluded from reply matching.
 
 When the destination is unclear, even with one open question, choose the intended question or
-**New message to Lead**. Escape keeps the text in the composer for editing.
+**New message to Lead**. For example, if `2` could be a retry count or an
+option number on a split proposal, the composer shows both questions.
+Escape keeps the text in the composer for editing.
 If a question offers alternatives such as public or private, name your choice.
 A bare “yes” prompts for clarification. Choosing a question that has already
 closed leaves the reply unsent.

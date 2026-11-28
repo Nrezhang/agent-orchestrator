@@ -75,6 +75,24 @@ class LeadChat(unittest.TestCase):
         self.assertIn(f'/answer {number}', clarification)
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
 
+    def test_retention_request_is_queued_while_database_decision_stays_open(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Should we keep the current database?', 'decision')
+        request = 'Keep the database backups for 90 days'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Keep the current database')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
+                         'Keep the current database')
+
+    def test_single_quantity_question_records_numeric_answer(self):
+        self.running('busy')
+        number = self.store.question('lead', 'How many retries should we allow?', 'decision')
+        commands.execute(self.store, 'lead', '3')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], '3')
+        self.assertIn('Selected answer: 3', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+
     def test_choice_number_precedes_numeric_stored_value(self):
         self.running('busy')
         options = [{'label': 'Small', 'value': '2'}, {'label': 'Large', 'value': '20'}]

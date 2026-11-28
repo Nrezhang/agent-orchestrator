@@ -103,6 +103,12 @@ def route_reply(items, text):
     if confirmation and len(items) > 1:
         return None, items
     exact = [item for item in items if option_value(item, text) is not None]
+    if reply.isdecimal():
+        numeric = [item for item in items if item in exact or re.search(
+            r'\b(?:how (?:many|much|long)|what (?:number|count|quantity|limit))\b',
+            item['question'].splitlines()[0], re.I)]
+        if numeric:
+            return (numeric[0]['id'], []) if len(numeric) == 1 else (None, numeric)
     open_ended = [item for item in items if not choices(item) and re.match(
         r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
     value_phrase = re.fullmatch(r'[\w-]+(?: [\w-]+){0,3}[.!]?', reply) and not reply.isdecimal() and not confirmation
@@ -150,10 +156,16 @@ def route_reply(items, text):
     if alternatives:
         return (alternatives[0]['id'], []) if len(alternatives) == 1 else (None, alternatives)
     preference = re.match(r"^(?:i prefer|i choose|let['’]s go with|keep|use|yes|no)\b", reply)
-    if preference and len(related) == 1:
-        return related[0]['id'], []
-    if preference and not related:
-        return None, items
+    if preference:
+        subject = reply[preference.end():].strip(' ,.!')
+        if subject:
+            named = [item for item in related if re.search(
+                rf'(?<!\w){re.escape(subject)}(?!\w)', item['question'].splitlines()[0], re.I)]
+            if named:
+                return (named[0]['id'], []) if len(named) == 1 else (None, named)
+        if preference.group() in ('keep', 'use'):
+            return None, []
+        return None, related or items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
     if re.fullmatch(r'(?:(?:light|dark|deep|pale|midnight|navy|sky|forest|olive|bright)[ -])?'

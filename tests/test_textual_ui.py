@@ -216,6 +216,28 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'SQLite')
                 self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
 
+    async def test_number_can_answer_quantity_or_select_split_option(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        retries = self.store.question('lead', 'How many retries should we allow?', 'decision')
+        split = self.store.question('lead', 'Use separate feature PRs?', 'decision',
+                                    options=['Keep one feature PR', 'Approve this split'])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('2')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [retries, split])
+            self.assertEqual(composer.text, '2')
+            self.assertEqual(self.store.rows('SELECT id FROM inbox WHERE id IN (?,?) AND closed IS NULL ORDER BY id',
+                                             (retries, split)), [{'id': retries}, {'id': split}])
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (retries,))['answer'], '2')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (split,))['closed'])
+
     async def test_split_clarification_identifies_both_proposals(self):
         from agent_orchestrator import commands
         from textual.widgets import OptionList
