@@ -268,7 +268,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.post_message(Key('n', 'n'))
                 await pilot.pause()
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', 'first')
+                send.assert_called_once_with(app.root, 'lead', 'first', [])
                 self.assertEqual(composer.text, 'n')
 
     async def test_send_targets_lead_and_does_not_block_typing(self):
@@ -313,7 +313,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Keep archived projects hidden')
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden', [])
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
@@ -403,7 +403,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.load_text('Alpha answer')
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer')
+                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer', [])
                 project.focus()
                 await pilot.press('enter', 'down', 'enter')
                 self.assertEqual((app.selected, app.lead_id), ('lead', 'lead'))
@@ -459,7 +459,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             with patch('agent_orchestrator.textual_ui.background') as send:
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', 'Message for Lead')
+                send.assert_called_once_with(app.root, 'lead', 'Message for Lead', [])
             decision.value = number
             await pilot.pause()
             self.assertEqual(composer.text, 'Answer to decision')
@@ -514,7 +514,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Destination draftx')
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx')
+                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx', [])
                 project.value = 'p-demo'
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Source draft')
@@ -572,14 +572,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 project.value = 'p-demo'
                 composer.action_send()  # The selector changed before its snapshot was loaded.
                 await pilot.pause()
-                send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
+                send.assert_called_once_with(app.root, 'lead', 'Launchpad message', [])
                 self.assertEqual(composer.text, 'Launchpad follow-up')
                 self.assertTrue(app.query_one('#retry').display)
                 send.side_effect = None
                 await pilot.click('#retry')
                 await app.workers.wait_for_complete()
                 self.assertEqual(send.call_count, 2)
-                send.assert_called_with(app.root, 'lead', 'Launchpad message')
+                send.assert_called_with(app.root, 'lead', 'Launchpad message', [])
                 self.assertFalse(app.query_one('#retry').display)
                 self.assertEqual(composer.text, 'Launchpad follow-up')
 

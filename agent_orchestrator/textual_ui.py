@@ -870,7 +870,7 @@ class OverseerApp(App):
 
     async def deliver(self, target, text, original, draft_key, retry, images):
         try:
-            await asyncio.to_thread(background, self.root, target, text, *((images,) if images else ()))
+            await asyncio.to_thread(background, self.root, target, text, images)
         except Exception as exc:
             active = self.draft_key() == draft_key and self.query('#composer')
             composer = self.query_one('#composer', Composer) if active else None
