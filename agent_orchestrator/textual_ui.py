@@ -176,8 +176,16 @@ class AgentCard(Static, can_focus=True):
             super().__init__()
             self.chat_id = chat_id
 
-    def __init__(self, chat_id):
+    def __init__(self, chat_id, role):
         super().__init__(classes='agent-card', markup=False)
+        roles = {
+            'lead': ('Planner', '#b794f6'),
+            'worker': ('Implementer', '#49dbe8'),
+            'reviewer': ('Reviewer', '#ffbf47'),
+        }
+        if role in roles:
+            self.border_subtitle, color = roles[role]
+            self.styles.border_left = ('heavy', color)
         self.chat_id = chat_id
         self.last_content = None
 
@@ -220,9 +228,8 @@ class OverseerApp(App):
     .branch-lines { height: 1; }
     .agent-card { width: 1fr; height: auto; min-height: 6; border: round $panel; padding: 0 1; margin-bottom: 1; }
     .agent-card:hover { border: round $primary; }
-    .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
     .agent-card.attention { border: round $warning; }
-    .agent-card.attention:focus { border: heavy $accent; }
+    .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
     #questions { height: 1fr; }
@@ -428,7 +435,7 @@ class OverseerApp(App):
             self.tree_signature = signature
             container = self.query_one('#cards', VerticalScroll)
             await container.remove_children()
-            self.cards = {id_: AgentCard(id_) for id_ in ids}
+            self.cards = {c['id']: AgentCard(c['id'], c['role']) for c in chats}
             await container.mount(*(Horizontal(BranchLines(paths[id_]), self.cards[id_], classes='agent-row') for id_ in ids))
         for chat in chats:
             card = self.cards[chat['id']]
