@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,7 +40,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         from textual.style import Style
 
         self.store.write("UPDATE chats SET status='finished' WHERE id='qa'")
-        app = OverseerApp(self.store, 'lead', demo=True)
+        with patch.dict(os.environ):
+            os.environ.pop('NO_COLOR', None)
+            app = OverseerApp(self.store, 'lead', demo=True)
         async with app.run_test(size=(140, 50)) as pilot:
             async def check(chat, label, color):
                 card = app.cards[chat]
@@ -60,8 +63,17 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(card.has_class('selected'))
                 await pilot.pause()
                 card.focus()
+                await pilot.pause()
                 self.assertIs(app.focused, card)
-                check_label(card)
+                # The status occupies the second content line of the selected card.
+                x, y = card.content_region.offset
+                cells = app.screen._compositor.render_strips()[y + 1].crop(x, x + len(label))
+                self.assertEqual(cells.text, label)
+                for segment in cells:
+                    self.assertEqual(segment.style.color.get_truecolor(app.ansi_theme),
+                                     expected.rich_style.color.get_truecolor(app.ansi_theme))
+                    self.assertNotEqual(segment.style.color, segment.style.bgcolor)
+                    self.assertFalse(segment.style.conceal)
 
             await check('lead', 'Ready', 'default')
             await check('frontend', 'Working', 'bright_blue')
