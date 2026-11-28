@@ -510,6 +510,47 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertNotIn('Should archived projects', ''.join(line.text for line in app.query_one('#questions').lines))
 
+    async def test_activity_delivery_receipt_survives_action_changes_and_reopening(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        for action in ('direction', 'answer'):
+            with self.subTest(action=action):
+                self.store.write("UPDATE inbox SET closed=NULL,answer=NULL WHERE id=?", (number,))
+                self.store.write("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id='q-demo'")
+                text = 'Keep only active projects'
+                self.store.message('frontend', 'you', text)
+                app = OverseerApp(self.store, 'frontend')
+                async with app.run_test(size=(120, 45)) as pilot:
+                    app.cards['frontend'].focus()
+                    await pilot.press('enter')
+                    selector = app.query_one('#agent-action', Select)
+                    selector.value = (action, number if action == 'answer' else None)
+                    await pilot.pause()
+                    editor = app.query_one('#agent-composer', Composer)
+                    editor.load_text(text)
+                    editor.focus()
+                    await pilot.press('enter')
+                    await app.workers.wait_for_complete()
+                    await app.refresh_state()
+                    self.assertEqual(selector.value, ('direction', None))
+                    self.assertIn('queued for', str(app.query_one('#agent-status').render()))
+                    queued = self.store.one("SELECT * FROM lead_queue WHERE chat='frontend'")
+                    self.store.message('frontend', 'you', queued['prompt'], delivery_queue=queued['id'] - 1)
+                    self.store.write('DELETE FROM lead_queue WHERE id=?', (queued['id'],))
+                    await app.refresh_state()
+                    self.assertIn('delivery not confirmed', str(app.query_one('#agent-status').render()))
+                    self.store.message('frontend', 'you', queued['prompt'], delivery_queue=queued['id'])
+                    await app.refresh_state()
+                    self.assertIn('Last message: delivered.', str(app.query_one('#agent-status').render()))
+                    await pilot.press('escape')
+                    app.cards['design'].focus()
+                    await pilot.press('enter')
+                    self.assertNotIn('Last message: delivered.', str(app.query_one('#agent-status').render()))
+                reopened = OverseerApp(self.store, 'frontend')
+                async with reopened.run_test(size=(120, 45)) as pilot:
+                    reopened.cards['frontend'].focus()
+                    await pilot.press('enter')
+                    self.assertIn('Last message: delivered.', str(reopened.query_one('#agent-status').render()))
+
     async def test_queued_answer_reopens_with_saved_text_in_live_activity(self):
         from agent_orchestrator import lead_chat
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']

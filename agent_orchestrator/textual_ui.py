@@ -137,6 +137,12 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage,
                 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
+                'delivery': rows("""SELECT
+                    EXISTS(SELECT 1 FROM lead_queue q WHERE q.id=m.delivery_queue) queued,
+                    EXISTS(SELECT 1 FROM messages r WHERE r.chat=m.chat AND r.role='you'
+                           AND r.delivery_queue=m.delivery_queue) delivered
+                    FROM messages m WHERE m.chat=? AND m.role='desk' AND m.delivery_queue IS NOT NULL
+                    ORDER BY m.id DESC LIMIT 1""", (chat['id'],)),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
                 'questions': present(rows(PENDING_INBOX + ' ORDER BY i.created'),
@@ -526,6 +532,15 @@ class OverseerApp(App):
         unavailable = key[3] is not None and not any(
             q['id'] == key[3] and key[2] in activity_actions(q) for q in self.activity_signature[1])
         status = 'This action is no longer available. Choose how to use your draft.' if unavailable else self.activity_status.get(key, '')
+        delivery = self.state.get('delivery', [])
+        if delivery and not any(k[1] == key[1] for k in self.activity_sending):
+            if status.startswith(('Message saved.', 'Started ', 'Answer submitted.', 'Message recorded.')):
+                status = ''
+            receipt = delivery[0]
+            feedback = ('Last message: delivered.' if receipt['delivered'] else
+                        'Last message: queued for the agent’s next turn.' if receipt['queued'] else
+                        'Last message: delivery not confirmed. Check Activity or Inbox.')
+            status = feedback + ('\n' + status if status else '')
         self.query_one('#agent-status', Static).update(status + (f' · {queued} queued' if queued else ''))
         self.query_one('#agent-send', Button).disabled = key in self.activity_sending or unavailable
 

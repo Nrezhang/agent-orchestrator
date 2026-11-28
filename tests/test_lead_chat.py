@@ -24,6 +24,19 @@ class LeadChat(unittest.TestCase):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
                          (name, 'lead', name, 'chat', 'running', time.time()))
 
+    def test_message_receipt_migration_preserves_existing_history(self):
+        root = Path(self.temp.name) / 'legacy'
+        root.mkdir()
+        with sqlite3.connect(root / 'orchestrator.sqlite3') as db:
+            db.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY,chat TEXT,role TEXT,text TEXT,ts REAL)')
+            db.execute("INSERT INTO messages VALUES(1,'legacy-chat','desk','Existing history',0)")
+        migrated = Store(root)
+        try:
+            self.assertEqual(migrated.one('SELECT text,delivery_queue FROM messages'),
+                             {'text': 'Existing history', 'delivery_queue': None})
+        finally:
+            migrated.close()
+
     def test_busy_lead_keeps_messages_in_fifo_across_reopen(self):
         self.running('r-busy')
         with patch('agent_orchestrator.engine.start') as start:

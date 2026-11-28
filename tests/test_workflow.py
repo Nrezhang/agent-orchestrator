@@ -512,6 +512,7 @@ class Workflow(unittest.TestCase):
         text = 'Apply only to the selected worker'
         result = commands.activity(self.store, self.project['id'], worker, None, 'direction', text)
         self.assertIn('saved', result)
+        queued_id = self.store.one('SELECT id FROM lead_queue')['id']
         self.store.close()
         self.store = Store()
         other = self.root / 'other project'
@@ -529,6 +530,8 @@ class Workflow(unittest.TestCase):
         self.assertIn('worker-thread', trace['argv'])
         self.assertIn('Follow implementation instructions.', trace['prompt'])
         self.assertEqual(self.store.rows("SELECT * FROM lead_queue"), [])
+        self.assertEqual(self.store.rows('SELECT role FROM messages WHERE delivery_queue=? ORDER BY id', (queued_id,)),
+                         [{'role': 'desk'}, {'role': 'you'}])
 
     def test_recover_direction_after_reserving_process_exits_before_runner_launch(self):
         _, worker = self.worker()

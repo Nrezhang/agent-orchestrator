@@ -89,6 +89,7 @@ class Store:
         """)
 
         columns = {
+            "messages": {"delivery_queue": "INTEGER"},
             "lead_queue": {"handoff_started": "INTEGER NOT NULL DEFAULT 0", "reserved_run": "TEXT", "question_id": "TEXT REFERENCES lead_questions(id)"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
@@ -119,9 +120,9 @@ class Store:
             cur = self.db.execute(sql, args)
         return cur.lastrowid
 
-    def message(self, chat: str, role: str, text: str) -> None:
-        self.write("INSERT INTO messages(chat,role,text,ts) VALUES(?,?,?,?)",
-                   (chat, role, text, time.time()))
+    def message(self, chat: str, role: str, text: str, *, delivery_queue=None) -> None:
+        self.write("INSERT INTO messages(chat,role,text,ts,delivery_queue) VALUES(?,?,?,?,?)",
+                   (chat, role, text, time.time(), delivery_queue))
         self.write("UPDATE chats SET updated=? WHERE id=?", (time.time(), chat))
 
     def question(self, chat: str, text: str, category: str = "notice", options=None) -> int:

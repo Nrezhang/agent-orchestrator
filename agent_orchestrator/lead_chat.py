@@ -34,7 +34,7 @@ def submit(store, chat_id, prompt, kind='autoplan', retry_item=None, question=No
                                   (chat_id, prompt, kind, question['id'] if question else None)).lastrowid
     if question:
         store.message(question['lead'], 'you', answer)
-    store.message(chat_id, 'desk', f'Message queued for {name}:\n' + prompt)
+    store.message(chat_id, 'desk', f'Message queued for {name}:\n' + prompt, delivery_queue=queued)
     started = pump(store)
     if question and store.one('SELECT status FROM lead_questions WHERE id=?', (question['id'],))['status'] == 'awaiting_user':
         raise ValueError('Could not deliver the answer. Your response is saved for retry.')

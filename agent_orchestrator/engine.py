@@ -520,7 +520,7 @@ def run(store: Store, run_id: str) -> None:
                     if queued and kind in ("item.started", "item.completed", "turn.completed"):
                         with store.db:
                             store.db.execute("DELETE FROM lead_queue WHERE reserved_run=?", (run_id,))
-                            store.message(chat["id"], "you", queued["prompt"])
+                            store.message(chat["id"], "you", queued["prompt"], delivery_queue=queued["id"])
                         queued = None
                     if kind == "thread.started" and (not queued or not chat["thread"]):
                         store.write("UPDATE chats SET thread=? WHERE id=?", (event.get("thread_id"), chat["id"]))
