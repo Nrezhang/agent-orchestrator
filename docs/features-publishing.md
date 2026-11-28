@@ -119,8 +119,8 @@ workers are idle. All processes share a two-minute lookup limit per URL and the
 last confirmed state survives restarts. An unavailable PR keeps its previous state.
 Reopening a closed PR brings its team back on the next successful check.
 
-After GitHub confirms closure or merge, finished or idle agents whose tasks
-are awaiting review or verified leave the terminal tree and browser Graph and Board. This includes member
+After GitHub confirms closure or merge, finished, idle, failed, or interrupted agents whose tasks
+are awaiting review, verified, or blocked leave the terminal tree and browser Graph and Board. This includes member
 workers, the integration worker, and their reviewers. Standalone tasks use the
 PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
 all identify the same PR and share its lookup limit.

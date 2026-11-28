@@ -144,6 +144,21 @@ class Dashboard(unittest.TestCase):
             store.write("UPDATE features SET status='closed' WHERE id='design-feature'")
             store.write("UPDATE chats SET status='running' WHERE id='integration-qa'")
             assert_views({'lead', 'frontend', 'integration-qa'})
+        store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+            VALUES('integrate','integration-qa','fail','head','source',0)""")
+        evidence = store.rows('SELECT * FROM reviews')
+        for chat_status in ('failed', 'interrupted'):
+            store.write("UPDATE chats SET status=? WHERE id IN ('design','qa','integration','integration-qa')",
+                        (chat_status,))
+            store.write("UPDATE tasks SET status='blocked' WHERE id IN ('t-design','integrate')")
+            for pr_state in ('OPEN', 'MERGED', 'CLOSED'):
+                with self.subTest(chat_status=chat_status, pr_state=pr_state):
+                    store.write("UPDATE pull_requests SET attempted=0")
+                    with patch.object(features, 'gh', return_value=json.dumps({'state': pr_state})):
+                        features.refresh_pr(store, url)
+                    assert_views(all_ids if pr_state == 'OPEN' else {'lead', 'frontend'})
+                    self.assertEqual(store.task('t-design')['status'], 'blocked')
+                    self.assertEqual(store.rows('SELECT * FROM reviews'), evidence)
         transcript = json.loads(self.request('/api/chat?id=integration-qa')['body'])
         self.assertEqual(transcript[-1]['text'], 'Retained review')
 
