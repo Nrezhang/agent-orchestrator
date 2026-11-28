@@ -1,0 +1,198 @@
+"""Whole delivery flow through detached fake Codex sessions and a local Git remote."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_orchestrator import commands, engine
+from agent_orchestrator.store import Store
+
+
+CODEX = r'''
+import json, os, re, subprocess, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+print(json.dumps({'type':'thread.started','thread_id':'fake-' + str(os.getpid())}), flush=True)
+if 'You are the engineering lead' in prompt:
+    if 'Extend alpha' in prompt:
+        groups = [{'id':os.environ['DELIVERY_ALPHA'], 'criteria':'Alpha supports v2',
+            'tasks':[{'title':'Extend alpha','skill':'implementation','prompt':'FILE:alpha.txt CONTENT:alpha-v2'}]}]
+    else:
+        groups = [{'title':name.title(), 'criteria':name + ' works independently',
+            'tasks':[{'title':'Implement '+name,'skill':'implementation',
+                      'prompt':'FILE:'+name+'.txt CONTENT:'+name+'-v1'}]} for name in ('alpha','beta')]
+    final = json.dumps({'features':groups,'review_skill':'qa'})
+elif 'independent reviewer' in prompt:
+    assert not subprocess.check_output(['git','status','--porcelain']).strip()
+    marker = Path(os.environ['DELIVERY_PRS']).with_name('failed-review')
+    if os.environ.get('DELIVERY_FAIL_COMBINED') and 'Acceptance criteria: alpha works independently' in prompt and not marker.exists():
+        marker.write_text('reviewed')
+        final = json.dumps({'verdict':'fail','findings':['Combined behavior must use alpha-v2']})
+    else:
+        final = json.dumps({'verdict':'pass','findings':[]})
+else:
+    match = re.search(r'FILE:(\S+) CONTENT:(\S+)', prompt)
+    if 'Task: Integration: Alpha' in prompt:
+        path, content = 'alpha.txt', 'alpha-v2'
+    else:
+        assert match, prompt
+        path, content = match.groups()
+    Path(path).write_text(content+'\n')
+    final = json.dumps({'files':[path], 'summary':'Implemented intended changes.'})
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':final}}), flush=True)
+print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':0,'output_tokens':5}}), flush=True)
+'''
+
+GIT = r'''
+import os, sys
+args = sys.argv[1:]
+if args and args[0] in ('push','fetch','ls-remote'):
+    assert 'origin' in args, 'Only the disposable fixture remote is permitted'
+    args[args.index('origin')] = os.environ['DELIVERY_REMOTE']
+os.execv(os.environ['DELIVERY_GIT'], ['git', *args])
+'''
+
+GH = r'''
+import fcntl, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:2] in (['pr','list'], ['pr','create']), args
+head = args[args.index('--head')+1]
+path = Path(os.environ['DELIVERY_PRS'])
+with path.open('a+') as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.seek(0)
+    prs = json.loads(handle.read() or '[]')
+    matches = [item for item in prs if item['headRefName']==head]
+    if args[1]=='list':
+        print(json.dumps(matches))
+    else:
+        assert not matches, 'A duplicate PR was attempted'
+        item = {'url':'https://github.com/fixture/project/pull/'+str(len(prs)+1),
+                'state':'OPEN','headRefName':head,'baseRefName':args[args.index('--base')+1], 'isCrossRepository':False}
+        prs.append(item)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(json.dumps(prs))
+        handle.flush()
+        print(item['url'])
+'''
+
+
+class Delivery(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='overseer-delivery-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.real_git = shutil.which('git')
+        self.repo = self.root / 'project'
+        self.repo.mkdir()
+        bindir = self.root / 'bin'
+        bindir.mkdir()
+        for name, script in (('codex', CODEX), ('git', GIT), ('gh', GH), ('npx', 'raise RuntimeError("No network in delivery tests")')):
+            path = bindir / name
+            path.write_text('#!' + sys.executable + '\n' + script)
+            path.chmod(0o755)
+        self.environment = patch.dict(os.environ, {
+            'HOME': str(self.root / 'home'), 'CODEX_HOME': str(self.root / 'codex'),
+            'AGENT_ORCHESTRATOR_HOME': str(self.root / 'state'),
+            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_COUNT': '0',
+            'PATH': str(bindir) + os.pathsep + os.environ['PATH'],
+            'DELIVERY_GIT': self.real_git, 'DELIVERY_REMOTE': str(self.root / 'remote.git'),
+            'DELIVERY_PRS': str(self.root / 'prs.json'),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.git('init','-b','main')
+        self.git('config','user.name','Fixture')
+        self.git('config','user.email','fixture@example.invalid')
+        self.git('remote','add','origin','https://github.com/fixture/project.git')
+        subprocess.run([self.real_git, 'init', '--bare', str(self.root / 'remote.git')], check=True, capture_output=True)
+        for name in ('find-skills','implementation','qa'):
+            directory = self.repo / '.agents/skills' / name
+            directory.mkdir(parents=True)
+            (directory / 'SKILL.md').write_text('Follow the fixture task and check its result.')
+        (self.repo / 'check.py').write_text('from pathlib import Path\nfiles=list(Path(".").glob("*.txt"))\nassert files\nfor p in files: assert p.read_text().strip() in ("alpha-v1","alpha-v2","beta-v1")\n')
+        self.git('add','.')
+        self.git('commit','-m','Fixture project')
+        self.store = Store()
+        self.addCleanup(self.store.close)
+        self.project = engine.project(self.store, self.repo)
+        self.lead = self.store.one("SELECT * FROM chats WHERE role='lead'")
+        (self.store.root / 'checks.json').write_text(json.dumps({self.project['id']: [sys.executable, 'check.py']}))
+
+    def tearDown(self):
+        # Runners own files in the disposable directory; let them finish before cleanup.
+        deadline = time.monotonic() + 20
+        while self.live_runners() and time.monotonic() < deadline:
+            time.sleep(.02)
+
+    def live_runners(self):
+        for run in self.store.rows('SELECT pid FROM runs WHERE pid IS NOT NULL'):
+            try:
+                os.kill(run['pid'], 0)
+                return True
+            except ProcessLookupError:
+                pass
+        return False
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output([self.real_git, *args], cwd=cwd or self.repo, stderr=subprocess.DEVNULL).decode().strip()
+
+    def wait_delivery(self, count):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            features = self.store.rows('SELECT * FROM features ORDER BY title')
+            members = self.store.rows('SELECT id FROM tasks WHERE feature IS NOT NULL')
+            if len(features)==2 and len(members)==count and all(item['status']=='pr_open' for item in features) and not self.live_runners():
+                return features
+            time.sleep(.03)
+        self.fail('Delivery stalled: ' + json.dumps({'features': self.store.rows('SELECT * FROM features'),
+            'tasks': self.store.tasks(), 'inbox': self.store.rows('SELECT * FROM inbox'),
+            'errors': self.store.rows("SELECT text FROM messages WHERE role='error'")}))
+
+    def test_two_features_publish_separate_prs_and_followup_reuses_existing_pr(self):
+        commands.execute(self.store, self.lead['id'], 'Build alpha and beta as separate features')
+        first = self.wait_delivery(2)
+        self.assertEqual([item['title'] for item in first], ['Alpha','Beta'])
+        self.assertEqual(len({item['pr'] for item in first}), 2)
+        self.assertEqual(len(json.loads((self.root / 'prs.json').read_text())), 2)
+        alpha, beta = first
+        old_pr = alpha['pr']
+        os.environ['DELIVERY_ALPHA'] = alpha['id']
+        commands.execute(self.store, self.lead['id'], 'Extend alpha to v2')
+        final = self.wait_delivery(3)
+        self.assertEqual(final[0]['id'], alpha['id'])
+        self.assertEqual(final[0]['pr'], old_pr)
+        self.assertEqual(final[1]['pr'], beta['pr'])
+        self.assertEqual(len(json.loads((self.root / 'prs.json').read_text())), 2)
+        self.assertEqual(self.git('--git-dir', str(self.root / 'remote.git'), 'show', final[0]['branch']+':alpha.txt').strip(), 'alpha-v2')
+        self.assertEqual(self.git('--git-dir', str(self.root / 'remote.git'), 'show', final[1]['branch']+':beta.txt').strip(), 'beta-v1')
+        self.assertFalse((self.repo / 'alpha.txt').exists())
+        self.assertFalse((self.repo / 'beta.txt').exists())
+        self.assertEqual(self.store.rows("SELECT * FROM tasks WHERE status!='verified'"), [])
+        self.assertEqual(len(self.store.rows('SELECT * FROM checks')), 6)
+        self.assertEqual(len(self.store.rows('SELECT * FROM reviews')), 6)
+
+    def test_failed_combined_review_repairs_then_publishes_without_manual_commands(self):
+        os.environ['DELIVERY_FAIL_COMBINED'] = '1'
+        commands.execute(self.store, self.lead['id'], 'Build alpha and beta as separate features')
+        delivered = self.wait_delivery(2)
+        alpha = delivered[0]
+        integration = self.store.task(alpha['integration_task'])
+        self.assertEqual(integration['repair_attempts'], 1)
+        self.assertEqual(integration['status'], 'verified')
+        self.assertEqual(self.git('--git-dir', str(self.root / 'remote.git'), 'show', alpha['branch']+':alpha.txt').strip(), 'alpha-v2')
+        self.assertEqual([review['verdict'] for review in self.store.rows(
+            'SELECT verdict FROM reviews WHERE task=? ORDER BY id', (integration['id'],))], ['fail','pass'])
+
+
+if __name__ == '__main__':
+    unittest.main()

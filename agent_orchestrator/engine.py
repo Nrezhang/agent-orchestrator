@@ -39,6 +39,8 @@ At most 4 searches or installs per round. At most 6 rounds total. Never invent s
 For builds, include an installed independent QA review_skill. Use searches to find one.
 Ask a concrete question only if genuinely blocked: {"summary":"...", "question":"...", "tasks":[]}.
 A missing skill alone is not a reason to ask the user to do setup.
+For builds use {"features":[{"title":"user-facing feature name","criteria":"observable end-to-end acceptance criteria","tasks":[...]}],"review_skill":"installed QA skill"}. Task objects use the fields above. One feature per requested PR. For a follow-up include the exact existing feature "id" in its group. Optional "depends_on" references an existing feature ID or an earlier feature title in this plan. If the target is ambiguous return a question and options [{"label":"feature name","value":"feature ID"}] plus tasks:[] and retain the original request in the question.
+For status, repair, check, review or retry of existing work return {"operation":{"action":"status|repair|check|review|retry","feature":"existing ID","task":"optional existing ID","instructions":"optional repair direction"}}. Omit optional fields when not applicable. Never invent IDs or shell commands. /plan only prepares work.
 Installed skills (name -> SKILL.md path):
 """
 WORKER = """You are a worker in Agent Orchestrator. Follow the assigned skill below and
@@ -119,27 +121,8 @@ def parse_json(text: str) -> dict:
 
 
 def import_plan(store: Store, chat: dict, text: str) -> int:
-    obj = parse_json(text)
-    tasks = obj.get("tasks")
-    if not isinstance(tasks, list):
-        raise ValueError("Plan must contain a tasks array")
-    validated = []
-    for task in tasks:
-        if not isinstance(task, dict) or any(not isinstance(task.get(k), str) or
-                                            not task[k].strip() for k in ("title", "prompt", "skill")):
-            raise ValueError("Every task requires a title, prompt and installed skill")
-        done = task.get("definition_of_done", "")
-        if not isinstance(done, str):
-            raise ValueError("Definition of done must be text")
-        path = skills.resolve(Path(chat["cwd"]), task["skill"])
-        validated.append((uid("t-"), chat["project"], task["title"][:200], task["prompt"][:16000],
-                          task["skill"], str(path), done[:8000], time.time(), time.time()))
-    with store.db:
-        store.db.executemany("""INSERT INTO tasks
-            (id,project,title,prompt,skill,skill_path,definition_of_done,created,updated) VALUES(?,?,?,?,?,?,?,?,?)""", validated)
-    if isinstance(obj.get("question"), str) and obj["question"].strip():
-        store.question(chat["id"], obj["question"], category="decision", options=obj.get("options"))
-    return len(tasks)
+    from . import planning
+    return planning.record(store, chat, parse_json(text), "Feature implementation")
 
 
 def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
@@ -172,6 +155,16 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                                             (queued_id, chat_id, prompt, requested_kind)).rowcount
                 if not consumed:
                     raise ValueError("Queued message already consumed")
+            if chat["role"] in ("worker", "reviewer"):
+                worker = chat_id if chat["role"] == "worker" else chat["parent"]
+                busy = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
+                    WHERE t.chat=? AND f.status IN ('integrating','publishing')""", (worker,))
+                if busy:
+                    raise ValueError("Wait for feature integration or publication to finish")
+                if worker and store.rows("""SELECT r.id FROM runs r JOIN chats c ON c.id=r.chat
+                        WHERE r.status='running' AND c.id!=? AND (c.id=? OR c.parent=?)""",
+                        (chat_id, worker, worker)):
+                    raise ValueError("Wait for the active worker or reviewer of this task")
             if kind.startswith("mediate:"):
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
@@ -225,7 +218,9 @@ def dispatch(store: Store, task_id: str) -> str:
     path = skills.resolve(Path(proj["path"]), task["skill"])
     if git(proj["path"], "status", "--porcelain"):
         raise ValueError("Commit or stash project changes first; workers branch from committed HEAD")
-    base = git(proj["path"], "rev-parse", "HEAD")
+    base = task["base"] or git(proj["path"], "rev-parse", "HEAD")
+    if task.get("feature") and store.one("SELECT status FROM features WHERE id=?", (task["feature"],))["status"] == "waiting":
+        raise ValueError("Waiting for the prerequisite feature PR to merge")
     store.db.execute("BEGIN IMMEDIATE")
     try:
         cur = store.db.execute("UPDATE tasks SET status='preparing' WHERE id=? AND status IN ('planned','queued')", (task_id,))
@@ -239,7 +234,7 @@ def dispatch(store: Store, task_id: str) -> str:
     cwd = store.root / "worktrees" / task_id
     cwd.parent.mkdir(exist_ok=True)
     try:
-        git(proj["path"], "worktree", "add", "-b", branch, str(cwd), "HEAD")
+        git(proj["path"], "worktree", "add", "-b", branch, str(cwd), base)
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (proj["id"],))
         chat, now = uid("c-"), time.time()
         with store.db:
@@ -294,6 +289,19 @@ def certify(store: Store, task_id: str) -> bool:
     elif task["status"] == "verified":
         store.write("UPDATE tasks SET status='needs_review',updated=? WHERE id=?", (time.time(), task_id))
     return valid
+
+
+def operator_verify(store: Store, task_id: str, argv: list[str]) -> int:
+    """Serialize an operator's check with integration and publication of that feature."""
+    from . import features
+    owner = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
+                          WHERE t.id=?""", (task_id,))
+    if owner:
+        with features.locked(store, owner[0]["id"]) as acquired:
+            if not acquired:
+                raise ValueError("Wait for feature integration or publication before running a check")
+            return verify(store, task_id, argv)
+    return verify(store, task_id, argv)
 
 
 def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> int:
@@ -387,6 +395,8 @@ def run(store: Store, run_id: str) -> None:
     """Detached runner survives a closed console and persists every visible event."""
     job = store.one("SELECT * FROM runs WHERE id=?", (run_id,))
     chat = store.chat(job["chat"])
+    from . import lead_actions, planning
+    worker_done, failed_review = None, None
     code, completed, final, proc = 1, False, "", None
     review_before = fingerprint(chat["cwd"]) if job["kind"].startswith("review:") else None
     try:
@@ -401,9 +411,13 @@ def run(store: Store, run_id: str) -> None:
         instruction = Path(chat["skill_path"]).read_text() if chat["skill_path"] else ""
         prefix = WORKER if chat["role"] == "worker" else REVIEW if chat["role"] == "reviewer" else (
             "You are the project lead. Inspect and advise; do not implement, spawn, merge or push.\n")
+        if chat["role"] == "worker" and store.rows("""SELECT t.id FROM tasks t
+                LEFT JOIN features f ON f.integration_task=t.id
+                WHERE t.chat=? AND (t.feature IS NOT NULL OR f.id IS NOT NULL)""",(chat["id"],)):
+            prefix += "List the exact intended changed source and test paths in your final JSON as {\"files\":[\"path\"],\"summary\":\"...\"}. Overseer commits them before verification. Inspect all untracked files. Keep secrets and generated artifacts out of your changes. Do not push.\n"
         if job["kind"] in ("plan", "autoplan"):
             available = {k: str(v) for k, v in skills.catalog(Path(chat["cwd"])).items()}
-            prefix = PLAN + dumps(available) + "\n"
+            prefix = PLAN + dumps(available) + "\nCurrent project state:\n" + lead_actions.context(store, chat["project"])
         prompt = prefix + f"\nAssigned skill: {chat['skill']}\nSource: {chat['skill_path']}\n" + instruction
         if job["kind"] == "workspace":
             prompt = ("You are the coordination-only lead in Agent Orchestrator. Follow local instructions. "
@@ -486,30 +500,28 @@ def run(store: Store, run_id: str) -> None:
             feedback = prepare_skills(Path(chat["cwd"]), obj)
             store.message(chat["id"], "desk", feedback)
             available = {k: str(v) for k, v in skills.catalog(Path(chat["cwd"])).items()}
-            prompt = PLAN + dumps(available) + "\nDiscovery skill instructions:\n" + instruction + "\nDiscovery results:\n" + feedback + "\nOriginal request:\n" + job["prompt"]
+            prompt = PLAN + dumps(available) + "\nDiscovery skill instructions:\n" + instruction + "\nDiscovery results:\n" + feedback + "\nCurrent project state:\n" + lead_actions.context(store, chat["project"]) + "\nOriginal request:\n" + job["prompt"]
         if job["kind"] in ("plan", "autoplan"):
             obj = parse_json(final)
             review_skill = obj.get("review_skill")
             if "review_skill" in obj and (not isinstance(review_skill, str) or not review_skill.strip()):
                 raise ValueError("Plan review_skill must be a non-empty installed skill name")
-            if obj.get("tasks") and job["kind"] == "autoplan" and not review_skill:
+            if (obj.get("tasks") or obj.get("features")) and job["kind"] == "autoplan" and not review_skill:
                 review_skill = "verification-before-completion"
                 if review_skill not in skills.catalog(Path(chat["cwd"])):
                     skills.install_managed(Path(chat["cwd"]), "https://github.com/obra/superpowers", review_skill)
             if review_skill:
                 skills.resolve(Path(chat["cwd"]), review_skill)
-            previous = {task["id"] for task in store.tasks(chat["project"])}
-            count = import_plan(store, chat, final)
-            if job["kind"] == "autoplan" and review_skill:
-                for task in store.tasks(chat["project"]):
-                    if task["id"] not in previous:
-                        store.write("INSERT INTO automatic_reviews(task,skill) VALUES(?,?)", (task["id"], review_skill))
-            store.message(chat["id"], "desk", f"{count} tasks added. /tasks to inspect; /dispatch TASK_ID to run.")
-            if job["kind"] == "autoplan":
-                for task in store.tasks(chat["project"]):
-                    if task["id"] not in previous:
-                        store.write("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
-                pump(store)
+            if "operation" in obj:
+                if job["kind"] == "plan" or obj.get("tasks") or obj.get("features"):
+                    raise ValueError("Operations require a separate Lead request")
+                store.message(chat["id"], "desk", lead_actions.execute(store, chat, obj["operation"]))
+            else:
+                count = planning.record(store, chat, obj, job["prompt"][:200], job["kind"] == "autoplan")
+                if count:
+                    store.message(chat["id"], "desk", f"{count} tasks added. Use /features to see their progress.")
+                    if job["kind"] == "autoplan":
+                        pump(store)
         elif job["kind"].startswith("review:"):
             task_id = job["kind"].split(":", 1)[1]
             obj = parse_json(final)
@@ -526,19 +538,24 @@ def run(store: Store, run_id: str) -> None:
                     VALUES(?,?,?,?,?,?)""", (task_id, chat["id"], verdict, *after, time.time()))
                 certify(store, task_id)
                 if verdict == "fail":
+                    failed_review = (task_id, [str(f) for f in obj["findings"]] or ["Reviewer did not pass the current revision"])
                     store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.")
         elif job["kind"].startswith("mediate:"):
             resolve_worker_question(store, job["kind"].split(":", 1)[1], parse_json(final))
         elif chat["role"] == "worker":
             store.write("UPDATE tasks SET status='needs_review',updated=? WHERE chat=?", (time.time(), chat["id"]))
             try:
-                question = parse_json(final).get("question")
+                result = parse_json(final)
+                question = result.get("question")
             except (ValueError, json.JSONDecodeError):
-                question = None
+                result, question = {}, None
             if isinstance(question, str) and question.strip():
                 store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat["id"],))
                 queue_question(store, chat, question)
             else:
+                if "files" in result:
+                    planning.commit_reported_files(store, chat, result["files"])
+                worker_done = store.one("SELECT id FROM tasks WHERE chat=?", (chat["id"],))["id"]
                 store.question(chat["id"], "Review required: worker finished; run /verify and /review before accepting.")
         if chat["parent"]:
             store.message(chat["parent"], "desk", f"{chat['name']} ({chat['id']}) finished.\n{final[:6000]}")
@@ -568,6 +585,13 @@ def run(store: Store, run_id: str) -> None:
             for stream in (proc.stdin, proc.stdout):
                 if stream is not None and not stream.closed:
                     stream.close()
+        try:
+            if worker_done:
+                lead_actions.after_worker(store, worker_done)
+            if failed_review:
+                lead_actions.after_review(store, *failed_review)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            store.question(chat["id"], f"Workflow follow-up needs attention: {exc}")
         pump(store)
 
 
@@ -578,12 +602,14 @@ def enqueue(store: Store, project_id: str) -> int:
 
 
 def pump(store: Store) -> int:
-    from . import lead_chat
+    from . import features, lead_chat
     lead_chat.pump(store)
     pump_questions(store)
     pump_reviews(store)
+    for item in store.rows("SELECT id FROM features WHERE status IN ('building','reviewing','waiting')"):
+        features.advance(store, item["id"])
     started = 0
-    for task in store.rows("SELECT * FROM tasks WHERE status='queued' ORDER BY created"):
+    for task in store.rows("SELECT t.* FROM tasks t LEFT JOIN features f ON t.feature=f.id WHERE t.status='queued' AND (f.id IS NULL OR f.status='building') ORDER BY t.created"):
         try:
             dispatch(store, task["id"])
             started += 1

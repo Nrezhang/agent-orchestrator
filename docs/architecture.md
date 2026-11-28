@@ -19,7 +19,7 @@ Project registration resolves the physical Git checkout when present, otherwise 
 
 Lead requests use up to six model turns: a response can answer directly, request up to four skill searches/installations, or produce a task plan. Skill actions run through the operator's bounded Skills CLI wrapper, using a per-project directory under global state. Repository content remains read-only for the lead. Its final task plan includes shared contracts so independent workers can start from the same HEAD. Empty answer plans do not create inbox blockers; explicit questions do.
 
-`/plan` parses the lead's final JSON and validates every skill before adding any tasks in a transaction. Plain lead messages and `/run` queue only tasks created by that request, and record an automatic review assignment per task. The queue pump starts each review once its worker finishes. Review attempts are claimed transactionally and do not automatically retry. Dispatch atomically claims each task once; all ready independent tasks may run concurrently. Each task branches from the project's committed HEAD into a distinct retained worktree. Jobs in the queue are independent. The runner pumps the queue after it finishes; no terminal needs to remain attached.
+`/plan` parses the lead's final JSON and validates every skill before adding any tasks in a transaction. Plain lead messages and `/run` queue only tasks created by that request, and record an automatic review assignment per task. The queue pump starts each review once its worker finishes. Review attempts are claimed transactionally. A scoped worker repair schedules fresh review. Dispatch atomically claims each task once; all ready independent tasks may run concurrently. Each feature task branches from its frozen base into a distinct retained worktree. Jobs in the queue are independent. The runner pumps the queue after it finishes; no terminal needs to remain attached.
 
 Repository leads and reviewers run with a read-only sandbox. General workspace turns are also read-only; only workers implement changes. Workers run with workspace-write. There is no concurrency cap, task-count cap, or model-run deadline. One active run per conversation and atomic task/review claims prevent duplicate execution. Native Codex multi-agent spawning remains disabled; only the lead's bounded planning loop creates worker tasks. Skill commands have separate 120-second timeouts; at most four occur per preparation round. The Codex approval policy is never for these noninteractive jobs. Skill content is provided on each turn. Worker prompts prohibit further spawning; Agent Orchestrator does not claim to enforce arbitrary behavior inside provider tools beyond the configured Codex sandbox.
 
@@ -32,8 +32,7 @@ the settings and passes model/reasoning overrides to both new and resumed Codex
 sessions. The transcript records the requested policy. Explicit models use their
 own configured pricing entry; missing prices remain unknown.
 
-Feature-level aggregation, integration evidence and PR publication are not part
-of the current lifecycle. See [the proposed feature workflow](feature-workflow.md).
+The planner assigns tasks to feature records in a single transaction. Verified member commits feed a dedicated integration worktree with its own check and independent review. Publication pushes the certified commit and records the feature PR. See [feature delivery](features-publishing.md).
 
 ```mermaid
 stateDiagram-v2
@@ -60,7 +59,7 @@ Private state and full prompts remain local to the user's data directory and Cod
 
 ## Agent questions
 
-`lead_questions` persists worker/reviewer questions and their routing state. The queue pump claims pending questions after the source agent stops; a `mediate:QUESTION_ID` turn uses the existing project lead and its user/agent history plus the task scope. Only one turn can run on the lead at once. Ordinary answers resume the original agent thread; reviewer resumes retain their review task kind and fingerprint checks. Human decisions become inbox items with optional labeled choices. The main composer defaults to a new message; select a decision explicitly or use `/answer` to reply. The refined decision question is included when resuming the agent. Three answered questions per agent bound automatic handoffs; further questions escalate. Failed/interrupted mediation also escalates. Reply runs are linked to question records in the same transaction as run reservation; recovery reconciles orphan handoffs and closes an answered decision without spawning a duplicate reply. These handoffs do not spawn nested agents or create new implementation tasks.
+`lead_questions` persists worker/reviewer questions and their routing state. The queue pump claims pending questions after the source agent stops; a `mediate:QUESTION_ID` turn uses the existing project lead and its user/agent history plus the task scope. Only one turn can run on the lead at once. Ordinary answers resume the original agent thread; reviewer resumes retain their review task kind and fingerprint checks. Human decisions become inbox items on the lead and accept replies from the main composer (or `/answer` for numbered decisions). The refined decision question is included when resuming the agent. Three answered questions per agent bound automatic handoffs; further questions escalate. Failed/interrupted mediation also escalates. Reply runs are linked to question records in the same transaction as run reservation; recovery reconciles orphan handoffs and closes an answered decision without spawning a duplicate reply. These handoffs do not spawn nested agents or create new implementation tasks.
 
 ## Terminal task inspection
 
@@ -74,7 +73,7 @@ A 500 ms timer reads a consistent SQLite snapshot through a read-only connection
 
 Explicit planner questions carry an inbox category; mediated decisions retain
 their `lead_questions` association. Both are protected from dismissal and accept
-a plain reply when exactly one decision is pending. Review reminders, QA findings,
+a targeted reply from the decision selector or the numbered answer command. Review reminders, QA findings,
 failures and legacy prose remain notices with full evidence available. Counts use
 the selected project; task verification status is separate from agent execution.
 
@@ -97,7 +96,3 @@ Conversation summaries are a display-only transformation. Structured plans and r
 Activity and question logs render only after their tab is visible and has a usable content width. Transcript cache keys include that width, so reopening tabs and resizing rewraps the original messages instead of retaining zero-width wrapping. Tree gutters show sibling continuation and final-child branches based on normalized parent relationships; gutter heights follow the cards, including their spacing. Deep paths display their last four branch levels while each card retains its explicit parent label. ANSI escape sequences are removed before control-character filtering so installer colors do not leak into chat as escape-code fragments.
 
 ConversationLog extends RichLog with Textual selection offsets, selection extraction, and visual highlighting while preserving styled messages. Updates to a selected conversation wait until selection clears, and changing the selected agent clears old selection coordinates. Ctrl-C uses the screen selection; the editor retains its own copy shortcut. Clipboard writes use Textual's terminal protocol and, on macOS, an asynchronous pbcopy process with a timeout. Tests mock clipboard writes and use synthetic text. Outgoing messages have bordered, tinted panels; delegated prompts say “Instructions” rather than attributing them to the user.
-
-## Human message queue and conversation controls
-
-`lead_queue` persists human requests until `start` atomically reserves a run and consumes the queued row. Completion and recovery pump the FIFO queue. A competing run claim rolls the consumption back. `/clear` advances the display cutoff without deleting history; `/reset` also clears the provider thread ID and refuses active or queued Lead work. Reset advances a separate context cutoff used by future mediation; clearing the view preserves the prior context.

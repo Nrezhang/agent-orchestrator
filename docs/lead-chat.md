@@ -39,3 +39,10 @@ Neither command deletes history, tasks, branches, checks, reviews, decisions, or
 queued messages. Historical messages remain in the local ledger; reset does not
 reset the project or discard workers. These controls apply only to the Lead.
 
+## Feature controls
+
+`/features` lists feature states, member tasks, blockers, and PR links. Configure
+the project check once with `/feature-check COMMAND [ARGS]`; this stores the
+command without executing it. After resolving an integration or publication
+blocker, `/feature-retry FEATURE_ID` explicitly retries that feature. Ordinary
+progress, check, review, and repair requests can also go through the Lead.

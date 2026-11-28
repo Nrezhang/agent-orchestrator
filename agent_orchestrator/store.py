@@ -42,6 +42,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS lead_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL REFERENCES chats(id),
                 prompt TEXT NOT NULL, kind TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS features (
+                id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
+                prompt TEXT NOT NULL, base TEXT NOT NULL, target_branch TEXT NOT NULL, branch TEXT NOT NULL,
+                review_skill TEXT NOT NULL, check_command TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'building', integration_task TEXT, depends_on TEXT REFERENCES features(id),
+                pr TEXT, input_revision TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '',
+                created REAL NOT NULL, updated REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
                 chat TEXT REFERENCES chats(id), title TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -78,34 +85,21 @@ class Store:
                 revision TEXT NOT NULL, fingerprint TEXT NOT NULL, ts REAL NOT NULL);
         """)
 
-        if "response_run" not in {row[1] for row in self.db.execute("PRAGMA table_info(lead_questions)")}:
-            self.db.execute("BEGIN IMMEDIATE")
-            with self.db:
-                if "response_run" not in {row[1] for row in self.db.execute("PRAGMA table_info(lead_questions)")}:
-                    self.db.execute("ALTER TABLE lead_questions ADD COLUMN response_run TEXT")
-
-        if "definition_of_done" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
-            self.db.execute("BEGIN IMMEDIATE")
-            with self.db:
-                if "definition_of_done" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
-                    self.db.execute("ALTER TABLE tasks ADD COLUMN definition_of_done TEXT NOT NULL DEFAULT ''")
-
-        if "category" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
-            self.db.execute("BEGIN IMMEDIATE")
-            with self.db:
-                if "category" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
-                    self.db.execute("ALTER TABLE inbox ADD COLUMN category TEXT NOT NULL DEFAULT 'notice'")
-
-        for table, column, definition in (
-            ('chats', 'display_after', 'INTEGER NOT NULL DEFAULT 0'),
-            ('chats', 'context_after', 'INTEGER NOT NULL DEFAULT 0'),
-            ('inbox', 'options', "TEXT NOT NULL DEFAULT '[]'"),
-        ):
-            if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
-                self.db.execute('BEGIN IMMEDIATE')
+        columns = {
+            "lead_questions": {"response_run": "TEXT"},
+            "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
+            "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
+                      "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},
+            "inbox": {"category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
+        }
+        for table, definitions in columns.items():
+            existing = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if not definitions.keys() <= existing:
+                self.db.execute("BEGIN IMMEDIATE")
                 with self.db:
-                    if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
-                        self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+                    existing = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+                    for name in definitions.keys() - existing:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definitions[name]}")
 
     def rows(self, sql: str, args: tuple = ()) -> list[dict]:
         return [dict(row) for row in self.db.execute(sql, args)]
@@ -166,6 +160,7 @@ class Store:
         inbox = self.rows("SELECT * FROM inbox WHERE closed IS NULL ORDER BY created")
         usage["waiting_seconds"] = sum(now - item["created"] for item in inbox)
         return {"projects": self.rows("SELECT * FROM projects ORDER BY name"),
+                "features": self.rows("SELECT * FROM features ORDER BY created"),
                 "chats": self.chats(), "tasks": self.tasks(), "inbox": inbox, "usage": usage}
 
     def close(self) -> None:

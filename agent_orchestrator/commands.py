@@ -4,7 +4,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat
+from . import engine, skills, lead_chat, features
 from .store import Store, dumps
 from .inbox import choices
 
@@ -18,6 +18,9 @@ HELP = """Describe work in the lead chat, or use:
 /run REQUEST               plan and automatically dispatch independent tasks
 /task SKILL DESCRIPTION    add a task with an explicit skill
 /tasks                     show the persistent task ledger
+/features                  show features, member tasks, blockers and PRs
+/feature-check COMMAND     configure the project's feature check; does not run it
+/feature-retry FEATURE_ID  retry integration/publication after resolving a blocker
 /dispatch TASK_ID          start a worker in a separate Git worktree
 /dispatch all              dispatch all planned independent tasks
 /review TASK_ID [SKILL]     independent QA review (default verification-before-completion)
@@ -87,6 +90,22 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         tasks = store.tasks(project["id"])
         return "\n".join(f"{t['id']}  {t['status']:13}  {t['skill']}\n  {t['title']}\n  branch: {t['branch'] or '-'}  PR: {t['pr'] or '-'}"
                          for t in tasks) or "No tasks yet. /plan REQUEST or /task SKILL DESCRIPTION"
+    if cmd == '/features':
+        rows = store.rows('SELECT * FROM features WHERE project=? ORDER BY created', (project['id'],))
+        lines = []
+        for feature in rows:
+            members = store.rows('SELECT id,title,status FROM tasks WHERE feature=? ORDER BY created', (feature['id'],))
+            lines.append(f"{feature['id']}  {feature['status']}  {feature['title']}\n  PR: {feature['pr'] or '-'}"
+                         + (f"\n  Blocker: {feature['error']}" if feature['error'] else '')
+                         + ''.join(f"\n  {task['id']}  {task['status']}  {task['title']}" for task in members))
+        return '\n\n'.join(lines) or 'No features yet. Tell the Lead what you want to build.'
+    if cmd == '/feature-check':
+        argv = shlex.split(tail)
+        features.configure_check(store, project['id'], argv)
+        return 'Feature check configured; it has not been run: ' + shlex.join(argv)
+    if cmd == '/feature-retry':
+        item = store.one('SELECT id FROM features WHERE id=? AND project=?', (tail.strip(), project['id']))
+        return features.retry(store, item['id'])
     if cmd == "/dispatch":
         if tail.strip() == "all":
             return f"Tasks queued; {engine.enqueue(store, project['id'])} workers started"
@@ -103,7 +122,8 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if len(args) < 2:
             raise ValueError("Usage: /verify TASK_ID COMMAND [ARGS]")
         owned_task(store, chat, args[0])
-        rc = engine.verify(store, args[0], args[1:])
+        rc = engine.operator_verify(store, args[0], args[1:])
+        engine.pump(store)
         return f"Check recorded: exit {rc}. /review TASK_ID adds independent review."
     if cmd == "/link":
         args = shlex.split(tail)

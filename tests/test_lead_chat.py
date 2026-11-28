@@ -90,7 +90,21 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(start.call_count, 2)
         self.assertIn('Bad request', self.store.rows("SELECT * FROM inbox WHERE question LIKE 'Run failed:%'")[0]['question'])
 
+    def test_feature_check_configuration_does_not_run_a_command(self):
+        from agent_orchestrator import features
+        with patch('agent_orchestrator.engine.verify') as verify:
+            result = commands.execute(self.store, 'lead', '/feature-check python3 -m unittest')
+            verify.assert_not_called()
+        self.assertIn('has not been run', result)
+        self.assertEqual(features.check_command(self.store, 'p-demo'), ['python3', '-m', 'unittest'])
+        self.assertEqual(commands.execute(self.store, 'lead', '/features'),
+                         'No features yet. Tell the Lead what you want to build.')
 
+    def test_feature_retry_cannot_target_another_project(self):
+        with patch('agent_orchestrator.features.retry') as retry:
+            with self.assertRaises(ValueError):
+                commands.execute(self.store, 'lead', '/feature-retry missing-feature')
+            retry.assert_not_called()
 
     def test_background_error_is_logged_and_returned_to_the_editor(self):
         from agent_orchestrator.tui import background

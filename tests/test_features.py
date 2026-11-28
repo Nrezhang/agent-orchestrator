@@ -1,0 +1,289 @@
+"""Feature integration uses temporary Git repos and fake GitHub/QA responses."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_orchestrator import engine, features
+from agent_orchestrator.store import Store, dumps
+
+
+class Features(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='overseer-feature-test-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-b', 'main')
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@example.invalid')
+        skill = self.repo / '.agents/skills/qa'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('Review changes independently.')
+        (self.repo / 'shared.txt').write_text('base\n')
+        self.git('add', '.')
+        self.git('commit', '-m', 'Initial')
+        self.base = self.git('rev-parse', 'HEAD')
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        self.project = engine.project(self.store, self.repo)
+        self.lead = self.store.one("SELECT * FROM chats WHERE role='lead'")
+        self.check = [sys.executable, '-c', 'from pathlib import Path; assert Path("frontend.txt").exists() and Path("backend.txt").exists()']
+        (self.store.root / 'checks.json').write_text(dumps({self.project['id']: self.check}))
+        self.create_feature('f-test')
+        repairs = patch('agent_orchestrator.lead_actions.after_check_failure', side_effect=self.repair)
+        self.repair_mock = repairs.start()
+        self.addCleanup(repairs.stop)
+
+    def git(self, *args, cwd=None):
+        return engine.git(cwd or self.repo, *args)
+
+    def create_feature(self, identifier, status='building', depends_on=None):
+        self.store.write('''INSERT INTO features
+            (id,project,title,prompt,base,target_branch,branch,review_skill,check_command,status,depends_on,created,updated)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''', (identifier, self.project['id'], 'Complete search',
+                'Frontend and backend work together.', self.base, 'main', 'orchestrator/' + identifier,
+                'qa', dumps(self.check), status, depends_on, time.time(), time.time()))
+
+    def worker(self, name, path=None, content=None):
+        task = engine.add_task(self.store, self.project['id'], name, 'qa')
+        cwd = self.root / name
+        branch = 'orchestrator/' + task
+        self.git('worktree', 'add', '-b', branch, str(cwd), self.base)
+        (cwd / (path or name + '.txt')).write_text(content or name)
+        self.git('add', '.', cwd=cwd)
+        self.git('commit', '-m', name, cwd=cwd)
+        chat = 'chat-' + name
+        now = time.time()
+        skill = str(self.repo / '.agents/skills/qa/SKILL.md')
+        self.store.write('''INSERT INTO chats
+            (id,project,parent,name,role,skill,skill_path,cwd,branch,status,created,updated)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''', (chat, self.project['id'], self.lead['id'], name,
+                'worker', 'qa', skill, str(cwd), branch, 'finished', now, now))
+        self.store.write("UPDATE tasks SET feature='f-test',chat=?,branch=?,base=?,status='needs_review' WHERE id=?",
+                         (chat, branch, self.base, task))
+        engine.verify(self.store, task, [sys.executable, '-c', 'pass'])
+        self.review(self.store, task, 'qa')
+        self.assertTrue(engine.certify(self.store, task))
+        return task, cwd
+
+    def review(self, store, task_id, skill):
+        task = store.task(task_id)
+        head, fingerprint = engine.fingerprint(store.chat(task['chat'])['cwd'])
+        store.write('''INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+            VALUES(?,?,?,?,?,?)''', (task_id, self.lead['id'], 'pass', head, fingerprint, time.time()))
+        return 'fake-review-run'
+
+    def repair(self, store, task_id, findings, integration_locked=False):
+        item = store.one('SELECT * FROM features WHERE integration_task=?', (task_id,))
+        features.block(store, item, '; '.join(findings))
+
+    def integrate(self):
+        with patch.object(engine, 'review', side_effect=self.review):
+            features.advance(self.store, 'f-test')
+        return features.feature(self.store, 'f-test')
+
+    def test_combines_workers_before_check_review_and_one_pr(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        self.assertEqual(item['status'], 'reviewing')
+        integration = self.store.task(item['integration_task'])
+        self.assertIsNone(integration['feature'])
+        cwd = Path(self.store.chat(integration['chat'])['cwd'])
+        self.assertTrue((cwd / 'frontend.txt').exists())
+        self.assertTrue((cwd / 'backend.txt').exists())
+        original_git, pushes = engine.git, []
+
+        def git(cwd, *args):
+            if args[0] == 'push':
+                pushes.append(args)
+                return ''
+            return original_git(cwd, *args)
+
+        with patch.object(features, 'github_repo', return_value='test/repo'), \
+                patch.object(features, 'gh', side_effect=['[]', 'https://github.com/test/repo/pull/1']) as gh, \
+                patch.object(engine, 'git', side_effect=git):
+            features.advance(self.store, 'f-test')
+            features.advance(self.store, 'f-test')
+        self.assertEqual(gh.call_count, 2)
+        self.assertEqual(len(pushes), 1)
+        self.assertNotIn('--force', pushes[0])
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'pr_open')
+
+    def test_existing_pr_is_reused_after_publication_retry(self):
+        self.worker('frontend')
+        self.worker('backend')
+        self.integrate()
+        original_git = engine.git
+        with patch.object(features, 'github_repo', return_value='test/repo'), \
+                patch.object(features, 'gh', return_value='[{"state":"OPEN","url":"https://github.com/test/repo/pull/2","headRefName":"orchestrator/f-test","baseRefName":"main","isCrossRepository":false}]') as gh, \
+                patch.object(engine, 'git', side_effect=lambda cwd, *args: '' if args[0] == 'push' else original_git(cwd, *args)):
+            features.advance(self.store, 'f-test')
+        self.assertEqual(gh.call_count, 1)
+        self.assertTrue(features.feature(self.store, 'f-test')['pr'].endswith('/2'))
+
+    def test_dirty_worker_and_stale_evidence_cannot_publish(self):
+        _, cwd = self.worker('frontend')
+        self.worker('backend')
+        self.integrate()
+        (cwd / 'frontend.txt').write_text('changed after review')
+        with patch.object(features, 'gh') as gh:
+            features.advance(self.store, 'f-test')
+        gh.assert_not_called()
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
+
+    def test_publication_waits_for_any_member_run(self):
+        task, _ = self.worker('frontend')
+        self.worker('backend')
+        self.integrate()
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
+                         ('active-member', self.store.task(task)['chat'], 'Inspect', 'chat', 'running', time.time()))
+        with patch.object(features, 'gh') as gh:
+            features.advance(self.store, 'f-test')
+        gh.assert_not_called()
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'reviewing')
+
+    def test_conflict_retained_then_retry_checks_combined_resolution(self):
+        self.worker('frontend', 'shared.txt', 'front\n')
+        self.worker('backend', 'shared.txt', 'back\n')
+        item = self.integrate()
+        self.assertEqual(item['status'], 'blocked')
+        cwd = self.store.root / 'worktrees/f-test'
+        self.assertIn('UU shared.txt', self.git('status', '--porcelain', cwd=cwd))
+        (cwd / 'shared.txt').write_text('both\n')
+        (cwd / 'frontend.txt').write_text('front')
+        (cwd / 'backend.txt').write_text('back')
+        self.git('add', '.', cwd=cwd)
+        self.git('commit', '-m', 'Resolve feature integration', cwd=cwd)
+        with patch.object(engine, 'review', side_effect=self.review):
+            features.retry(self.store, 'f-test')
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'reviewing')
+
+    def test_failed_combined_check_does_not_review_or_publish(self):
+        self.worker('frontend')
+        self.worker('backend')
+        self.store.write("UPDATE features SET check_command=? WHERE id='f-test'",
+                         (dumps([sys.executable, '-c', 'raise SystemExit(1)']),))
+        with patch.object(engine, 'review') as review, patch.object(features, 'gh') as gh:
+            features.advance(self.store, 'f-test')
+        review.assert_not_called()
+        gh.assert_not_called()
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
+
+    def test_retry_cannot_race_active_feature(self):
+        with features.locked(self.store, 'f-test'):
+            with self.assertRaisesRegex(ValueError, 'already running'):
+                features.retry(self.store, 'f-test')
+
+    def test_recovers_existing_feature_branch_before_worktree_creation(self):
+        self.worker('frontend')
+        self.worker('backend')
+        self.git('branch', 'orchestrator/f-test', self.base)
+        self.assertEqual(self.integrate()['status'], 'reviewing')
+
+    def test_different_push_repository_is_rejected(self):
+        self.git('remote', 'add', 'origin', 'https://github.com/test/repo.git')
+        self.assertEqual(features.github_repo(self.repo), 'test/repo')
+        self.git('remote', 'set-url', '--push', 'origin', 'https://github.com/other/repo.git')
+        with self.assertRaisesRegex(ValueError, 'origin remote'):
+            features.github_repo(self.repo)
+
+    def test_wrong_existing_pr_is_rejected_before_push(self):
+        self.worker('frontend')
+        self.worker('backend')
+        self.integrate()
+        original_git, pushes = engine.git, []
+
+        def git(cwd, *args):
+            if args[0] == 'push':
+                pushes.append(args)
+                return ''
+            return original_git(cwd, *args)
+
+        response = [{'state': 'OPEN', 'url': 'https://github.com/other/repo/pull/1',
+                     'headRefName': 'orchestrator/f-test', 'baseRefName': 'main', 'isCrossRepository': False}]
+        with patch.object(features, 'github_repo', return_value='test/repo'), \
+                patch.object(features, 'gh', return_value=dumps(response)), \
+                patch.object(engine, 'git', side_effect=git):
+            features.advance(self.store, 'f-test')
+        self.assertFalse(pushes)
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
+
+    def test_dependency_waits_for_real_merged_commit_on_target(self):
+        self.store.write("UPDATE features SET pr='https://github.com/test/repo/pull/1' WHERE id='f-test'")
+        self.create_feature('f-dependent', status='waiting', depends_on='f-test')
+        waiting_task = engine.add_task(self.store, self.project['id'], 'Dependent work', 'qa')
+        self.store.write("UPDATE tasks SET feature='f-dependent',base=? WHERE id=?", (self.base, waiting_task))
+        bare = self.root / 'origin.git'
+        subprocess.run(['git', 'init', '--bare', str(bare)], check=True, capture_output=True)
+        self.git('remote', 'add', 'origin', str(bare))
+        (self.repo / 'merged.txt').write_text('merged prerequisite')
+        self.git('add', '.')
+        self.git('commit', '-m', 'Merge prerequisite')
+        merged = self.git('rev-parse', 'HEAD')
+        self.git('push', 'origin', 'main')
+        with patch.object(features, 'github_repo', return_value='test/repo'), \
+                patch.object(features, 'gh', return_value=dumps({'state': 'OPEN'})):
+            self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+        with patch.object(features, 'github_repo', return_value='test/repo'), \
+                patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': merged}})):
+            self.assertTrue(features.release_dependencies(self.store, 'f-dependent'))
+        dependent = features.feature(self.store, 'f-dependent')
+        self.assertEqual(dependent['base'], merged)
+        self.assertEqual(dependent['status'], 'building')
+        self.assertEqual(self.store.task(waiting_task)['base'], merged)
+        self.assertEqual(self.store.task(waiting_task)['status'], 'planned')
+
+    def test_only_configured_argument_lists_are_checks(self):
+        self.assertEqual(features.check_command(self.store, self.project['id']), self.check)
+        (self.store.root / 'checks.json').write_text(dumps({self.project['id']: 'echo not a list'}))
+        with self.assertRaisesRegex(ValueError, 'argument list'):
+            features.check_command(self.store, self.project['id'])
+
+    def test_retry_fills_missing_member_checks_without_manual_verify(self):
+        first, _ = self.worker('frontend')
+        second, _ = self.worker('backend')
+        self.store.write('DELETE FROM checks WHERE task IN (?,?)', (first, second))
+        self.store.write('DELETE FROM reviews WHERE task IN (?,?)', (first, second))
+        self.store.write("UPDATE tasks SET status='needs_review' WHERE feature='f-test'")
+        (self.store.root / 'checks.json').write_text(dumps({self.project['id']: [sys.executable, '-c', 'pass']}))
+
+        def review(store, task_id, skill):
+            result = self.review(store, task_id, skill)
+            engine.certify(store, task_id)
+            return result
+
+        with patch.object(engine, 'review', side_effect=review):
+            features.retry(self.store, 'f-test')
+        self.assertEqual(self.store.task(first)['status'], 'verified')
+        self.assertEqual(self.store.task(second)['status'], 'verified')
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'reviewing')
+
+    def test_retry_dispatches_queued_work_but_not_plan_only_tasks(self):
+        task = engine.add_task(self.store, self.project['id'], 'Planned', 'qa')
+        self.store.write("UPDATE tasks SET feature='f-test' WHERE id=?", (task,))
+        with patch.object(engine, 'pump') as pump:
+            features.retry(self.store, 'f-test')
+            pump.assert_not_called()
+            self.store.write("UPDATE tasks SET status='queued' WHERE id=?", (task,))
+            features.retry(self.store, 'f-test')
+            pump.assert_called_once_with(self.store)
+
+    def test_followup_refreshes_combined_acceptance_prompt(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        self.store.write("UPDATE features SET prompt='New acceptance criteria',status='building' WHERE id='f-test'")
+        self.integrate()
+        self.assertEqual(self.store.task(item['integration_task'])['prompt'], 'New acceptance criteria')
+
+
+if __name__ == '__main__':
+    unittest.main()
