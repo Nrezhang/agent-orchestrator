@@ -10,12 +10,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .attachments import transcript
 from . import skills
 from .inbox import require_task_action
-from .store import Store, dumps, uid
+from .store import Store, dumps, uid, locked
 
 MAX_LEAD_ROUNDS = 6
 MAX_QUESTION_ROUNDS = 3
@@ -348,38 +349,45 @@ def operator_verify(store: Store, task_id: str, argv: list[str], *, inbox_id=Non
     return verify(store, task_id, argv)
 
 
-def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None, inbox_revision=None) -> int:
+def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None, inbox_revision=None, reuse=False) -> int:
     task = store.task(task_id)
     if not task["chat"] or not argv:
         raise ValueError("Dispatch a task, then supply a check command")
     chat = store.chat(task["chat"])
     if chat["status"] == "running":
         raise ValueError("Wait for the worker before verifying")
-    with store.checking(chat["id"]):
-        if inbox_id is not None:
-            with store.db:
-                store.db.execute('BEGIN IMMEDIATE')
-                inbox_revision = require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
-        before = fingerprint(chat["cwd"])
-        try:
-            proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, timeout=timeout)
-            rc, output = proc.returncode, proc.stdout
-        except subprocess.TimeoutExpired:
-            rc, output = 124, "Verification timed out"
-        after = fingerprint(chat["cwd"])
-        if before != after:
-            rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
-        with store.db:
+    # Automatic completion callbacks share a lock and reuse only matching passing evidence.
+    with locked(store, 'automatic-check:' + task_id, wait=True) if reuse else nullcontext(True):
+        with store.checking(chat["id"]):
             if inbox_id is not None:
-                # Certification or dismissal may finish while the check is running.
-                store.db.execute('BEGIN IMMEDIATE')
-                require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
-            store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
-                VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
-        store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
-        certify(store, task_id)
-        return rc
+                with store.db:
+                    store.db.execute('BEGIN IMMEDIATE')
+                    inbox_revision = require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
+            before = fingerprint(chat["cwd"])
+            if reuse:
+                previous = store.rows('SELECT * FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task_id,))
+                if previous and previous[0]['exit_code'] == 0 and json.loads(previous[0]['command']) == argv and (
+                        previous[0]['revision'], previous[0]['fingerprint']) == before:
+                    return 0
+            try:
+                proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, timeout=timeout)
+                rc, output = proc.returncode, proc.stdout
+            except subprocess.TimeoutExpired:
+                rc, output = 124, "Verification timed out"
+            after = fingerprint(chat["cwd"])
+            if before != after:
+                rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
+            with store.db:
+                if inbox_id is not None:
+                    # Certification or dismissal may finish while the check is running.
+                    store.db.execute('BEGIN IMMEDIATE')
+                    require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
+                store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
+                    VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
+            store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
+            certify(store, task_id)
+            return rc
 
 
 def review(store: Store, task_id: str, skill: str, *, inbox_id=None, inbox_revision=None) -> str:

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -232,6 +233,34 @@ class Recovery(unittest.TestCase):
         status = tui.display_status(dict(role='reviewer', status='finished', verdict='blocked'), None)
         self.assertEqual(tui.readable_status(status), 'Verification unavailable')
         self.assertEqual(tui.status_color(status), 3)
+
+    def test_concurrent_automatic_checks_share_one_passing_result(self):
+        marker = self.root / 'check-runs'
+        command = [sys.executable, '-c',
+                   'from pathlib import Path; import time; '
+                   + f'p=Path({str(marker)!r}); p.write_text(p.read_text()+"run\\n" if p.exists() else "run\\n"); time.sleep(.1)']
+        barrier = threading.Barrier(2)
+        errors = []
+        def check():
+            other = Store(self.store.root)
+            try:
+                barrier.wait(timeout=3)
+                self.assertEqual(engine.verify(other, 't', command, reuse=True), 0)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                other.close()
+        threads = [threading.Thread(target=check) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(marker.read_text().splitlines(), ['run'])
+        self.assertEqual(len(self.store.rows('SELECT * FROM checks')), 1)
+        engine.verify(self.store, 't', command)
+        self.assertEqual(len(self.store.rows('SELECT * FROM checks')), 2)
 
     def test_only_transient_run_failures_retry_and_images_survive(self):
         job = {'id': 'r', 'kind': 'chat', 'prompt': 'Inspect image', 'started': time.time(),

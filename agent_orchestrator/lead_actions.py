@@ -238,7 +238,7 @@ def after_worker(store, task_id: str) -> None:
         return
     try:
         argv = features.check_command(store, task['project'])
-        code = engine.verify(store, task_id, argv)
+        code = engine.verify(store, task_id, argv, reuse=True)
     except (OSError, ValueError) as exc:
         lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (task['project'],))
         category = 'check_configuration' if isinstance(exc, features.ProjectCheckConfigurationError) else 'notice'

@@ -212,7 +212,7 @@ def attempt(store, row):
             current = engine.fingerprint(chat['cwd'])
             if not evidence or (evidence[0]['revision'], evidence[0]['fingerprint']) != current:
                 task = store.task(task_id)
-                if engine.verify(store, task_id, features.check_command(store, task['project'])):
+                if engine.verify(store, task_id, features.check_command(store, task['project']), reuse=True):
                     from . import lead_actions
                     store.write("UPDATE workflow_retries SET status='done' WHERE key=?", (row['key'],))
                     lead_actions.after_check_failure(store, task_id, 'Configured verification failed during review recovery.')
