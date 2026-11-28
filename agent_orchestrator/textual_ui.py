@@ -174,7 +174,8 @@ class Composer(TextArea):
         self.app.send_message()
 
     def action_new_line(self):
-        self.insert('\n')
+        if not self.read_only:
+            self.insert('\n')
 
 
 class SendButton(Button):
@@ -383,9 +384,15 @@ class OverseerApp(App):
         except (sqlite3.Error, OSError) as exc:
             self.query_one('#notice', Static).update('Unable to refresh. Retrying automatically. ' + str(exc))
 
+    def set_pending_project(self, project):
+        self.pending_project = project
+        self.query_one(Composer).read_only = project is not None
+        for selector in self.query('#decision-select, #decision-option'):
+            selector.disabled = project is not None
+
     def project_displayed(self, project):
         if self.pending_project == project:
-            self.pending_project = None
+            self.set_pending_project(None)
 
     @on(Select.Changed, '#project-select')
     def project_selected(self, event):
@@ -395,7 +402,7 @@ class OverseerApp(App):
         if project is None:
             return
         self.project_id, self.selected = project['id'], project['lead']
-        self.pending_project = self.project_id
+        self.set_pending_project(self.project_id)
         self.run_worker(self.refresh_state(navigation=True))
 
     @on(TabbedContent.TabActivated)
@@ -452,12 +459,12 @@ class OverseerApp(App):
 
     @on(Select.Changed, '#decision-select')
     def decision_selected(self, event):
-        if event.value == self.query_one('#decision-select', Select).value and isinstance(event.value, int):
+        if not event.select.disabled and event.value == event.select.value and isinstance(event.value, int):
             self.select_decision(event.value)
 
     @on(Select.Changed, '#decision-option')
     def decision_option_selected(self, event):
-        if event.value == event.select.value and isinstance(event.value, str) and self.decision_id:
+        if not event.select.disabled and event.value == event.select.value and isinstance(event.value, str) and self.decision_id:
             self.query_one('#composer', Composer).load_text(event.value)
             self.query_one('#composer').focus()
 

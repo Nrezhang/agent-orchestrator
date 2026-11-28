@@ -261,9 +261,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Launchpad answer')
 
-    async def test_send_activated_during_switch_preserves_both_drafts(self):
+    async def test_typing_and_sending_during_switch_preserve_both_drafts(self):
         import threading
-        from textual.events import MouseDown, MouseUp
+        from textual.events import MouseDown, MouseUp, Paste
         from agent_orchestrator.textual_ui import read_state
 
         self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
@@ -293,6 +293,12 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     try:
                         self.assertTrue(await asyncio.to_thread(reading.wait, 3))
                         self.assertEqual(composer.text, 'Source draft')
+                        project.focus()
+                        await pilot.press('ctrl+l', 'x', 'shift+enter')
+                        self.assertIs(app.focused, composer)
+                        composer.post_message(Paste('pasted during switch'))
+                        await pilot.pause()
+                        self.assertEqual(composer.text, 'Source draft')
                         composer.action_send()
                         button = app.query_one('#send')
                         x, y = button.region.offset + (1, 1)
@@ -308,9 +314,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await app.workers.wait_for_complete()
                 send.assert_not_called()
                 self.assertEqual(composer.text, 'Destination draft')
+                await pilot.press('ctrl+l', 'end', 'x')
+                self.assertEqual(composer.text, 'Destination draftx')
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'other-lead', 'Destination draft')
+                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx')
                 project.value = 'p-demo'
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Source draft')
