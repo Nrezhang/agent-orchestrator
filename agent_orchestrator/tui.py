@@ -115,11 +115,25 @@ def agent_text(text: str) -> str:
             sections.append("\n".join("• " + option["label"] for option in options))
         if not (plan.get("features") or plan.get("tasks")):
             return "\n\n".join(sections)
-    if (set(plan) == {"verdict", "findings"} and plan["verdict"] in ("pass", "fail")
-            and isinstance(plan["findings"], list)):
-        heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed"
+    if plan.get("verdict") in ("pass", "fail") and isinstance(plan.get("findings"), list):
         findings = plan["findings"]
-        return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if findings else "")
+        heading = "Changes needed" if findings or plan["verdict"] == "fail" else "Review passed"
+        return "\n".join([heading, *sections, *("• " + str(item) for item in findings)])
+    if "searches" in plan or "installs" in plan:
+        if not set(plan) <= {"summary", "searches", "installs"}:
+            return text
+        searches, installs = plan.get("searches", []), plan.get("installs", [])
+        if not isinstance(searches, list) or not isinstance(installs, list):
+            return text
+        for query in searches:
+            if not isinstance(query, str):
+                return text
+            sections.append("Search: " + query)
+        for item in installs:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("skill", "source", "reason")):
+                return text
+            sections.append(f"Install: {item['skill']}\nSource: {item['source']}\nReason: {item['reason']}")
+        return "\n\n".join(sections) or text
     if isinstance(plan.get("features"), list):
         groups = plan["features"]
         if not set(plan) <= {"features", "review_skill", "summary", "question", "options"}:
@@ -128,7 +142,7 @@ def agent_text(text: str) -> str:
             if (not isinstance(group, dict) or not isinstance(group.get("id") or group.get("title"), str)
                     or not isinstance(group.get("tasks"), list)):
                 return text
-    elif sections and any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
+    elif sections and isinstance(plan.get("tasks"), list):
         groups = [plan]
     else:
         return text

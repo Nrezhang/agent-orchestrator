@@ -167,6 +167,40 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("All checks finished" in worker, details)
             self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
 
+    async def test_review_card_and_conversation_follow_recorded_findings(self):
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await app.open_agent(AgentCard.Open('qa'))
+            for verdict, findings, summary, heading in (
+                ('pass', ['Focus is missing'], 'Keyboard review', 'Changes needed'),
+                ('fail', [], 'Check failed', 'Changes needed'),
+                ('pass', [], 'Checks complete', 'Review passed'),
+            ):
+                self.store.message('qa', 'agent', json.dumps(dict(verdict=verdict, findings=findings, summary=summary)))
+                await app.refresh_state()
+                log = app.query_one('#agent-log', RichLog)
+                await wait_for_log_row(pilot, log, summary)
+                expected = '\n'.join([heading, summary] + ['• ' + item for item in findings])
+                self.assertIn(expected, '\n'.join(line.text.rstrip() for line in log.lines))
+                self.assertEqual(app.cards['qa'].has_class('attention'), heading == 'Changes needed')
+                self.assertEqual(app.cards['qa'].last_content[1], 'Changes needed' if findings or verdict == 'fail' else 'Ready')
+
+    async def test_skill_plans_show_recorded_actions_in_both_modes(self):
+        self.store.message('lead', 'agent', json.dumps({'summary': 'Finding specialists', 'searches': ['keyboard navigation']}))
+        self.store.message('lead', 'agent', json.dumps({'summary': 'Installing specialists', 'installs': [
+            {'skill': 'keyboard-qa', 'source': 'https://example.org/skills', 'reason': 'Tests focus order'}]}))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Installing specialists')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                body = '\n'.join(line.text.rstrip() for line in log.lines)
+                self.assertIn('Finding specialists\n\nSearch: keyboard navigation', body)
+                self.assertIn('Installing specialists\n\nInstall: keyboard-qa\nSource: https://example.org/skills\nReason: Tests focus order', body)
+
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading
         started, release = threading.Event(), threading.Event()
