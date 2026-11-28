@@ -1,6 +1,7 @@
 """Feature integration uses temporary Git repos and fake GitHub/QA responses."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,12 @@ class Features(unittest.TestCase):
         self.git('init', '-b', 'main')
         self.git('config', 'user.name', 'Test')
         self.git('config', 'user.email', 'test@example.invalid')
-        skill = self.repo / '.agents/skills/qa'
+        self.collection = self.root / 'collection'
+        env = patch.dict(os.environ, {'AGENT_ORCHESTRATOR_SKILLS_ROOT': str(self.collection),
+                                      'HOME': str(self.root / 'home'), 'CODEX_HOME': str(self.root / 'codex')})
+        env.start()
+        self.addCleanup(env.stop)
+        skill = self.collection / '.agents/skills/qa'
         skill.mkdir(parents=True)
         (skill / 'SKILL.md').write_text('Review changes independently.')
         (self.repo / 'shared.txt').write_text('base\n')
@@ -61,7 +67,7 @@ class Features(unittest.TestCase):
         self.git('commit', '-m', name, cwd=cwd)
         chat = 'chat-' + name
         now = time.time()
-        skill = str(self.repo / '.agents/skills/qa/SKILL.md')
+        skill = str(self.collection / '.agents/skills/qa/SKILL.md')
         self.store.write('''INSERT INTO chats
             (id,project,parent,name,role,skill,skill_path,cwd,branch,status,created,updated)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''', (chat, self.project['id'], self.lead['id'], name,

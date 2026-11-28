@@ -69,7 +69,7 @@ def answer_split(store, lead, proposal, answer):
             raise ValueError("Switch back to the proposed target branch before approving the split")
         plan = json.loads(proposal["plan"])
         if mode == "autoplan" or plan.get("review_skill"):
-            skills.resolve(Path(lead["cwd"]), plan.get("review_skill") or "verification-before-completion")
+            skills.resolve(plan.get("review_skill") or "verification-before-completion")
         count = record(store, lead, plan, proposal["prompt"][:200], mode == "autoplan", decision=(number, answer))
         if mode == "autoplan":
             engine.pump(store)
@@ -173,7 +173,7 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
                 done = task.get("definition_of_done", "")
                 if not isinstance(done, str):
                     raise ValueError("Definition of done must be text")
-                path = skills.resolve(root, task["skill"])
+                path = skills.resolve(task["skill"])
                 tid = uid("t-")
                 store.db.execute("""INSERT INTO tasks(id,project,title,prompt,skill,skill_path,definition_of_done,
                     feature,base,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",

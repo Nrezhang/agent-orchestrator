@@ -36,7 +36,6 @@ def parser() -> argparse.ArgumentParser:
     sk = sub.add_parser("skills", help="discover or install skills using npx skills")
     sk.add_argument("action", choices=("bootstrap", "setup", "list", "find", "install"))
     sk.add_argument("args", nargs="*")
-    sk.add_argument("--project", default=".")
     task = sub.add_parser("task", help="create, inspect or dispatch tasks")
     task.add_argument("action", choices=("list", "add", "dispatch", "show"))
     task.add_argument("value", nargs="?")
@@ -149,22 +148,21 @@ def main(argv: list[str] | None = None) -> int:
             chat = lead(store, args.project)
             print(engine.start(store, chat["id"], args.request, "plan"))
         elif args.command == "skills":
-            path = Path(args.project).resolve()
             if args.action == "bootstrap":
-                print(skills.bootstrap(path))
+                print(skills.bootstrap())
             elif args.action == "setup":
-                print(skills.bootstrap(path))
+                print(skills.bootstrap())
                 for source, name in dict.fromkeys(skills.PRESETS.values()):
-                    print(skills.install(path, source, name))
+                    print(skills.install(source, name))
             elif args.action == "list":
-                print(dumps({k: str(v) for k, v in skills.catalog(path).items()}))
+                print(dumps({k: str(v) for k, v in skills.catalog().items()}))
             elif args.action == "find":
-                skills.resolve(path, "find-skills")
-                print(skills.run(["npx", "--yes", "skills", "find", *args.args], path))
+                skills.resolve("find-skills")
+                print(skills.run(["npx", "--yes", "skills", "find", *args.args], Path.cwd()))
             elif len(args.args) == 2:
-                print(skills.install(path, *args.args))
+                print(skills.install(*args.args))
             else:
-                raise ValueError("Usage: overseer skills install SOURCE NAME [--project PATH]")
+                raise ValueError("Usage: overseer skills install SOURCE NAME")
         elif args.command == "task":
             if args.action == "list":
                 print(dumps(store.tasks()))

@@ -1,8 +1,10 @@
 from contextlib import closing
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_orchestrator import commands, engine, planning
 from agent_orchestrator.store import Store
@@ -17,7 +19,12 @@ class FeaturePlans(unittest.TestCase):
         subprocess.run(['git', 'init', '-qb', 'main'], cwd=self.root, check=True)
         subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                         'commit', '-qm', 'Initial', '--allow-empty'], cwd=self.root, check=True)
-        skill = self.root / '.agents/skills/testing/SKILL.md'
+        self.collection = Path(temp.name) / 'collection'
+        env = patch.dict(os.environ, {'AGENT_ORCHESTRATOR_SKILLS_ROOT': str(self.collection),
+                                      'HOME': str(Path(temp.name) / 'home'), 'CODEX_HOME': str(Path(temp.name) / 'codex')})
+        env.start()
+        self.addCleanup(env.stop)
+        skill = self.collection / '.agents/skills/testing/SKILL.md'
         skill.parent.mkdir(parents=True)
         skill.write_text('Test skill')
         self.store = Store(Path(temp.name) / 'state')
@@ -56,7 +63,7 @@ class FeaturePlans(unittest.TestCase):
         number = self.store.one("SELECT inbox_id FROM feature_split_decisions")['inbox_id']
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('r-later',?,'other','autoplan','finished',2)",
                          (self.lead['id'],))
-        skill = self.root / '.agents/skills/testing/SKILL.md'
+        skill = self.collection / '.agents/skills/testing/SKILL.md'
         skill.unlink()
         with self.assertRaises(ValueError):
             commands.execute(self.store, self.lead['id'], f'/answer {number} 2')

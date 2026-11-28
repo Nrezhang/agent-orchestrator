@@ -13,7 +13,7 @@ HELP = """Describe work in the lead chat, or use:
 /setup                     install designer, frontend and QA skill presets
 /skills                    list installed skills and source paths
 /find QUERY                search the skills ecosystem
-/install SOURCE NAME       install a selected skill into this project
+/install SOURCE NAME       install a skill in the shared collection
 /plan REQUEST              lead creates tasks with installed skill assignments
 /run REQUEST               plan and automatically dispatch independent tasks
 /task SKILL DESCRIPTION    add a task with an explicit skill
@@ -55,24 +55,24 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     if cmd in ('/clear', '/reset'):
         return lead_chat.clear(store, chat_id, reset=cmd == '/reset')
     if cmd == "/bootstrap":
-        return skills.bootstrap(root)
+        return skills.bootstrap()
     if cmd == "/setup":
-        results = [skills.bootstrap(root)]
+        results = [skills.bootstrap()]
         for source, name in dict.fromkeys(skills.PRESETS.values()):
-            results.append(skills.install(root, source, name))
+            results.append(skills.install(source, name))
         return "\n".join(results)
     if cmd == "/skills":
-        return dumps({name: str(path) for name, path in skills.catalog(root).items()})
+        return dumps({name: str(path) for name, path in skills.catalog().items()})
     if cmd == "/find":
         if not tail.strip():
             raise ValueError("Usage: /find DOMAIN OR TASK")
-        skills.resolve(root, "find-skills")
+        skills.resolve("find-skills")
         return skills.run(["npx", "--yes", "skills", "find", *shlex.split(tail)], root)
     if cmd == "/install":
         args = shlex.split(tail)
         if len(args) != 2:
             raise ValueError("Usage: /install SOURCE SKILL_NAME")
-        return skills.install(root, *args)
+        return skills.install(*args, source_dir=root)
     if cmd in ("/plan", "/run", "/report"):
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
         prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))

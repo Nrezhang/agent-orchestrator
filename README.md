@@ -55,7 +55,7 @@ overseer
 
 You can open any existing folder. The Lead only inspects, plans, delegates, and handles questions. It never edits project files. Before the first Git commit it can discuss the work, but worker dispatch requires an initialized repository with a commit.
 
-Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Commit or stash changes before dispatch. Workers start at the feature’s recorded base commit. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
+Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Commit or stash changes before dispatch. Workers start at the feature’s recorded base commit.
 
 ## First project
 
@@ -98,7 +98,7 @@ Discover and install additional specialties for your actual project:
 /task SKILL_NAME Specific task and acceptance criteria
 ```
 
-Overseer looks up each skill in this order: the target project, the shared Agent Orchestrator skill location, your user skill folders, then the target project's older managed directory. In both the project and the shared location it reads `.agents/skills` and `.codex/skills`. User skills come from `~/.agents/skills` and `$CODEX_HOME/skills` (default `~/.codex/skills`). Explicit `/install`, `/bootstrap` and `/setup` commands still put new skills in the target project. Installation uses `npx skills`; the application does not invent missing skills. Search results need a source/quality review before installation, following `find-skills` guidance. The lead can request bounded skill searches and installations, which Overseer executes through `npx skills`. Automatic sources must be HTTPS GitHub repositories and include a selection rationale. Search/install failure becomes a concrete inbox blocker.
+Overseer looks in the shared collection first (`.agents/skills` and `.codex/skills`), then in your global folders (`~/.agents/skills` and `$CODEX_HOME/skills`, which defaults to `~/.codex/skills`). Every project sees the same catalog. Explicit `/install`, `/bootstrap`, `/setup` and automatic installs all download into the shared collection through `npx skills`. A fresh clone starts with an empty collection and downloads missing skills as needed. Search results need a source/quality review before installation, following `find-skills` guidance. The lead can request bounded skill searches and installations, which Overseer executes through `npx skills`. Automatic sources must be HTTPS GitHub repositories and include a selection rationale. Search/install failure becomes a concrete inbox blocker.
 
 ## Terminal controls and commands
 

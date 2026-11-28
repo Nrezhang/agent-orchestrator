@@ -120,7 +120,7 @@ class Delivery(unittest.TestCase):
         self.git('remote','add','origin','https://github.com/fixture/project.git')
         subprocess.run([self.real_git, 'init', '--bare', str(self.root / 'remote.git')], check=True, capture_output=True)
         for name in ('find-skills','implementation','qa'):
-            directory = self.repo / '.agents/skills' / name
+            directory = self.root / 'overseer checkout/.agents/skills' / name
             directory.mkdir(parents=True)
             (directory / 'SKILL.md').write_text('Follow the fixture task and check its result.')
         (self.repo / 'check.py').write_text('from pathlib import Path\nfiles=list(Path(".").glob("*.txt"))\nassert files\nfor p in files: assert p.read_text().strip() in ("alpha-v1","alpha-v2","beta-v1")\n')

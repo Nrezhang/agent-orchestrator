@@ -158,7 +158,7 @@ def integrate(store, item):
         task_id, chat_id, now = uid("t-"), uid("c-"), time.time()
         implementation = store.task(next(iter(revisions)))
         skill = implementation["skill"]
-        skill_path = engine.skills.resolve(Path(project["path"]), skill)
+        skill_path = engine.skills.resolve(skill)
         with store.db:
             store.db.execute("""INSERT INTO chats
                 (id,project,parent,name,role,skill,skill_path,cwd,branch,status,created,updated)

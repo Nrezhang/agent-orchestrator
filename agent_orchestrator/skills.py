@@ -1,7 +1,8 @@
 """Skills CLI integration and concrete worker skill resolution."""
 
+from __future__ import annotations
+
 import fcntl
-import hashlib
 import os
 import re
 import subprocess
@@ -9,8 +10,6 @@ from pathlib import Path
 
 from .store import data_dir
 
-BOOTSTRAP = ["npx", "--yes", "skills", "add", "https://github.com/vercel-labs/skills",
-             "--skill", "find-skills", "--agent", "codex", "--yes"]
 PRESETS = {
     "designer": ("https://github.com/anthropics/skills", "frontend-design"),
     "frontend": ("https://github.com/vercel-labs/agent-skills", "vercel-react-best-practices"),
@@ -28,15 +27,12 @@ def shared_root() -> Path:
     return data_dir() / "skills" / "shared"
 
 
-def catalog(project: Path) -> dict[str, Path]:
+def catalog() -> dict[str, Path]:
     """Later directories take precedence; retain actual source paths."""
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    legacy = managed_root(project)
     shared = shared_root()
-    roots = [legacy / ".agents/skills", legacy / ".codex/skills",
-             codex_home / "skills", Path.home() / ".agents/skills",
-             shared / ".codex/skills", shared / ".agents/skills",
-             project / ".codex/skills", project / ".agents/skills"]
+    roots = [codex_home / "skills", Path.home() / ".agents/skills",
+             shared / ".codex/skills", shared / ".agents/skills"]
     result = {}
     for root in roots:
         if root.is_dir():
@@ -46,11 +42,11 @@ def catalog(project: Path) -> dict[str, Path]:
     return result
 
 
-def resolve(project: Path, name: str) -> Path:
+def resolve(name: str) -> Path:
     """A role name alone never counts as a skill assignment."""
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
         raise ValueError("Use an installed skill name, for example frontend-design")
-    path = catalog(project).get(name)
+    path = catalog().get(name)
     if not path:
         raise ValueError(f"Skill '{name}' is not installed. Run /find {name}, then /install SOURCE NAME")
     if path.stat().st_size > 256 * 1024:
@@ -58,13 +54,25 @@ def resolve(project: Path, name: str) -> Path:
     return path
 
 
-def install(project: Path, source: str, skill: str) -> str:
-    """Install only the explicitly selected skill through the requested CLI."""
+def install(source: str, skill: str, *, source_dir: Path | None = None, if_missing: bool = False) -> str:
+    """Install in the shared collection, resolving local sources from the caller."""
     if source.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", skill):
         raise ValueError("Expected a repository source and a skill name")
-    argv = ["npx", "--yes", "skills", "add", source, "--skill", skill,
-            "--agent", "codex", "--yes"]
-    return run(argv, project)
+    if source in (".", "..") or source.startswith(("./", "../")):
+        source = str(((source_dir or Path.cwd()) / source).resolve())
+    destination = shared_root()
+    lock_dir = destination / ".agents"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    # All installs share the Skills CLI lockfile and installed bundles.
+    with (lock_dir / "overseer-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if if_missing and skill in catalog():
+            resolve(skill)
+            return f"{skill} is already installed"
+        output = run(["npx", "--yes", "skills", "add", source, "--skill", skill,
+                      "--agent", "codex", "--yes"], destination)
+        resolve(skill)
+        return output
 
 
 def run(argv: list[str], project: Path) -> str:
@@ -81,29 +89,11 @@ def run(argv: list[str], project: Path) -> str:
     return proc.stdout[-12000:]
 
 
-def bootstrap(project: Path) -> str:
-    if "find-skills" in catalog(project):
-        return "find-skills is already installed"
-    return run(BOOTSTRAP, project)
+def bootstrap() -> str:
+    return install("https://github.com/vercel-labs/skills", "find-skills", if_missing=True)
 
 
-def managed_root(project: Path) -> Path:
-    key = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:24]
-    return data_dir() / "skills" / key
-
-
-def install_managed(project: Path, source: str, skill: str) -> str:
+def install_managed(source: str, skill: str) -> str:
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", source):
         raise ValueError("Automatic skill sources must be HTTPS GitHub repositories")
-    destination = shared_root()
-    lock_dir = destination / ".agents"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    # Concurrent leads share the Skills CLI lockfile and installed bundles.
-    with (lock_dir / "overseer-install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if skill in catalog(project):
-            resolve(project, skill)
-            return f"{skill} is already installed"
-        output = install(destination, source, skill)
-        resolve(project, skill)
-        return output
+    return install(source, skill, if_missing=True)
