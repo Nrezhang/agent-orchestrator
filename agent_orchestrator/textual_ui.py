@@ -96,7 +96,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         tasks = rows('SELECT * FROM tasks ORDER BY created')
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage,
-                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
+                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE failure IS NULL GROUP BY chat'),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
                 'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),

@@ -150,7 +150,7 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
             if queued_id is not None:
-                queued = store.db.execute("SELECT attachments FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
+                queued = store.db.execute("SELECT attachments FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=? AND failure IS NULL",
                                           (queued_id, chat_id, prompt, requested_kind)).fetchone()
                 if queued is None:
                     raise ValueError("Queued message already consumed")

@@ -14,10 +14,26 @@ def submit(store, chat_id, prompt, kind='autoplan', images=()):
         return 'Started ' + engine.start(store, chat_id, prompt, kind, attachments=refs)
     queued = store.write('INSERT INTO lead_queue(chat,prompt,kind,attachments) VALUES(?,?,?,?)', (chat_id, prompt, kind, dumps(refs)))
     store.message(chat_id, 'desk', 'Message queued for Lead:\n' + attachments.transcript(prompt, refs))
+    return deliver(store, queued)
+
+
+def retry(store, chat_id, queued):
+    with store.db:
+        changed = store.db.execute('UPDATE lead_queue SET failure=NULL WHERE id=? AND chat=? AND failure IS NOT NULL',
+                                   (queued, chat_id)).rowcount
+        if not changed:
+            raise ValueError('No failed queued message with that number in this chat')
+    return deliver(store, queued)
+
+
+def deliver(store, queued):
     started = pump(store, submitting=queued)
     if queued in started:
         return 'Started ' + started[queued]
-    if store.rows('SELECT id FROM lead_queue WHERE id=?', (queued,)):
+    remaining = store.rows('SELECT failure FROM lead_queue WHERE id=?', (queued,))
+    if remaining:
+        if remaining[0]['failure']:
+            raise ValueError(remaining[0]['failure'])
         return 'Message saved. Lead will read it after the current turn.'
     return 'Message recorded. See Lead updates or the inbox for its status.'
 
@@ -27,7 +43,7 @@ def pump(store, submitting=None):
     submission_error = None
     while True:
         pending = store.rows('''SELECT q.* FROM lead_queue q
-            WHERE q.id=(SELECT MIN(id) FROM lead_queue WHERE chat=q.chat)
+            WHERE q.id=(SELECT MIN(id) FROM lead_queue WHERE chat=q.chat AND failure IS NULL)
             AND NOT EXISTS(SELECT 1 FROM runs WHERE chat=q.chat AND status='running') ORDER BY q.id''')
         failed = False
         for item in pending:
@@ -36,9 +52,16 @@ def pump(store, submitting=None):
             except (ValueError, OSError) as exc:
                 if 'already has a running turn' in str(exc) or 'already consumed' in str(exc):
                     continue
-                # The original prompt stays in history for deliberate retry.
-                store.write('DELETE FROM lead_queue WHERE id=?', (item['id'],))
-                store.question(item['chat'], 'Run failed: queued message could not start: ' + str(exc) + '\nMessage: ' + item['prompt'])
+                with store.db:
+                    retained = store.db.execute('UPDATE lead_queue SET failure=? WHERE id=? AND failure IS NULL',
+                                                (str(exc), item['id'])).rowcount
+                    notice = 'Run failed: queued message could not start: ' + str(exc) + '\nMessage: ' + item['prompt']
+                    if retained:
+                        notice += f"\nRetry this submission with /retry {item['id']}."
+                    elif store.db.execute('SELECT 1 FROM lead_queue WHERE id=?', (item['id'],)).fetchone():
+                        continue
+                    store.db.execute('INSERT INTO inbox(chat,question,created) VALUES(?,?,?)',
+                                     (item['chat'], notice, time.time()))
                 if submitting == item['id']:
                     submission_error = exc
                 failed = True
@@ -55,7 +78,7 @@ def clear(store, chat_id, reset=False):
     store.db.execute('BEGIN IMMEDIATE')
     with store.db:
         if reset and (store.db.execute("SELECT 1 FROM runs WHERE chat=? AND status='running'", (chat_id,)).fetchone()
-                      or store.db.execute('SELECT 1 FROM lead_queue WHERE chat=?', (chat_id,)).fetchone()):
+                      or store.db.execute('SELECT 1 FROM lead_queue WHERE chat=? AND failure IS NULL', (chat_id,)).fetchone()):
             raise ValueError('Wait for the Lead and its queued messages before resetting. /clear only clears the view.')
         cutoff = store.db.execute('SELECT COALESCE(MAX(id),0) FROM messages WHERE chat=?', (chat_id,)).fetchone()[0]
         store.db.execute('UPDATE chats SET display_after=?,updated=? WHERE id=?',

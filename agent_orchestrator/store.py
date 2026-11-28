@@ -90,7 +90,7 @@ class Store:
 
         columns = {
             "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'"},
-            "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'"},
+            "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",

@@ -126,7 +126,7 @@ class Workflow(unittest.TestCase):
             path.write_bytes(content)
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
                          ('busy', chat, 'older record', 'chat', 'running', time.time()))
-        self.assertIn('saved', commands.execute(self.store, chat, 'First prompt', images))
+        self.assertIn('saved', commands.execute(self.store, chat, '/plan First prompt', images))
         queued = self.store.one('SELECT * FROM lead_queue')
         self.assertEqual(queued['chat'], chat)
         for image in images:
@@ -135,7 +135,19 @@ class Workflow(unittest.TestCase):
         self.store = Store()
         self.assertEqual(self.store.one("SELECT attachments FROM runs WHERE id='busy'")['attachments'], '[]')
         self.store.write("UPDATE runs SET status='finished' WHERE id='busy'")
-        run = lead_chat.pump(self.store)[queued['id']]
+        self.assertEqual(lead_chat.pump(self.store), {})
+        failed = self.store.one('SELECT * FROM lead_queue')
+        self.assertIn('repository with a commit', failed['failure'])
+        for key in ('id', 'chat', 'prompt', 'kind', 'attachments'):
+            self.assertEqual(failed[key], queued[key])
+        retry = f"/retry {failed['id']}"
+        self.assertIn(retry, self.store.one('SELECT question FROM inbox WHERE chat=?', (chat,))['question'])
+        with self.assertRaisesRegex(ValueError, 'in this chat'):
+            commands.execute(self.store, self.lead['id'], retry)
+        subprocess.run(['git', 'init', str(folder)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(folder), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        'commit', '--allow-empty', '-m', 'Initial'], check=True, capture_output=True)
+        run = commands.execute(self.store, chat, retry).split()[-1]
         self.assertEqual(self.wait(run)['attachments'], queued['attachments'])
         trace = json.loads((self.root / 'trace.json').read_text())
         self.assertEqual(Path(trace['cwd']).resolve(), folder.resolve())
@@ -144,12 +156,14 @@ class Workflow(unittest.TestCase):
         self.assertTrue(trace['prompt'].endswith('Human request:\nFirst prompt'))
         self.assertIn('Image: two.gif', next(m['text'] for m in self.store.transcript(chat) if m['role'] == 'you'))
         images[1].write_bytes(data[1])
-        result = commands.execute(self.store, chat, 'Second prompt', images[1:])
+        decision = self.store.question(chat, 'Which screenshot?', category='decision')
+        result = commands.execute(self.store, chat, f'/answer {decision}', images[1:])
         self.assertEqual(self.wait(result.split()[-1])['status'], 'finished')
         trace = json.loads((self.root / 'trace.json').read_text())
         self.assertEqual(trace['argv'][trace['argv'].index('resume') + 1], 'thread-stub')
         self.assertEqual(trace['images'], [data[1].hex()])
-        self.assertTrue(trace['prompt'].endswith('Human request:\nSecond prompt'))
+        self.assertIn('Human request:\nUser response to decision: Which screenshot?', trace['prompt'])
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.rows('SELECT id FROM runs WHERE chat!=?', (chat,)), [])
         self.assertFalse(any('two.gif' in m['text'] for m in self.store.transcript(self.lead['id'])))
 

@@ -9,13 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 
-SIGNATURES = {
-    '.png': (b'\x89PNG\r\n\x1a\n',),
-    '.jpg': (b'\xff\xd8\xff',),
-    '.jpeg': (b'\xff\xd8\xff',),
-    '.gif': (b'GIF87a', b'GIF89a'),
-    '.webp': (b'RIFF',),
-}
+FORMATS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG', '.gif': 'GIF', '.webp': 'WEBP'}
 
 
 def drop_paths(text):
@@ -37,7 +31,7 @@ def drop_paths(text):
                 return []
             word = unquote(uri.path)
         path = Path(word)
-        if not path.is_absolute() or path.suffix.lower() not in SIGNATURES or '\0' in word:
+        if not path.is_absolute() or path.suffix.lower() not in FORMATS or '\0' in word:
             return []
         paths.append(path)
     return paths
@@ -46,6 +40,8 @@ def drop_paths(text):
 def stage(root, paths):
     if not paths:
         return []
+    from PIL import Image, ImageSequence
+
     folder = root / 'attachments'
     folder.mkdir(mode=0o700, exist_ok=True)
     batch = Path(tempfile.mkdtemp(dir=folder))
@@ -57,14 +53,21 @@ def stage(root, paths):
             with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
                 if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
                     raise ValueError(f'Expected a regular image file: {path.name}')
-                header = src.read(12)
                 suffix = path.suffix.lower()
-                if not header.startswith(SIGNATURES.get(suffix, ())) or (suffix == '.webp' and header[8:12] != b'WEBP'):
+                if suffix not in FORMATS:
                     raise ValueError(f'Unrecognized image format: {path.name}')
                 dest = batch / (str(index) + suffix)
                 with dest.open('xb') as out:
-                    out.write(header)
                     shutil.copyfileobj(src, out)
+                try:
+                    with Image.open(dest, formats=[FORMATS[suffix]]) as image:
+                        image.verify()
+                    # verify() checks container integrity; load() also checks pixel data.
+                    with Image.open(dest, formats=[FORMATS[suffix]]) as image:
+                        for frame in ImageSequence.Iterator(image):
+                            frame.load()
+                except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+                    raise ValueError(f'Invalid or incomplete image: {path.name}') from exc
                 refs.append({'name': path.name, 'path': str(dest.relative_to(root))})
     except Exception:
         shutil.rmtree(batch)

@@ -31,6 +31,7 @@ HELP = """Describe work in the lead chat, or use:
 /dismiss NUMBER            dismiss a stale informational inbox item
 /report                    ask the lead to assess ledger progress and blockers
 /usage                     tokens, estimated cost, runtime and inbox waiting
+/retry QUEUE_NUMBER        retry a failed message in this Lead chat
 /recover                   mark dead runners as interrupted
 /clear                     clear the Lead view; keep its context and history
 /reset                     start fresh Lead context when idle; keep history/tasks
@@ -52,6 +53,10 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
     cmd, _, tail = line.partition(" ")
     if images and cmd not in ("/plan", "/run", "/report", "/answer"):
         raise ValueError("Remove the images before running this command")
+    if cmd == "/retry":
+        if not tail.strip().isdigit():
+            raise ValueError("Usage: /retry QUEUE_NUMBER")
+        return lead_chat.retry(store, chat_id, int(tail))
     if cmd == "/help":
         return HELP
     if cmd in ('/clear', '/reset'):
@@ -147,7 +152,7 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
         return "Inbox item dismissed."
     if cmd == "/answer":
         number, _, answer = tail.partition(" ")
-        if not number.isdigit() or not answer.strip():
+        if not number.isdigit() or not (answer.strip() or images):
             raise ValueError("Usage: /answer NUMBER ANSWER")
         item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
         if store.chat(item["chat"])["project"] != chat["project"]:

@@ -245,6 +245,28 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.pending_images(), [missing])
             self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
 
+    async def test_truncated_image_preserves_draft(self):
+        from textual.events import Paste
+
+        image = Path(self.temp.name) / 'truncated.png'
+        image.write_bytes(b'\x89PNG\r\n\x1a\n')
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.engine.start') as start:
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('Inspect this screenshot')
+                composer.post_message(Paste(image.as_uri()))
+                await pilot.pause()
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                self.assertIn('Invalid or incomplete image: truncated.png', str(app.query_one('#notice').render()))
+                self.assertEqual(composer.text, 'Inspect this screenshot')
+                self.assertEqual(app.pending_images(), [image])
+                self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+                self.assertEqual(list((self.store.root / 'attachments').iterdir()), [])
+                start.assert_not_called()
+
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading
         from agent_orchestrator.textual_ui import read_state
