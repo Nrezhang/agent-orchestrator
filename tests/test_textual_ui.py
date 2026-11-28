@@ -9,7 +9,7 @@ from unittest.mock import patch
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
-from agent_orchestrator.textual_ui import OverseerApp, Composer
+from agent_orchestrator.textual_ui import AgentCard, OverseerApp, Composer
 
 
 async def wait_for_log_row(pilot, log, text):
