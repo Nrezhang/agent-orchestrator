@@ -82,13 +82,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
             return {'chats': []}
         chat = next((c for c in chats if c['id'] == selected), chats[0])
         lead = lead_for(chats, chat)
-        messages = {}
-        for id_ in {lead['id'], chat['id']}:
-            cutoff = next(c for c in chats if c['id'] == id_).get('display_after', 0)
-            revision = (db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0], cutoff)
-            if id_ not in revisions or revisions[id_] != revision:
-                messages[id_] = (revision, list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150', (id_, cutoff)))))
-        activity = rows("SELECT chat,text,ts FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE role='agent' GROUP BY chat)")
+        activity = rows("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE role='agent' GROUP BY chat)")
         # A resumed review belongs to its latest run, even when its chat is older.
         runs = {r['chat']: r for r in rows("""
             SELECT chat,status,started,ended FROM (
@@ -116,12 +110,25 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                 reviewer['verdict'] = review['verdict']
                 if preview and preview['ts'] > review['ts']:
                     # Later inbox replies stay in Activity. The card describes the recorded review.
-                    prior = rows("""SELECT text,ts FROM messages WHERE chat=? AND role='agent'
+                    prior = rows("""SELECT * FROM messages WHERE chat=? AND role='agent'
                                     AND ts BETWEEN ? AND ? ORDER BY id DESC LIMIT 1""",
                                  (chat_id, started, review['ts']))
                     previews[chat_id] = prior[0] if prior else {}
             if preview and preview['ts'] < started:
                 previews.pop(chat_id)
+        messages = {}
+        for id_, conversation in {lead['id']: lead, chat['id']: chat}.items():
+            cutoff = conversation.get('display_after', 0)
+            review_message = previews.get(id_) if conversation['role'] == 'reviewer' else None
+            review_id = review_message['id'] if review_message and review_message['id'] > cutoff else 0
+            latest = db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0]
+            revision = (latest, cutoff, review_id)
+            if revisions.get(id_) != revision:
+                recent = list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150',
+                                            (id_, cutoff))))
+                if recent and 0 < review_id < recent[0]['id']:
+                    recent.insert(0, review_message)
+                messages[id_] = (revision, recent)
         usage = rows('''SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
             SUM(cost) estimated_cost, COUNT(*) runs, COUNT(cost) priced_runs FROM runs''')[0]
@@ -585,9 +592,11 @@ class OverseerApp(App):
         following = log.is_vertical_scroll_end
         position = log.scroll_y
         log.clear()
-        log.write(Text('Recent conversation · up to 150 messages\n', style='dim'))
+        messages = self.messages.get(chat_id, [])
+        heading = 'Earlier review update and 150 recent messages' if len(messages) > 150 else 'Recent conversation · up to 150 messages'
+        log.write(Text(heading + '\n', style='dim'))
         hidden = False
-        for msg in self.messages.get(chat_id, []):
+        for msg in messages:
             role = msg['role']
             if role == 'tool' and not self.raw_output:
                 if not hidden:

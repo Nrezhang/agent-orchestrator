@@ -331,6 +331,25 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await pilot.click(card)
             await wait_for_log_row(pilot, app.query_one('#agent-log', RichLog), 'Review passed')
 
+    async def test_review_activity_keeps_older_verdict_until_display_cutoff(self):
+        self.store.message('qa', 'agent', '{"verdict":"fail","findings":["First finding","Second finding"]}')
+        verdict = self.store.transcript('qa')[-1]
+        self.store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                            VALUES('t-design','qa','fail','abc','fingerprint',?)""", (verdict['ts'],))
+        for index in range(150):
+            self.store.message('qa', 'tool', f'Tool update {index}')
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 60)) as pilot:
+            self.assertEqual(app.cards['qa'].last_content[-1], 'First finding')
+            await pilot.click(app.cards['qa'])
+            log = app.query_one('#agent-log', RichLog)
+            await wait_for_log_row(pilot, log, 'Second finding')
+            self.assertEqual(app.messages['qa'], self.store.transcript('qa', limit=151))
+            self.store.write("UPDATE chats SET display_after=? WHERE id='qa'", (verdict['id'],))
+            await app.refresh_state()
+            self.assertTrue(all('Second finding' not in line.text for line in log.lines))
+            self.assertEqual(len(app.messages['qa']), 150)
+
     def test_terminal_color_codes_are_removed_without_changing_words(self):
         from agent_orchestrator.tui import clean
         self.assertEqual(clean('\x1b[38;5;248mProgress\x1b[0m\nNext'), 'Progress\nNext')
