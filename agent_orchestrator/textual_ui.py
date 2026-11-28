@@ -170,6 +170,14 @@ class Composer(TextArea):
         else:
             await super()._on_key(event)
 
+    def undo(self):
+        if not self.read_only:
+            super().undo()
+
+    def redo(self):
+        if not self.read_only:
+            super().redo()
+
     def action_send(self):
         self.app.send_message()
 

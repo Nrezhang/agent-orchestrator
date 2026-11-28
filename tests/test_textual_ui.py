@@ -323,7 +323,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             composer.load_text('Destination draft')
             project.value = 'p-demo'
             await pilot.pause()
-            composer.load_text('Source draft')
+            composer.load_text('Source ')
+            await pilot.press('ctrl+l', 'end', *'draft', 'shift+enter', 'ctrl+z')
+            self.assertEqual(composer.text, 'Source draft')
             with patch('agent_orchestrator.textual_ui.background') as send:
                 with patch('agent_orchestrator.textual_ui.read_state', side_effect=delayed_read):
                     project.value = 'other'
@@ -331,7 +333,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await asyncio.to_thread(reading.wait, 3))
                         self.assertEqual(composer.text, 'Source draft')
                         project.focus()
-                        await pilot.press('ctrl+l', 'x', 'shift+enter')
+                        await pilot.press('ctrl+l', 'ctrl+z')
+                        self.assertEqual(composer.text, 'Source draft')
+                        await pilot.press('ctrl+y')
+                        self.assertEqual(composer.text, 'Source draft')
+                        await pilot.press('x', 'shift+enter')
                         self.assertIs(app.focused, composer)
                         composer.post_message(Paste('pasted during switch'))
                         await pilot.pause()
