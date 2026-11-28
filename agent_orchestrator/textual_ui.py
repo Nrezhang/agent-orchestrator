@@ -585,7 +585,7 @@ class OverseerApp(App):
         self.query_one('#composer').focus()
         self.layout_size = self.size
         self.set_class(self.size.width < 100, 'narrow')
-        await self.refresh_state()
+        await self.refresh_state(navigation=True)
         self.set_interval(.5, self.refresh_state)
 
     def on_resize(self):
@@ -802,7 +802,7 @@ class OverseerApp(App):
                 self.query_one('#decision-select', Select).value = item['id']
                 self.select_decision(item['id'])
                 self.action_compose()
-        await self.refresh_state()
+        await self.refresh_state(navigation=True)
 
     async def update_cards(self):
         chats = self.state['chats']
@@ -900,7 +900,7 @@ class OverseerApp(App):
     async def toggle_review_history(self, event):
         parent = event.button.worker_id
         self.expanded_reviews.symmetric_difference_update({parent})
-        await self.refresh_state()
+        await self.refresh_state(navigation=True)
 
     def update_log(self, widget_id, chat_id, name):
         if widget_id == 'agent-log' and self.query_one('#team-tabs', TabbedContent).active != 'activity':
@@ -1042,7 +1042,7 @@ class OverseerApp(App):
                 composer.load_text(restored)
                 self.query_one('#activity-notice', Static).update(clean(str(exc)))
         else:
-            await self.refresh_state()
+            await self.refresh_state(navigation=True)
 
     def send_message(self, *, retry=False):
         composer = self.query_one('#composer', Composer)
@@ -1105,7 +1105,7 @@ class OverseerApp(App):
                 self.failed_messages[draft_key].pop(0)
             if target == self.lead_id and self.query('#notice'):
                 self.query_one('#notice', Static).update('')
-                await self.refresh_state()
+                await self.refresh_state(navigation=True)
         finally:
             self.sending = False
             for button in self.query('#send'):

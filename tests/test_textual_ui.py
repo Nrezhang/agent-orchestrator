@@ -40,6 +40,22 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
+    async def test_delivery_waits_for_a_fresh_snapshot_when_polling_is_active(self):
+        import threading
+        sent = threading.Event()
+        app = OverseerApp(self.store, 'lead')
+        def deliver(*args):
+            sent.set()
+            return 'Sent'
+        with patch('agent_orchestrator.textual_ui.background', side_effect=deliver):
+            async with app.run_test(size=(140, 60)) as pilot:
+                async with app.refresh_lock:
+                    pending = asyncio.create_task(app.deliver_activity('frontend', 'Direction'))
+                    self.assertTrue(await asyncio.to_thread(sent.wait, 3))
+                    await pilot.pause()
+                    self.assertFalse(pending.done())
+                await pending
+
     async def test_activity_send_targets_agent_and_preserves_navigation_drafts(self):
         app = OverseerApp(self.store, 'lead')
         with patch('agent_orchestrator.textual_ui.background') as send:
