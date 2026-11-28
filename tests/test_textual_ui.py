@@ -287,7 +287,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     await pilot.click(app.cards['frontend'])
                     await pilot.pause()
                 log = app.query_one(selector, RichLog)
-                row = next(i for i, line in enumerate(log.lines) if line.text.startswith('COPY this'))
+                async def copy_row():
+                    while True:
+                        for i, line in enumerate(log.lines):
+                            if line.text.startswith('COPY this'):
+                                return i
+                        await pilot.pause()
+
+                row = await asyncio.wait_for(copy_row(), timeout=3)
                 log.scroll_to(y=row, animate=False)
                 await pilot.pause()
                 y = row - int(log.scroll_y) + log.styles.padding.top
