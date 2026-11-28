@@ -899,6 +899,42 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertIn('review-4', app.cards)
         self.assertEqual(self.store.rows('SELECT * FROM reviews'), evidence)
 
+    async def test_activity_heading_tracks_selected_review_in_collapsed_history(self):
+        write = self.store.write
+        start = self.store.chat('qa')['created'] + 1
+        write("UPDATE chats SET status='finished',skill='find-bugs' WHERE id='qa'")
+        write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,created,updated)
+                 SELECT 'new-review',project,parent,'New reviewer',role,skill,skill_path,cwd,?,?
+                 FROM chats WHERE id='qa'""", (start + 1, start + 1))
+        write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                 VALUES('new-run','new-review','','review:t-design','running',?)""", (start + 1,))
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 60)) as pilot:
+            self.assertNotIn('qa', app.cards)
+            heading = app.query_one('#agent-name')
+            self.assertEqual(heading.render().plain,
+                             'Review keyboard access · Skill: find-bugs\nTurn finished\n'
+                             'The agent has ended its current turn.')
+            await pilot.click('#--content-tab-activity')
+            await wait_for_log_row(pilot, app.query_one('#agent-log', RichLog), 'Reviewing the design')
+            write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                     VALUES('old-run','qa','','review:t-design','running',?)""", (start,))
+            await app.refresh_state()
+            self.assertIn('qa', app.cards)
+            self.assertIn('Working', heading.render().plain)
+            write("UPDATE runs SET status='finished',ended=? WHERE id='old-run'", (start + 2,))
+            write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                     VALUES('t-design','qa','fail','abc','fingerprint',?)""", (start + 2,))
+            evidence = self.store.rows('SELECT * FROM reviews')
+            await app.refresh_state()
+            self.assertNotIn('qa', app.cards)
+            self.assertEqual(app.selected, 'qa')
+            self.assertEqual(heading.render().plain,
+                             'Review keyboard access · Skill: find-bugs\nChanges needed')
+            self.assertEqual(app.cards['new-review'].last_content[1], 'Working')
+            self.assertIn('1 earlier review', str(app.history['design'].label))
+        self.assertEqual(self.store.rows('SELECT * FROM reviews'), evidence)
+
     async def test_followup_chat_cannot_replace_recorded_review(self):
         write = self.store.write
         start = self.store.chat('qa')['created'] + 1

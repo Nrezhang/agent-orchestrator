@@ -666,10 +666,10 @@ class OverseerApp(App):
                 target = self.cards.get(focused.chat_id) or self.history.get(parent)
                 if target:
                     target.focus()
-        for chat in rows:
-            if 'earlier' in chat:
+        for chat in chats:
+            card = self.cards.get(chat['id'])
+            if card is None and chat['id'] != self.selected:
                 continue
-            card = self.cards[chat['id']]
             status = display_status(chat, task_for(self.state['tasks'], chat))
             activity = self.state['activity'].get(chat['id'], '')
             name = chat['name']
@@ -695,7 +695,7 @@ class OverseerApp(App):
             skill = skill_label(chat)
             content = (name, readable_status(status), relation, summary, skill)
             style = STATUS_STYLES.get(status, 'default')
-            if card.last_content != content:
+            if card is not None and card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
                 body.append(content[1] + '\n', style=style)
@@ -705,14 +705,15 @@ class OverseerApp(App):
                 body.append(content[3])
                 card.update(body)
                 card.last_content = content
-            card.set_class(chat['id'] == self.selected, 'selected')
+            if card is not None:
+                card.set_class(chat['id'] == self.selected, 'selected')
+                card.border_title = 'Selected · Enter to open' if chat['id'] == self.selected else ''
             if chat['id'] == self.selected:
                 heading = Text(f"{chat['name']} · {skill}\n")
                 heading.append(content[1], style=style)
                 if status == 'finished':
                     heading.append('\nThe agent has ended its current turn.')
                 self.query_one('#agent-name', Static).update(heading)
-            card.border_title = 'Selected · Enter to open' if chat['id'] == self.selected else ''
 
     @on(Button.Pressed, 'ReviewHistory')
     async def toggle_review_history(self, event):
