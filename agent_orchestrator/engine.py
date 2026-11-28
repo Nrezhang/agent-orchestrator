@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from .attachments import transcript
 from . import skills
 from .store import Store, dumps, uid
 
@@ -135,12 +136,14 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+class QueuedLaunchError(OSError):
+    """The failed launch and its retry action are already recorded."""
+
+
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=()) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
-    if not prompt.strip():
-        raise ValueError("A message is required")
     if chat["role"] == "lead" and not has_commit(chat["cwd"]):
         if kind == "plan":
             raise ValueError("Feature planning requires a Git repository with a commit; send a plain message to inspect or create a project first.")
@@ -151,10 +154,17 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
             if queued_id is not None:
-                consumed = store.db.execute("DELETE FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
-                                            (queued_id, chat_id, prompt, requested_kind)).rowcount
-                if not consumed:
+                queued = store.db.execute("SELECT * FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=? AND failure IS NULL",
+                                          (queued_id, chat_id, prompt, requested_kind)).fetchone()
+                if queued is None:
                     raise ValueError("Queued message already consumed")
+                from .lead_chat import claim_decision
+                question_id = queued["question_id"]
+                claim_decision(store, queued["decision_id"], chat_id, queued_id, question_id)
+                attachments = json.loads(queued["attachments"])
+                store.db.execute("DELETE FROM lead_queue WHERE id=?", (queued_id,))
+            if not prompt.strip() and not attachments:
+                raise ValueError("A message is required")
             if chat["role"] in ("worker", "reviewer"):
                 worker = chat_id if chat["role"] == "worker" else chat["parent"]
                 busy = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
@@ -169,8 +179,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
                     raise ValueError("Question mediation is already being handled")
-            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
-                             (run, chat_id, prompt, kind, "running", now))
+            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments,pending_submission) VALUES(?,?,?,?,?,?,?,?)",
+                             (run, chat_id, prompt, kind, "running", now, dumps(attachments),
+                              dumps(dict(queued)) if queued_id is not None else None))
             if question_id:
                 claimed = store.db.execute("UPDATE lead_questions SET response_run=?,status=CASE WHEN status='awaiting_user' THEN 'answering' ELSE status END WHERE id=? AND worker=? AND status IN ('routing','answering','awaiting_user') AND response_run IS NULL", (run, question_id, chat_id)).rowcount
                 if not claimed:
@@ -184,26 +195,32 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     except sqlite3.IntegrityError as exc:
         raise ValueError("This chat already has a running turn") from exc
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
-                  "Considering a worker question…" if kind.startswith("mediate:") else prompt)
+                  "Considering a worker question…" if kind.startswith("mediate:") else transcript(prompt, attachments))
     logs = store.root / "logs"
-    logs.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["AGENT_ORCHESTRATOR_HOME"] = str(store.root.resolve())
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     try:
+        logs.mkdir(exist_ok=True)
         with (logs / f"{run}.log").open("w") as log:
             proc = subprocess.Popen([sys.executable, "-m", "agent_orchestrator", "_run", run],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     start_new_session=True, env=env)
-        store.write("UPDATE runs SET pid=? WHERE id=?", (proc.pid, run))
-        threading.Thread(target=proc.wait, daemon=True).start()
-    except OSError:
-        store.write("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
-        store.write("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
-        store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+    except OSError as exc:
+        with store.db:
+            store.db.execute("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
+            store.db.execute("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
+            store.db.execute("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+            if queued_id is not None:
+                from .lead_chat import restore_submission
+                restore_submission(store, run, exc)
         if question_id:
             recover_questions(store)
+        if queued_id is not None:
+            raise QueuedLaunchError(str(exc)) from exc
         raise
+    store.write("UPDATE runs SET pid=? WHERE id=?", (proc.pid, run))
+    threading.Thread(target=proc.wait, daemon=True).start()
     return run
 
 
@@ -370,7 +387,7 @@ def model_policy(root: Path, role: str) -> dict:
     return {"reasoning_effort": roles[role], **config.get(role, {})}
 
 
-def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None) -> list[str]:
+def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None, images=()) -> list[str]:
     sandbox = "workspace-write" if chat["role"] == "worker" else "read-only"
     argv = ["codex", "-c", f'sandbox_mode="{sandbox}"', "-c", 'approval_policy="never"', "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"]
     for key, value in (policy or {}).items():
@@ -378,6 +395,8 @@ def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None) 
     argv += ["exec"]
     if chat["thread"]:
         argv += ["resume", chat["thread"]]
+    for image in images:
+        argv += ["--image", str(image)]
     return argv + (["--skip-git-repo-check"] if workspace else []) + ["--json", "-"]
 
 
@@ -392,9 +411,12 @@ def event_text(item: dict) -> str:
 
 def run(store: Store, run_id: str) -> None:
     """Detached runner survives a closed console and persists every visible event."""
+    with store.db:
+        if not store.db.execute("UPDATE runs SET pid=? WHERE id=? AND status='running'", (os.getpid(), run_id)).rowcount:
+            return
     job = store.one("SELECT * FROM runs WHERE id=?", (run_id,))
     chat = store.chat(job["chat"])
-    from . import lead_actions, planning
+    from . import lead_actions, lead_chat, planning
     worker_done, failed_review = None, None
     code, completed, final, proc = 1, False, "", None
     review_before = fingerprint(chat["cwd"]) if job["kind"].startswith("review:") else None
@@ -442,11 +464,12 @@ def run(store: Store, run_id: str) -> None:
         store.message(chat["id"], "desk", f"Model: {policy.get('model', 'Codex configured default')} | Reasoning: {policy['reasoning_effort']}")
         env = os.environ.copy()
         env["CODEX_HOME"] = str(Path(env.get("CODEX_HOME") or Path.home() / ".codex"))
+        images = [store.root / ref["path"] for ref in json.loads(job["attachments"])]
         for round_number in range(MAX_LEAD_ROUNDS):
             completed, final = False, ""
             chat = store.chat(chat["id"])
             with (store.root / "logs" / f"{run_id}.stderr").open("a") as stderr:
-                proc = subprocess.Popen(codex_argv(chat, job["kind"] == "workspace", policy), cwd=chat["cwd"], stdin=subprocess.PIPE,
+                proc = subprocess.Popen(codex_argv(chat, job["kind"] == "workspace", policy, images if round_number == 0 else ()), cwd=chat["cwd"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=stderr, text=True, env=env, start_new_session=True)
                 proc.stdin.write(prompt)
                 proc.stdin.close()
@@ -458,6 +481,17 @@ def run(store: Store, run_id: str) -> None:
                     if not isinstance(event, dict):
                         continue
                     kind = event.get("type")
+                    if job['pending_submission'] and kind in ('turn.started', 'item.started', 'item.completed', 'turn.completed', 'turn.failed'):
+                        submission = json.loads(job['pending_submission'])
+                        with store.db:
+                            if not store.db.execute("""UPDATE runs SET pending_submission=NULL WHERE id=?
+                                    AND status='running' AND pending_submission IS NOT NULL""", (run_id,)).rowcount:
+                                return
+                            lead_chat.close_decision(store, submission)
+                            if submission.get('question_id'):
+                                store.db.execute("UPDATE lead_questions SET status='answered' WHERE id=? AND response_run=?",
+                                                 (submission['question_id'], run_id))
+                        job['pending_submission'] = None
                     if kind == "thread.started":
                         store.write("UPDATE chats SET thread=? WHERE id=?", (event.get("thread_id"), chat["id"]))
                     elif kind == "item.started":
@@ -566,11 +600,14 @@ def run(store: Store, run_id: str) -> None:
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (job["kind"].split(":", 1)[1],))
             if item["status"] == "routing":
                 escalate_question(store, item, f"Lead could not resolve this question: {exc}\n{item['question']}")
-        else:
-            store.question(chat["id"], f"Run failed: {exc}")
-        store.write("UPDATE runs SET status='failed',ended=?,exit_code=? WHERE id=?", (time.time(), code, run_id))
-        store.write("UPDATE chats SET status='failed',updated=? WHERE id=?", (time.time(), chat["id"]))
-        store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat["id"],))
+        with store.db:
+            store.db.execute("UPDATE runs SET status='failed',ended=?,exit_code=? WHERE id=?", (time.time(), code, run_id))
+            store.db.execute("UPDATE chats SET status='failed',updated=? WHERE id=?", (time.time(), chat["id"]))
+            store.db.execute("UPDATE tasks SET status='blocked' WHERE chat=?", (chat["id"],))
+            restored = lead_chat.restore_submission(store, run_id, exc)
+            if not restored and not job["kind"].startswith("mediate:"):
+                store.db.execute('INSERT INTO inbox(chat,question,created) VALUES(?,?,?)',
+                                 (chat["id"], f"Run failed: {exc}", time.time()))
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -582,7 +619,10 @@ def run(store: Store, run_id: str) -> None:
         if proc is not None:
             for stream in (proc.stdin, proc.stdout):
                 if stream is not None and not stream.closed:
-                    stream.close()
+                    try:
+                        stream.close()
+                    except BrokenPipeError:
+                        pass
         try:
             if worker_done:
                 lead_actions.after_worker(store, worker_done)
@@ -641,6 +681,7 @@ def estimate_cost(store: Store, counts: list[int], model: str | None = None) -> 
 
 def recover(store: Store) -> int:
     """Mark interrupted runners without signalling possibly recycled process IDs."""
+    from . import lead_chat
     count = 0
     for run_ in store.rows("SELECT * FROM runs WHERE status='running'"):
         if not run_["pid"] and time.time() - run_["started"] < 30:
@@ -653,18 +694,21 @@ def recover(store: Store) -> int:
             pass
         except PermissionError:
             continue
-        store.write("UPDATE runs SET status='interrupted',ended=? WHERE id=?", (time.time(), run_["id"]))
-        store.write("UPDATE chats SET status='interrupted' WHERE id=?", (run_["chat"],))
-        store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (run_["chat"],))
+        with store.db:
+            if not store.db.execute("UPDATE runs SET status='interrupted',ended=? WHERE id=? AND status='running'",
+                                    (time.time(), run_["id"])).rowcount:
+                continue
+            store.db.execute("UPDATE chats SET status='interrupted' WHERE id=?", (run_["chat"],))
+            store.db.execute("UPDATE tasks SET status='blocked' WHERE chat=?", (run_["chat"],))
+            restored = lead_chat.restore_submission(store, run_["id"], 'Runner interrupted before Codex confirmed receipt; check the original chat before retrying')
         if run_["kind"].startswith("mediate:"):
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (run_["kind"].split(":", 1)[1],))
             if item["status"] == "routing" and not item["response_run"]:
                 escalate_question(store, item, "Lead was interrupted while considering: " + item["question"])
-        else:
+        elif not restored:
             store.question(run_["chat"], "Runner was interrupted. Inspect the worker tree and resume this chat.")
         count += 1
     recover_questions(store)
-    from . import lead_chat
     lead_chat.pump(store)
     return count
 
@@ -754,13 +798,11 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
         raise ValueError("Lead must return an answer or a user decision question")
 
 
-def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
+def answer_worker_decision(store: Store, question_id: str, answer: str, attachments=()) -> str:
     item = store.one("SELECT * FROM lead_questions WHERE id=? AND status='awaiting_user'", (question_id,))
     decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
-    resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
-    store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
-    store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["inbox_id"]))
-    store.message(item["lead"], "you", answer)
+    resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer, attachments=attachments)
+    store.message(item["lead"], "you", transcript(answer, attachments))
     return "Decision sent to the worker."
 
 
@@ -770,25 +812,31 @@ def queue_question(store: Store, chat: dict, question: str) -> None:
                 (uid("q-"), chat["id"], lead["id"], question[:4000], time.time()))
 
 
-def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer: str | None = None) -> str:
+def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer: str | None = None, attachments=()) -> str:
     source = store.chat(item["worker"])
     kind = "chat"
     if source["role"] == "reviewer":
         task = store.one("SELECT id FROM tasks WHERE chat=?", (source["parent"],))
         kind = "review:" + task["id"]
-    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
+    if decision_answer is not None:
+        from . import lead_chat
+        queued = lead_chat.enqueue(store, source['id'], prompt, kind, attachments, item['inbox_id'], decision_answer, item['id'], item['lead'])
+        return lead_chat.deliver(store, queued)
+    return start(store, source["id"], prompt, kind, question_id=item["id"], attachments=attachments)
 
 
 def recover_questions(store: Store) -> None:
     for item in store.rows("SELECT * FROM lead_questions WHERE status IN ('routing','answering')"):
         if item["response_run"]:
-            response = store.one("SELECT status FROM runs WHERE id=?", (item["response_run"],))
+            response = store.one("SELECT status,pending_submission FROM runs WHERE id=?", (item["response_run"],))
+            if response["pending_submission"]:
+                continue
             if response["status"] in ("running", "finished"):
                 store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (item["id"],))
                 if item["inbox_id"]:
                     store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["inbox_id"]))
             elif item["status"] == "answering":
-                store.write("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id=?", (item["id"],))
+                store.write("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id=? AND response_run=? AND status='answering'", (item["id"], item["response_run"]))
             else:
                 escalate_question(store, item, "The agent reply was interrupted. Please resolve: " + item["question"])
         elif item["status"] == "answering":
