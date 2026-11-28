@@ -446,11 +446,15 @@ class OverseerApp(App):
         item = next((q for q in self.activity_signature[1] if q['id'] == number), None)
         if self.activity_key != key:
             if self.activity_key:
-                self.drafts[self.activity_key] = editor.text
+                if editor.text == self.activity_initial_text:
+                    self.drafts.pop(self.activity_key, None)
+                else:
+                    self.drafts[self.activity_key] = editor.text
             self.activity_key = key
             original = (item.get('answer') or '') if item and action == 'answer' else ''
             if action == 'retry' and item and item['options']:
                 original = item['options'][0]['value']
+            self.activity_initial_text = original
             editor.load_text(self.drafts.get(key, original))
         detail = self.query_one('#agent-detail', Static)
         detail.update(clean(item['detail']) if item else 'This item has been resolved.' if number else '')
@@ -510,6 +514,7 @@ class OverseerApp(App):
             result = await asyncio.to_thread(background, self.root, chat, original, (project, number, action))
             self.activity_status[key] = 'Message saved.' if result.startswith('Message saved.') else result
             if key == self.activity_key and editor.text == original:
+                self.activity_initial_text = ''
                 editor.load_text('')
             if self.drafts.get(key) == original:
                 self.drafts.pop(key)

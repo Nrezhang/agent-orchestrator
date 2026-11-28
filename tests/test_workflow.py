@@ -617,6 +617,33 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=launch):
         with self.assertRaises(ValueError):
             act('review')
 
+    def test_activity_rechecks_verification_notice_before_launch(self):
+        from agent_orchestrator import features, lead_actions
+        marker = self.root / 'unexpected-check'
+        features.configure_check(self.store, self.project['id'], [sys.executable, '-c',
+                                 f"from pathlib import Path; Path({str(marker)!r}).touch()"])
+        for action in ('check', 'review'):
+            with self.subTest(action=action):
+                task, worker = self.worker()
+                self.wait(engine.review(self.store, task, 'verification-before-completion'))
+                item = self.store.one("SELECT id FROM inbox WHERE chat=? AND closed IS NULL", (worker,))['id']
+                execute = lead_actions.execute
+
+                def certify_before_launch(*args, **kwargs):
+                    other = Store(self.store.root)
+                    try:
+                        self.assertEqual(engine.verify(other, task, ['git', 'status', '--short']), 0)
+                        self.assertEqual(other.task(task)['status'], 'verified')
+                    finally:
+                        other.close()
+                    return execute(*args, **kwargs)
+
+                with patch.object(lead_actions, 'execute', side_effect=certify_before_launch), self.assertRaises(ValueError):
+                    commands.activity(self.store, self.project['id'], worker, item, action, '')
+                self.assertFalse(marker.exists())
+                self.assertEqual(len(self.store.rows("SELECT id FROM runs WHERE kind=?", ('review:' + task,))), 1)
+                self.assertEqual(len(self.store.rows("SELECT id FROM checks WHERE task=?", (task,))), 1)
+
     def test_review_supersedes_automatic_review_notice(self):
         task, worker = self.worker()
         notice = self.store.question(worker, 'Automatic review could not start: fixture')
@@ -678,6 +705,9 @@ with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=launch):
         self.assertIsNotNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (current,))['closed'])
         job = self.store.one("SELECT id FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1", (worker,))
         self.assertEqual(self.wait(job['id'])['status'], 'finished')
+        from agent_orchestrator.inbox import activity_actions, pending_item
+        self.assertEqual(self.store.task(task)['status'], 'needs_review')
+        self.assertEqual(activity_actions(pending_item(self.store, self.project['id'], stale)), ['dismiss'])
         for number in (current, stale):
             with self.assertRaises(ValueError):
                 repair(number)

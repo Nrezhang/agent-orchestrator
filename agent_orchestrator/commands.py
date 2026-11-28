@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import engine, skills, lead_actions, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import PENDING_INBOX, activity_actions, choices, present
+from .inbox import activity_actions, choices, pending_item
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -199,14 +199,11 @@ def activity(store, project, chat_id, item_id, action, text):
                      (project, chat_id))
     if item_id is None and action == 'direction':
         return lead_chat.submit(store, chat_id, text)
-    item = store.one(PENDING_INBOX + " AND i.id=? AND i.chat IN (SELECT id FROM chats WHERE project=?)",
-                     (item_id, project))
-    questions = store.rows("SELECT * FROM lead_questions WHERE inbox_id=?", (item_id,))
-    entry = present([item], store.chats(project), store.tasks(project), questions)[0]
+    entry = pending_item(store, project, item_id)
     if entry['recipient'] != chat_id or action not in activity_actions(entry):
         raise ValueError('This action is no longer available for the selected agent')
     if action == 'answer':
-        return answer_item(store, item, text)
+        return answer_item(store, entry, text)
     if action == 'dismiss':
         return execute(store, chat_id, f'/dismiss {item_id}')
     if action == 'retry':
@@ -215,10 +212,7 @@ def activity(store, project, chat_id, item_id, action, text):
     operation = {'action': action, 'task': entry['task']}
     if action == 'repair':
         operation['instructions'] = text.strip() or entry['detail']
-        return lead_actions.execute(store, lead, operation, repair_item=item_id)
-    if action == 'review' and entry.get('review_worker'):
-        return lead_actions.execute(store, lead, operation, review_item=item_id)
-    result = lead_actions.execute(store, lead, operation)
+    result = lead_actions.execute(store, lead, operation, item_id=item_id)
     if action == 'check':
         engine.pump(store)
     return result

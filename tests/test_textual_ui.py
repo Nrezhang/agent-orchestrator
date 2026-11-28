@@ -184,6 +184,36 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertNotIn('Should archived projects', ''.join(line.text for line in app.query_one('#questions').lines))
 
+    async def test_queued_answer_reopens_with_saved_text_in_live_activity(self):
+        from agent_orchestrator import lead_chat
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        async with app.run_test(size=(120, 45)) as pilot:
+            app.cards['frontend'].focus()
+            await pilot.press('enter')
+            selector = app.query_one('#agent-action', Select)
+            editor = app.query_one('#agent-composer', Composer)
+            selector.value = ('answer', number)
+            await pilot.pause()
+            editor.load_text('Only active projects')
+            editor.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(selector.value, ('direction', None))
+            self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+            with patch('agent_orchestrator.engine.skills.resolve', side_effect=ValueError('missing skill')):
+                lead_chat.pump(self.store)
+            await app.refresh_state()
+            selector.value = ('answer', number)
+            await pilot.pause()
+            self.assertEqual(editor.text, 'Only active projects')
+            editor.load_text('Edited after failure')
+            selector.value = ('direction', None)
+            await pilot.pause()
+            selector.value = ('answer', number)
+            await pilot.pause()
+            self.assertEqual(editor.text, 'Edited after failure')
+
     async def test_resolved_answer_keeps_draft_until_user_chooses_an_action(self):
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
         app = OverseerApp(self.store, 'frontend')

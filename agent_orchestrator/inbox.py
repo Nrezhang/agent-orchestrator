@@ -9,8 +9,12 @@ REVIEW_NOTICES = """SELECT i.id, i.created, CASE WHEN c.role='reviewer' THEN c.p
      (i.question LIKE 'Run failed:%' OR i.question LIKE 'Runner was interrupted.%' OR i.question LIKE 'Could not dispatch%')))"""
 
 PENDING_INBOX = f"""SELECT i.*, n.worker AS review_worker, EXISTS
-    (SELECT 1 FROM reviews r JOIN tasks t ON t.id=r.task WHERE t.chat=n.worker AND r.ts>=n.created) AS reviewed_since
-    FROM inbox i LEFT JOIN ({REVIEW_NOTICES}) n ON n.id=i.id WHERE i.closed IS NULL"""
+    (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>=n.created) AS reviewed_since,
+    (EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='finished' AND r.started>i.created)
+       OR EXISTS (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>i.created)) AS repair_superseded
+    FROM inbox i JOIN chats c ON c.id=i.chat
+    LEFT JOIN tasks t ON t.chat=CASE WHEN c.role='reviewer' THEN c.parent ELSE c.id END
+    LEFT JOIN ({REVIEW_NOTICES}) n ON n.id=i.id WHERE i.closed IS NULL"""
 
 
 def choices(item):
@@ -65,7 +69,7 @@ def present(items, chats, tasks, questions):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, recipient=recipient, source_role=source.get('role'), kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
-                           action=action, command=command, task=task.get('id'), task_status=task.get('status'), options=choices(item)))
+                           action=action, command=command, task=task.get('id'), task_worker=task.get('chat'), task_status=task.get('status'), options=choices(item)))
     return result
 
 
@@ -73,13 +77,25 @@ def activity_actions(item):
     if item['kind'] == 'decision':
         return ['answer']
     if item['kind'] == 'verification':
-        return ['check', 'review'] if item['task'] else []
+        return ['check', 'review'] if item['task'] and item['task_status'] != 'verified' else []
     if item.get('category') == 'delivery':
         return ['retry', 'dismiss']
     if item.get('review_worker'):
         if item['task_status'] == 'needs_review' and not item.get('reviewed_since'):
             return ['review', 'dismiss']
         return ['dismiss']
-    if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error'):
+    if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error') and not item.get('repair_superseded'):
         return ['repair', 'dismiss']
     return ['dismiss']
+
+
+def pending_item(store, project, item_id):
+    item = store.one(PENDING_INBOX + " AND i.id=? AND c.project=?", (item_id, project))
+    questions = store.rows("SELECT * FROM lead_questions WHERE inbox_id=?", (item_id,))
+    return present([item], store.chats(project), store.tasks(project), questions)[0]
+
+
+def require_task_action(store, worker, item_id, action):
+    item = pending_item(store, store.chat(worker)['project'], item_id)
+    if item['task_worker'] != worker or action not in activity_actions(item):
+        raise ValueError('This action is no longer pending for the worker')

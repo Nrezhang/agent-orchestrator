@@ -31,7 +31,7 @@ def _question(store, lead, operation, candidates, noun):
     return f"Choose the {noun} for this request (decision {number})."
 
 
-def execute(store, lead: dict, operation: dict, *, repair_item=None, review_item=None) -> str:
+def execute(store, lead: dict, operation: dict, *, item_id=None) -> str:
     from . import engine, features
 
     if lead.get('role') != 'lead':
@@ -90,17 +90,17 @@ def execute(store, lead: dict, operation: dict, *, repair_item=None, review_item
     if not task.get('chat'):
         raise ValueError('Dispatch the task before requesting checks, repairs or review')
     if action == 'repair':
-        return _repair(store, task, operation.get('instructions', 'Address the latest check and review findings.'), automatic=False, repair_item=repair_item)
+        return _repair(store, task, operation.get('instructions', 'Address the latest check and review findings.'), automatic=False, repair_item=item_id)
     if action == 'check':
-        code = engine.operator_verify(store, task['id'], features.check_command(store, lead['project']))
+        code = engine.operator_verify(store, task['id'], features.check_command(store, lead['project']), check_item=item_id)
         return f"Check for {task['title']} {'passed' if code == 0 else f'failed (exit {code})'}."
     assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task['id'],))
     integration = _integration_feature(store, task['id'])
     skill = integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
-    if review_item is None:
+    if item_id is None:
         engine.review(store, task['id'], skill)
     else:
-        engine.review(store, task['id'], skill, review_item=review_item)
+        engine.review(store, task['id'], skill, review_item=item_id)
     return f"Independent review started for {task['title']}."
 
 
