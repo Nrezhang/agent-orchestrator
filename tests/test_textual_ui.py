@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
-from agent_orchestrator.textual_ui import OverseerApp, Composer
+from agent_orchestrator.textual_ui import AgentCard, OverseerApp, Composer
 
 
 async def wait_for_log_row(pilot, log, text):
@@ -34,6 +35,85 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.store.close()
         self.temp.cleanup()
+
+    async def test_status_labels_and_colors_follow_the_ledger_and_selection(self):
+        from textual.style import Style
+
+        self.store.write("UPDATE chats SET status='finished' WHERE id='qa'")
+        with patch.dict(os.environ):
+            os.environ.pop('NO_COLOR', None)
+            app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 50)) as pilot:
+            async def check(chat, label, color):
+                card = app.cards[chat]
+                expected = Style.from_rich_style(app.console.get_style(color), app.ansi_theme)
+
+                def check_label(widget):
+                    rendered = widget.render()
+                    offset = rendered.plain.index(label)
+                    self.assertEqual(rendered.get_style_at_offset(offset), expected)
+                check_label(card)
+                await app.open_agent(AgentCard.Open(chat))
+                await pilot.pause()
+                heading = app.query_one('#agent-name')
+                check_label(heading)
+                self.assertEqual('The agent has ended its current turn.' in heading.render().plain,
+                                 label == 'Turn finished')
+                app.action_all_agents()
+                self.assertTrue(card.has_class('selected'))
+                await pilot.pause()
+                card.focus()
+                await pilot.pause()
+                self.assertIs(app.focused, card)
+                # The status occupies the second content line of the selected card.
+                x, y = card.content_region.offset
+                cells = app.screen._compositor.render_strips()[y + 1].crop(x, x + len(label))
+                self.assertEqual(cells.text, label)
+                for segment in cells:
+                    self.assertEqual(segment.style.color.get_truecolor(app.ansi_theme),
+                                     expected.rich_style.color.get_truecolor(app.ansi_theme))
+                    self.assertNotEqual(segment.style.color, segment.style.bgcolor)
+                    self.assertFalse(segment.style.conceal)
+
+            await check('lead', 'Ready', 'default')
+            await check('frontend', 'Working', 'bright_blue')
+            await check('design', 'Awaiting review', 'orange1')
+            await check('qa', 'Turn finished', 'green')
+            self.store.write("INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts) "
+                             "VALUES('t-design','qa','fail','rev','snapshot',1)")
+            await app.refresh_state()
+            await check('qa', 'Changes needed', 'red')
+            self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+            await app.refresh_state()
+            await check('design', 'Verified (recorded)', 'light_sea_green')
+
+    async def test_status_labels_remain_visible_without_color(self):
+        self.store.write("UPDATE chats SET status='finished' WHERE id='qa'")
+        with patch.dict(os.environ, {'NO_COLOR': '1'}):
+            app = OverseerApp(self.store, 'lead', demo=True)
+            async with app.run_test(size=(140, 50)) as pilot:
+                self.assertTrue(app.no_color)
+
+                async def check(chat, label):
+                    await app.open_agent(AgentCard.Open(chat))
+                    await pilot.pause()
+                    self.assertIn(label, app.query_one('#agent-name').render().plain)
+                    app.action_all_agents()
+                    card = app.cards[chat]
+                    card.focus()
+                    await pilot.pause()
+                    self.assertTrue(card.has_class('selected'))
+                    x, y = card.content_region.offset
+                    cells = app.screen._compositor.render_strips()[y + 1].crop(x, x + len(label))
+                    self.assertEqual(cells.text, label)
+
+                await check('lead', 'Ready')
+                await check('frontend', 'Working')
+                await check('design', 'Awaiting review')
+                await check('qa', 'Turn finished')
+                self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+                await app.refresh_state()
+                await check('design', 'Verified (recorded)')
 
     async def test_retiring_linked_standalone_task_selects_its_lead_and_keeps_draft(self):
         from agent_orchestrator import commands, engine, features
@@ -142,7 +222,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 card.focus()
                 await pilot.press('enter')
                 self.assertEqual(app.query_one('#team-tabs').active, 'activity')
-                self.assertEqual(str(heading.render()), f'{name} · Skill: {skill}')
+                self.assertEqual(heading.render().plain.splitlines()[0], f'{name} · Skill: {skill}')
                 await pilot.press('escape')
 
             long_skill = 'accessibility-' * 6 + 'review'
@@ -770,6 +850,91 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertIn('└──', rails[2].render().plain)
             self.assertEqual(rails[3].size.width, 6)
             self.assertGreaterEqual(rails[1].size.height, app.cards['frontend'].size.height)
+
+    async def test_worker_review_history_keeps_transcripts_and_running_reviewers(self):
+        write = self.store.write
+        created = self.store.chat('qa')['created']
+        for n, parent in enumerate(['design'] * 4 + ['frontend']):
+            write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,created,updated)
+                     SELECT ?,project,?,'Review: Design the workspace',role,skill,skill_path,cwd,?,?
+                     FROM chats WHERE id='qa'""", (f'review-{n}', parent, created + n + 1, created))
+            self.store.message(f'review-{n}', 'agent',
+                               '{"verdict":"fail","findings":["Finding %d","Full second finding"]}' % n)
+        write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                 VALUES('t-design','review-3','fail','abc','fingerprint',?)""", (created + 8,))
+        write("INSERT INTO projects VALUES('other','/example/other','other')")
+        write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,created,updated)
+                 SELECT 'foreign-review','other',parent,name,role,skill,skill_path,cwd,created,updated
+                 FROM chats WHERE id='review-3'""")
+        evidence = self.store.rows('SELECT * FROM reviews')
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 90)) as pilot:
+            self.assertEqual(set(app.cards), {'lead', 'frontend', 'design', 'review-3', 'review-4', 'foreign-review'})
+            self.assertEqual(app.cards['review-3'].last_content[:4], ('Reviewer', 'Changes needed', '', 'Finding 3'))
+            history = app.history['design']
+            self.assertIn('4 earlier reviews', str(history.label))
+            app.cards['review-3'].focus()
+            await pilot.press('tab', 'enter')
+            self.assertEqual(app.focused, app.history['design'])
+            self.assertEqual(len(app.cards), 10)
+            app.cards['review-1'].focus()
+            await pilot.press('enter')
+            log = app.query_one('#agent-log', RichLog)
+            await wait_for_log_row(pilot, log, 'Finding 1')
+            self.assertTrue(any('Full second finding' in line.text for line in log.lines))
+            await pilot.press('escape')
+            self.assertEqual(app.focused, app.cards['review-1'])
+            await pilot.click(app.history['design'])
+            self.assertNotIn('review-1', app.cards)
+            self.assertEqual(app.selected, 'review-1')
+            for id_ in ('qa', 'review-0'):
+                write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                         VALUES(?,?,'','review:t-design','running',?)""", ('r-' + id_, id_, created + 10))
+            await app.refresh_state()
+            self.assertIn('qa', app.cards)
+            self.assertEqual(app.cards['review-0'].last_content[1], 'Working')
+            self.assertNotIn('Finding 0', app.cards['review-0'].last_content)
+            self.assertNotIn('review-3', app.cards)
+            self.assertIn('3 earlier reviews', str(app.history['design'].label))
+            self.assertIn('review-4', app.cards)
+        self.assertEqual(self.store.rows('SELECT * FROM reviews'), evidence)
+
+    async def test_followup_chat_cannot_replace_recorded_review(self):
+        write = self.store.write
+        start = self.store.chat('qa')['created'] + 1
+        for id_, kind, offset in [('review-run', 'review:t-design', 0), ('reply-run', 'chat', 3)]:
+            write("""INSERT INTO runs(id,chat,prompt,kind,status,started,ended)
+                     VALUES(?,'qa','',?,'finished',?,?)""", (id_, kind, start + offset, start + offset + 2))
+        for offset, message in [(1, '{"verdict":"fail","findings":["Keyboard focus is lost"]}'),
+                                (4, '{"verdict":"pass","findings":[]}')]:
+            write("INSERT INTO messages(chat,role,text,ts) VALUES('qa','agent',?,?)", (message, start + offset))
+        write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                 VALUES('t-design','qa','fail','abc','fingerprint',?)""", (start + 2,))
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 60)) as pilot:
+            card = app.cards['qa']
+            self.assertEqual(card.last_content[1:4], ('Changes needed', '', 'Keyboard focus is lost'))
+            await pilot.click(card)
+            await wait_for_log_row(pilot, app.query_one('#agent-log', RichLog), 'Review passed')
+
+    async def test_review_activity_keeps_older_verdict_until_display_cutoff(self):
+        self.store.message('qa', 'agent', '{"verdict":"fail","findings":["First finding","Second finding"]}')
+        verdict = self.store.transcript('qa')[-1]
+        self.store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                            VALUES('t-design','qa','fail','abc','fingerprint',?)""", (verdict['ts'],))
+        for index in range(150):
+            self.store.message('qa', 'tool', f'Tool update {index}')
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 60)) as pilot:
+            self.assertEqual(app.cards['qa'].last_content[3], 'First finding')
+            await pilot.click(app.cards['qa'])
+            log = app.query_one('#agent-log', RichLog)
+            await wait_for_log_row(pilot, log, 'Second finding')
+            self.assertEqual(app.messages['qa'], self.store.transcript('qa', limit=151))
+            self.store.write("UPDATE chats SET display_after=? WHERE id='qa'", (verdict['id'],))
+            await app.refresh_state()
+            self.assertTrue(all('Second finding' not in line.text for line in log.lines))
+            self.assertEqual(len(app.messages['qa']), 150)
 
     def test_terminal_color_codes_are_removed_without_changing_words(self):
         from agent_orchestrator.tui import clean

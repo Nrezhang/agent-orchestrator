@@ -23,7 +23,14 @@ from .store import pr_url
 from .graph import active_tree
 from .inbox import present
 from .engine import account_limits
-from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
+from .tui import agent_text, background, brief, clean, clip, desk_text, display_status, lead_for, readable_status, task_for
+
+
+STATUS_STYLES = {
+    'running': 'bright_blue', 'finished': 'green', 'needs_review': 'orange1',
+    'verified (recorded)': 'light_sea_green', 'failed': 'red', 'blocked': 'red',
+    'interrupted': 'red', 'changes_needed': 'red', 'review_passed': 'green',
+}
 
 
 def usage_text(usage: dict) -> str:
@@ -95,15 +102,55 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
             return {'chats': []}
         chat = next((c for c in chats if c['id'] == selected), chats[0])
         lead = lead_for(chats, chat)
+        activity = rows("""SELECT * FROM messages WHERE id IN (
+            SELECT MAX(m.id) FROM messages m JOIN chats c ON c.id=m.chat
+            WHERE c.project=? AND m.role='agent' GROUP BY m.chat)""", (project,))
+        # A resumed review belongs to its latest run, even when its chat is older.
+        runs = {r['chat']: r for r in rows("""
+            SELECT chat,status,started,ended FROM (
+                SELECT r.chat,r.status,r.started,r.ended,ROW_NUMBER() OVER (PARTITION BY r.chat ORDER BY
+                    r.status='running' DESC,r.started DESC,r.rowid DESC) AS position
+                FROM runs r JOIN chats c ON c.id=r.chat WHERE c.project=? AND c.role='reviewer'
+                    AND (r.kind LIKE 'review:%' OR r.status='running')
+            ) WHERE position=1""", (project,))}
+        verdicts = {r['chat']: r for r in rows("""
+            SELECT r.chat,r.verdict,r.ts FROM reviews r JOIN tasks t ON t.id=r.task
+            JOIN chats c ON c.id=r.chat AND c.parent=t.chat AND c.project=t.project
+            WHERE c.project=? ORDER BY r.ts,r.id""", (project,))}
+        previews = {m['chat']: m for m in activity}
+        for reviewer in chats:
+            if reviewer['role'] != 'reviewer':
+                continue
+            run = runs.get(reviewer['id'], {})
+            review = verdicts.get(reviewer['id'], {})
+            reviewer['review_time'] = max(reviewer['created'], run.get('ended') or run.get('started', 0), review.get('ts', 0))
+            reviewer['status'] = run.get('status', reviewer['status'])
+            chat_id = reviewer['id']
+            preview = previews.get(chat_id)
+            started = run.get('started', 0)
+            if review and review['ts'] >= started:
+                reviewer['verdict'] = review['verdict']
+                if preview and preview['ts'] > review['ts']:
+                    # Later inbox replies stay in Activity. The card describes the recorded review.
+                    prior = rows("""SELECT * FROM messages WHERE chat=? AND role='agent'
+                                    AND ts BETWEEN ? AND ? ORDER BY id DESC LIMIT 1""",
+                                 (chat_id, started, review['ts']))
+                    previews[chat_id] = prior[0] if prior else {}
+            if preview and preview['ts'] < started:
+                previews.pop(chat_id)
         messages = {}
-        for id_ in {lead['id'], chat['id']}:
-            cutoff = next(c for c in chats if c['id'] == id_).get('display_after', 0)
-            revision = (db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0], cutoff)
-            if id_ not in revisions or revisions[id_] != revision:
-                messages[id_] = (revision, list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150', (id_, cutoff)))))
-        activity = rows("""SELECT chat,text FROM messages WHERE id IN (
-                           SELECT MAX(m.id) FROM messages m JOIN chats c ON c.id=m.chat
-                           WHERE c.project=? AND m.role='agent' GROUP BY m.chat)""", (project,))
+        for id_, conversation in {lead['id']: lead, chat['id']: chat}.items():
+            cutoff = conversation.get('display_after', 0)
+            review_message = previews.get(id_) if conversation['role'] == 'reviewer' else None
+            review_id = review_message['id'] if review_message and review_message['id'] > cutoff else 0
+            latest = db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0]
+            revision = (latest, cutoff, review_id)
+            if revisions.get(id_) != revision:
+                recent = list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150',
+                                            (id_, cutoff))))
+                if recent and 0 < review_id < recent[0]['id']:
+                    recent.insert(0, review_message)
+                messages[id_] = (revision, recent)
         usage = rows('''SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
             SUM(cost) estimated_cost, COUNT(*) runs, COUNT(cost) priced_runs FROM runs''')[0]
@@ -114,7 +161,7 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
                 'usage': usage,
                 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE chat=? AND failure IS NULL GROUP BY chat', (lead['id'],)),
                 'tasks': tasks,
-                'activity': {m['chat']: m['text'] for m in activity},
+                'activity': {id_: m['text'] for id_, m in previews.items() if m},
                 'questions': present(inbox, project_chats, tasks, rows('SELECT * FROM lead_questions WHERE lead=?', (lead['id'],)))}
     finally:
         db.close()
@@ -139,6 +186,42 @@ def branch_paths(chats):
             node = by_id[node['graph_parent']]
         paths[chat['id']] = tuple(reversed(path))[-4:]
     return paths
+
+
+def review_rows(chats, expanded):
+    """Keep each worker's active reviews, or its latest completed conversation."""
+    workers = {c['id'] for c in chats if c['role'] == 'worker'}
+    parents = {c['graph_parent'] for c in chats}
+    groups = {}
+    for chat in chats:
+        parent = chat['graph_parent']
+        if chat['role'] == 'reviewer' and parent in workers and chat['id'] not in parents:
+            groups.setdefault(parent, []).append(chat)
+    result = []
+    for chat in chats:
+        group = groups.get(chat['graph_parent'], [])
+        if group and chat['role'] == 'reviewer' and chat['id'] not in parents:
+            if chat is not group[0]:
+                continue
+            newest = sorted(group, key=lambda c: (c['status'] == 'running', c['review_time'], c['created']), reverse=True)
+            visible = max(1, sum(c['status'] == 'running' for c in newest))
+            result.extend(newest[:visible])
+            earlier = newest[visible:]
+            if earlier:
+                parent = chat['graph_parent']
+                result.append(dict(id=('history', parent), graph_parent=parent, earlier=earlier))
+                if parent in expanded:
+                    result.extend(earlier)
+        else:
+            result.append(chat)
+    return result
+
+
+class ReviewHistory(Button):
+    def __init__(self, parent_id, count, expanded):
+        label = f"{'Hide' if expanded else 'Show'} {count} earlier review{'s' if count != 1 else ''}"
+        super().__init__(label)
+        self.worker_id = parent_id
 
 
 class BranchLines(Static):
@@ -274,10 +357,9 @@ class OverseerApp(App):
     TabPane { padding: 0; }
     #cards { height: 1fr; padding: 0 1; }
     .agent-row { height: auto; }
-    .branch-lines { height: 1; }
+    .branch-lines { height: 3; }
     .agent-card { width: 1fr; height: auto; min-height: 6; border: round $panel; padding: 0 1; margin-bottom: 1; }
     .agent-card:hover { border: round $primary; }
-    .agent-card.attention { border: round $warning; }
     .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
@@ -303,6 +385,8 @@ class OverseerApp(App):
         self.image_drafts = {}
         self.failed_messages = {}
         self.tree_signature = None
+        self.expanded_reviews = set()
+        self.history = {}
         self.lead_id = None
         self.raw_output = False
         self.refresh_lock = asyncio.Lock()
@@ -533,7 +617,6 @@ class OverseerApp(App):
         self.update_log('chat', self.lead_id, 'Lead')
         selected = next((c for c in self.state['chats'] if c['id'] == self.selected), None)
         if selected:
-            self.query_one('#agent-name', Static).update(f"{selected['name']} · {skill_label(selected)}")
             self.update_log('agent-log', self.selected, selected['name'])
         log = self.query_one('#questions', RichLog)
         width = log.scrollable_content_region.width
@@ -555,39 +638,87 @@ class OverseerApp(App):
 
     async def update_cards(self):
         chats = self.state['chats']
-        ids = [c['id'] for c in chats]
-        paths = branch_paths(chats)
-        signature = [(id_, paths[id_]) for id_ in ids]
+        rows = review_rows(chats, self.expanded_reviews)
+        paths = branch_paths(rows)
+        signature = [(r['id'], paths[r['id']], len(r.get('earlier', []))) for r in rows]
         if self.tree_signature != signature:
             self.tree_signature = signature
+            focused = self.focused
             container = self.query_one('#cards', VerticalScroll)
             await container.remove_children()
-            self.cards = {c['id']: AgentCard(c['id'], c['role']) for c in chats}
-            await container.mount(*(Horizontal(BranchLines(paths[id_]), self.cards[id_], classes='agent-row') for id_ in ids))
-        for chat in chats:
+            self.cards, self.history = {}, {}
+            widgets = []
+            for row in rows:
+                id_ = row['id']
+                if 'earlier' in row:
+                    parent = row['graph_parent']
+                    widget = ReviewHistory(parent, len(row['earlier']), parent in self.expanded_reviews)
+                    self.history[parent] = widget
+                else:
+                    widget = AgentCard(id_, row['role'])
+                    self.cards[id_] = widget
+                widgets.append(Horizontal(BranchLines(paths[id_]), widget, classes='agent-row'))
+            await container.mount(*widgets)
+            if isinstance(focused, ReviewHistory) and focused.worker_id in self.history:
+                self.history[focused.worker_id].focus()
+            elif isinstance(focused, AgentCard):
+                parent = next((c['graph_parent'] for c in chats if c['id'] == focused.chat_id), None)
+                target = self.cards.get(focused.chat_id) or self.history.get(parent)
+                if target:
+                    target.focus()
+        for chat in rows:
+            if 'earlier' in chat:
+                continue
             card = self.cards[chat['id']]
             status = display_status(chat, task_for(self.state['tasks'], chat))
             activity = self.state['activity'].get(chat['id'], '')
-            failed_review = chat['role'] == 'reviewer' and agent_text(activity).startswith('Changes needed')
-            if failed_review and status not in ('running', 'failed', 'interrupted'):
-                status = 'changes_needed'
-            parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
-            relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
-            summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
+            name = chat['name']
+            if chat['role'] == 'reviewer':
+                if name.startswith('Review: '):
+                    name = 'Reviewer'
+                lines = agent_text(activity).strip().splitlines()
+                heading = lines[0] if lines else ''
+                relation = ''
+                summary = heading or ('Review in progress' if status == 'running' else 'Updates will appear here')
+                if heading in ('Changes needed', 'Review passed', 'Review update'):
+                    findings = (line.removeprefix('• ').strip() for line in lines[1:])
+                    summary = next((finding for finding in findings if finding), '')
+                if status not in ('running', 'failed', 'interrupted'):
+                    verdict = chat.get('verdict')
+                    if verdict in ('pass', 'fail'):
+                        status = 'changes_needed' if verdict == 'fail' else 'review_passed'
+                summary = clip(summary, 65)
+            else:
+                parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
+                relation = 'Assigned by: ' + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
+                summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
             skill = skill_label(chat)
-            content = (chat['name'], readable_status(status), relation, summary, skill)
+            content = (name, readable_status(status), relation, summary, skill)
+            style = STATUS_STYLES.get(status, 'default')
             if card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
+                body.append(content[1] + '\n', style=style)
                 body.append(skill + '\n')
-                body.append(content[1] + '\n', style='yellow' if status in ('failed', 'blocked', 'changes_needed', 'interrupted') else 'cyan')
-                body.append(content[2] + '\n', style='dim')
+                if relation:
+                    body.append(relation + '\n', style='dim')
                 body.append(content[3])
                 card.update(body)
                 card.last_content = content
             card.set_class(chat['id'] == self.selected, 'selected')
-            card.set_class(status in ('failed', 'blocked', 'changes_needed', 'interrupted'), 'attention')
+            if chat['id'] == self.selected:
+                heading = Text(f"{chat['name']} · {skill}\n")
+                heading.append(content[1], style=style)
+                if status == 'finished':
+                    heading.append('\nThe agent has ended its current turn.')
+                self.query_one('#agent-name', Static).update(heading)
             card.border_title = 'Selected · Enter to open' if chat['id'] == self.selected else ''
+
+    @on(Button.Pressed, 'ReviewHistory')
+    async def toggle_review_history(self, event):
+        parent = event.button.worker_id
+        self.expanded_reviews.symmetric_difference_update({parent})
+        await self.refresh_state()
 
     def update_log(self, widget_id, chat_id, name):
         if widget_id == 'agent-log' and self.query_one('#team-tabs', TabbedContent).active != 'activity':
@@ -608,9 +739,11 @@ class OverseerApp(App):
         following = log.is_vertical_scroll_end
         position = log.scroll_y
         log.clear()
-        log.write(Text('Recent conversation · up to 150 messages\n', style='dim'))
+        messages = self.messages.get(chat_id, [])
+        heading = 'Earlier review update and 150 recent messages' if len(messages) > 150 else 'Recent conversation · up to 150 messages'
+        log.write(Text(heading + '\n', style='dim'))
         hidden = False
-        for msg in self.messages.get(chat_id, []):
+        for msg in messages:
             role = msg['role']
             if role == 'tool' and not self.raw_output:
                 if not hidden:
@@ -626,7 +759,8 @@ class OverseerApp(App):
                      'agent': name + ' replies', 'desk': 'Update', 'tool': 'Activity',
                      'error': 'Needs attention', 'check': 'Checks'}.get(role, 'Update')
             content_width = max(1, min(78, width - (4 if outgoing else 0)))
-            content = clean(body) if self.raw_output else '\n'.join(brief(body, content_width, 8))
+            review_details = role == 'agent' and body.startswith(('Changes needed\n• ', 'Review passed\n• ', 'Review update\n• '))
+            content = clean(body) if self.raw_output or review_details else '\n'.join(brief(body, content_width, 8))
             if outgoing:
                 # A border and explicit sender remain distinct without color support.
                 message = Panel(Text(content), title=Text(label, style='bold'),
@@ -660,6 +794,10 @@ class OverseerApp(App):
         self.query_one('#team-tabs', TabbedContent).active = 'agents'
         if self.selected in self.cards:
             self.cards[self.selected].focus()
+        else:
+            parent = next((c['graph_parent'] for c in self.state.get('chats', []) if c['id'] == self.selected), None)
+            if parent in self.history:
+                self.history[parent].focus()
 
     def copy_to_clipboard(self, text):
         super().copy_to_clipboard(text)

@@ -124,6 +124,8 @@ def task_for(tasks: list[dict], chat: dict) -> dict | None:
 def display_status(chat: dict, task: dict | None) -> str:
     if chat["status"] in ("running", "failed", "interrupted"):
         return chat["status"]
+    if chat["role"] == "reviewer" and chat.get("verdict") == "fail":
+        return "changes_needed"
     if task and chat["role"] == "worker":
         return "verified (recorded)" if task["status"] == "verified" else task["status"]
     return chat["status"]
@@ -149,10 +151,10 @@ def detail_sections(chat: dict, task: dict | None, messages: list[dict], evidenc
 
 
 def readable_status(status):
-    return {"idle": "Ready", "running": "Working", "finished": "Finished",
+    return {"idle": "Ready", "running": "Working", "finished": "Turn finished",
             "needs_review": "Awaiting review", "queued": "Waiting", "preparing": "Getting ready",
             "blocked": "Needs attention", "failed": "Needs attention", "interrupted": "Stopped",
-            "verified (recorded)": "Checks passed (recorded)"}.get(status, status.replace("_", " ").capitalize())
+            "verified (recorded)": "Verified (recorded)"}.get(status, status.replace("_", " ").capitalize())
 
 
 def brief(text, columns, limit=6):
