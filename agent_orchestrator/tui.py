@@ -13,7 +13,7 @@ import time
 import unicodedata
 
 from . import commands
-from .graph import agent_tree
+from .graph import active_tree
 from .store import Store
 
 
@@ -319,7 +319,11 @@ def screen(win: object, store: Store, selected: str, demo: bool) -> None:
         while True:
             pending = [job for job in pending if not job.done()]
             if not chats_cache or time.monotonic() - chats_refreshed >= 0.5:
-                chats_cache = agent_tree(store.chats())
+                all_chats = store.chats()
+                chats_cache = active_tree(store.db, all_chats)
+                if chats_cache and not any(c["id"] == selected for c in chats_cache):
+                    previous = next((c for c in all_chats if c["id"] == selected), chats_cache[0])
+                    selected = lead_for(chats_cache, previous)["id"]
                 chats_refreshed = time.monotonic()
                 activity_cache.clear()
             chats = chats_cache
