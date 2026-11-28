@@ -7,7 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import engine
+from . import engine, lead_chat
 from .store import dumps, uid
 
 
@@ -88,6 +88,7 @@ def advance(store, feature_id):
     with locked(store, feature_id) as acquired:
         if acquired:
             _advance(store, feature_id)
+    lead_chat.pump(store)
 
 
 def _advance(store, feature_id):
@@ -267,6 +268,7 @@ def retry(store, feature_id):
         if not acquired:
             raise ValueError("Feature integration or publication is already running")
         result = _retry(store, feature_id)
+    lead_chat.pump(store)
     if feature(store, feature_id)["status"] == "building" and store.rows(
             "SELECT id FROM tasks WHERE feature=? AND status='queued'", (feature_id,)):
         engine.pump(store)

@@ -89,6 +89,7 @@ class Store:
         """)
 
         columns = {
+            "lead_queue": {"handoff_started": "INTEGER NOT NULL DEFAULT 0", "reserved_run": "TEXT", "question_id": "TEXT REFERENCES lead_questions(id)"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",

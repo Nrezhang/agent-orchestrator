@@ -4,9 +4,9 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features, planning
+from . import engine, skills, lead_actions, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import option_value, question_preview, route_project_reply
+from .inbox import activity_actions, pending_item, option_value, question_preview, route_project_reply
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -163,7 +163,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     raise ValueError(f"Unknown command: {cmd}. Type /help")
 
 
-def answer_item(store, chat, number, answer):
+def answer_item(store, chat, number, answer, *, literal=False):
     items = store.rows("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (number,))
     if not items:
         raise ValueError(f"Inbox item #{number} is no longer open")
@@ -172,7 +172,9 @@ def answer_item(store, chat, number, answer):
         raise ValueError("That inbox item belongs to a different project")
     if item["question"].startswith("Review required:"):
         raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
-    resolved = option_value(item, answer)
+    if not answer.strip():
+        raise ValueError("An answer is required")
+    resolved = None if literal else option_value(item, answer)
     if resolved is not None:
         answer = resolved
     splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
@@ -190,7 +192,7 @@ def answer_item(store, chat, number, answer):
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
             result = lead_chat.submit(store, item['chat'], prompt, kind, decision=(number, answer))
         else:
-            result = engine.start(store, item["chat"], answer, kind, inbox_id=number)
+            result = engine.start(store, item["chat"], answer, engine.agent_turn_kind(store, target), inbox_id=number)
         result = "Answer delivered: " + result
     store.message(chat["id"], "desk", f"Answered #{number}: {item['question']}\nRecorded answer: {answer}\n{result}")
     return result
@@ -201,3 +203,27 @@ def owned_task(store: Store, chat: dict, id_: str) -> dict:
     if task["project"] != chat["project"]:
         raise ValueError("That task belongs to a different project")
     return task
+
+
+def activity(store, project, chat_id, item_id, action, text):
+    chat = store.one("SELECT * FROM chats WHERE project=? AND id=? AND role IN ('worker','reviewer')",
+                     (project, chat_id))
+    if item_id is None and action == 'direction':
+        return lead_chat.submit(store, chat_id, text)
+    entry = pending_item(store, project, item_id)
+    if entry['recipient'] != chat_id or action not in activity_actions(entry):
+        raise ValueError('This action is no longer available for the selected agent')
+    if action == 'answer':
+        return answer_item(store, chat, item_id, text, literal=True)
+    if action == 'dismiss':
+        return execute(store, chat_id, f'/dismiss {item_id}')
+    if action == 'retry':
+        return lead_chat.submit(store, chat_id, text, retry_item=item_id)
+    lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat['project'],))
+    operation = {'action': action, 'task': entry['task']}
+    if action == 'repair':
+        operation['instructions'] = text.strip() or entry['detail']
+    result = lead_actions.execute(store, lead, operation, item_id=item_id)
+    if action == 'check':
+        engine.pump(store)
+    return result

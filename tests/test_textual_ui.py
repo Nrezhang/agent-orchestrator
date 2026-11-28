@@ -386,6 +386,193 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'midnight blue')
             self.assertIn('Which color?', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
             self.assertTrue(any('Recorded answer: midnight blue' in m['text'] for m in self.store.transcript('lead')))
+    async def test_activity_answer_by_keyboard_resolves_inbox_once(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        self.store.write("UPDATE inbox SET options=? WHERE id=?", ('[{"label":"Two columns","value":"2"},{"label":"One column","value":"1"}]', number))
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.engine.skills.resolve', return_value=Path(self.temp.name)), \
+                patch('agent_orchestrator.engine.subprocess.Popen') as launch:
+            launch.return_value.pid = 12345
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                selector = app.query_one('#agent-action', Select)
+                selector.focus()
+                await pilot.press('enter', 'down', 'enter')
+                self.assertEqual(selector.value, ('answer', number))
+                self.assertIn('Should archived projects', str(app.query_one('#agent-detail').render()))
+                choices = app.query_one('#agent-option', Select)
+                choices.value = '2'
+                await pilot.pause()
+                editor = app.query_one('#agent-composer', Composer)
+                self.assertEqual(editor.text, '2')
+                await pilot.press('enter', 'enter')
+                await app.workers.wait_for_complete()
+                await app.refresh_state()
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(self.store.one("SELECT answer FROM inbox WHERE id=? AND closed IS NOT NULL", (number,))['answer'], '2')
+                self.assertTrue(self.store.one("SELECT prompt FROM runs WHERE chat='frontend' AND status='running'")['prompt'].endswith('\n2'))
+                self.assertEqual(self.store.one("SELECT status FROM lead_questions WHERE id='q-demo'")['status'], 'answered')
+                self.assertNotIn(number, [item['id'] for item in app.state['questions']])
+                self.assertEqual(selector.value, ('direction', None))
+                app.query_one('#team-tabs', TabbedContent).active = 'questions-pane'
+                await pilot.pause()
+                self.assertNotIn('Should archived projects', ''.join(line.text for line in app.query_one('#questions').lines))
+
+    async def test_queued_answer_reopens_with_saved_text_in_live_activity(self):
+        from agent_orchestrator import lead_chat
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        async with app.run_test(size=(120, 45)) as pilot:
+            app.cards['frontend'].focus()
+            await pilot.press('enter')
+            selector = app.query_one('#agent-action', Select)
+            editor = app.query_one('#agent-composer', Composer)
+            selector.value = ('answer', number)
+            await pilot.pause()
+            editor.load_text('Only active projects')
+            editor.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(selector.value, ('direction', None))
+            self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+            with patch('agent_orchestrator.engine.skills.resolve', side_effect=ValueError('missing skill')):
+                lead_chat.pump(self.store)
+            await app.refresh_state()
+            selector.value = ('answer', number)
+            await pilot.pause()
+            self.assertEqual(editor.text, 'Only active projects')
+            editor.load_text('Edited after failure')
+            selector.value = ('direction', None)
+            await pilot.pause()
+            selector.value = ('answer', number)
+            await pilot.pause()
+            self.assertEqual(editor.text, 'Edited after failure')
+
+    async def test_answer_reopened_between_polls_restores_text_and_failure_status(self):
+        import threading
+        from agent_orchestrator import commands, lead_chat
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        started, release = threading.Event(), threading.Event()
+
+        def deliver(root, chat, text, target):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError('Timed out waiting for editor')
+            store = Store(root)
+            try:
+                project, item, action = target
+                commands.activity(store, project, chat, item, action, text)
+                with store.db:
+                    lead_chat.fail_queued(store, store.one('SELECT * FROM lead_queue'), 'provider unavailable')
+                return 'Decision sent to the worker.'
+            finally:
+                store.close()
+
+        with patch('agent_orchestrator.textual_ui.background', side_effect=deliver):
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                selector = app.query_one('#agent-action', Select)
+                selector.value = ('answer', number)
+                await pilot.pause()
+                editor = app.query_one('#agent-composer', Composer)
+                for newer in ('', 'My newer edit'):
+                    started.clear()
+                    release.clear()
+                    editor.load_text('Saved reply')
+                    editor.focus()
+                    await pilot.press('enter')
+                    self.assertTrue(started.is_set())
+                    if newer:
+                        editor.load_text(newer)
+                    release.set()
+                    await app.workers.wait_for_complete()
+                    await app.refresh_state()
+                    self.assertEqual(selector.value, ('answer', number))
+                    self.assertEqual(editor.text, newer or 'Saved reply')
+                    self.assertIn('delivery failed', str(app.query_one('#agent-status').render()))
+
+    async def test_resolved_answer_keeps_draft_until_user_chooses_an_action(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                app.query_one('#agent-action', Select).value = ('answer', number)
+                await pilot.pause()
+                editor = app.query_one('#agent-composer', Composer)
+                editor.load_text('Keep this answer')
+                self.store.write("UPDATE inbox SET closed=123 WHERE id=?", (number,))
+                await app.refresh_state()
+                editor.focus()
+                await pilot.press('enter')
+                self.assertTrue(app.query_one('#agent-send').disabled)
+                self.assertIn('Choose how to use your draft', str(app.query_one('#agent-status').render()))
+                self.assertEqual(editor.text, 'Keep this answer')
+                send.assert_not_called()
+
+    async def test_activity_failure_and_draft_follow_recipient(self):
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background', side_effect=ValueError('stale item')) as send:
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.click(app.cards['design'])
+                editor = app.query_one('#agent-composer', Composer)
+                editor.focus()
+                editor.load_text('Keep keyboard access')
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'design', 'Keep keyboard access', ('p-demo', None, 'direction'))
+                self.assertIn('stale item', str(app.query_one('#agent-status').render()))
+                await pilot.press('escape')
+                await pilot.click(app.cards['frontend'])
+                self.assertEqual(editor.text, '')
+                self.assertNotIn('stale item', str(app.query_one('#agent-status').render()))
+                await pilot.press('escape')
+                await pilot.click(app.cards['design'])
+                self.assertEqual(editor.text, 'Keep keyboard access')
+                self.assertIn('stale item', str(app.query_one('#agent-status').render()))
+
+    async def test_switch_project_while_busy_worker_direction_is_being_saved(self):
+        import threading
+        from agent_orchestrator import engine
+        from agent_orchestrator.tui import background
+        other = engine.project(self.store, Path(self.temp.name))
+        other_lead = self.store.chats(other['id'])[0]['id']
+        started, release = threading.Event(), threading.Event()
+
+        def delayed(*args):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError('Test timed out waiting for navigation')
+            return background(*args)
+
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background', side_effect=delayed):
+            async with app.run_test(size=(140, 50)) as pilot:
+                await pilot.click(app.cards['frontend'])
+                editor = app.query_one('#agent-composer', Composer)
+                editor.focus()
+                editor.load_text('Apply after this turn')
+                await pilot.press('enter')
+                self.assertTrue(started.is_set())
+                await pilot.press('escape')
+                app.cards[other_lead].focus()
+                await pilot.press('enter')
+                self.assertEqual(app.lead_id, other_lead)
+                release.set()
+                await app.workers.wait_for_complete()
+                self.assertEqual(self.store.rows('SELECT chat,prompt FROM lead_queue'),
+                                 [{'chat': 'frontend', 'prompt': 'Apply after this turn'}])
+                self.assertEqual(app.query_one('#composer', Composer).text, '')
+                await pilot.press('escape')
+                app.cards['frontend'].focus()
+                await pilot.press('enter')
+                self.assertIn('1 queued', str(app.query_one('#agent-status').render()))
+                self.assertEqual(editor.text, '')
 
     async def test_clear_cutoff_updates_view_without_deleting_history(self):
         from agent_orchestrator.lead_chat import clear

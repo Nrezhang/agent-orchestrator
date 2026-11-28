@@ -4,6 +4,25 @@ import json
 import re
 
 
+REVIEW_NOTICES = """SELECT i.id, i.created, CASE WHEN c.role='reviewer' THEN c.parent ELSE c.id END AS worker
+    FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.closed IS NULL AND i.category='notice' AND
+    (i.question LIKE 'Automatic review could not start:%' OR (c.role='reviewer' AND
+     (i.question LIKE 'Run failed:%' OR i.question LIKE 'Runner was interrupted.%' OR i.question LIKE 'Could not dispatch%')))"""
+
+PENDING_INBOX = f"""SELECT i.*, n.worker AS review_worker,
+    EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='running') AS worker_running,
+    k.id AS failed_check, EXISTS
+    (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>=n.created) AS reviewed_since,
+    (EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='finished' AND r.started>i.created)
+       OR EXISTS (SELECT 1 FROM reviews r WHERE r.task=t.id AND r.ts>i.created)) AS repair_superseded
+    FROM inbox i JOIN chats c ON c.id=i.chat
+    LEFT JOIN tasks t ON t.chat=CASE WHEN c.role='reviewer' THEN c.parent ELSE c.id END
+    LEFT JOIN checks k ON i.question LIKE 'Review required:%' AND k.exit_code!=0 AND k.ts>=i.created
+       AND k.id=(SELECT MAX(id) FROM checks WHERE task=t.id)
+       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.chat=t.chat AND r.status='finished' AND r.started>i.created)
+    LEFT JOIN ({REVIEW_NOTICES}) n ON n.id=i.id WHERE i.closed IS NULL"""
+
+
 def choices(item):
     try:
         values = item.get('options', [])
@@ -26,8 +45,9 @@ def present(items, chats, tasks, questions):
     for item in items:
         chat = by_chat.get(item['chat'], {})
         decision = decisions.get(item['id'])
-        worker = decision['worker'] if decision else chat.get('parent') if chat.get('role') == 'reviewer' else chat.get('id')
-        task = by_worker.get(worker, {})
+        recipient = decision['worker'] if decision else item['chat']
+        source = by_chat.get(recipient, {})
+        task = by_worker.get(source.get('parent') if source.get('role') == 'reviewer' else recipient, {})
         text = item['question']
         kind, title = 'notice', 'Message from ' + chat.get('name', 'agent')
         summary = text
@@ -55,9 +75,9 @@ def present(items, chats, tasks, questions):
             command = f"/answer {item['id']} RETRY INSTRUCTIONS"
             if text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
-        result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
+        result.append(dict(item, recipient=recipient, source_role=source.get('role'), kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
-                           action=action, command=command, task=task.get('id'), options=choices(item)))
+                           action=action, command=command, task=task.get('id'), task_worker=task.get('chat'), task_status=task.get('status'), options=choices(item)))
     return result
 
 
@@ -238,3 +258,32 @@ def match_reply(items, text):
     if not related and not topic and re.fullmatch(r'[\w.+/-]+(?: [\w.+/-]+)?', reply):
         return None, open_ended
     return None, related
+def activity_actions(item):
+    if item['kind'] == 'decision':
+        return ['answer']
+    if item['kind'] == 'verification':
+        if not item['task'] or item['task_status'] in ('verified', 'running') or item.get('worker_running'):
+            return []
+        return ['check', 'review', 'repair'] if item.get('failed_check') else ['check', 'review']
+    if item.get('category') == 'delivery':
+        return ['retry', 'dismiss']
+    if item.get('review_worker'):
+        if item['task_status'] == 'needs_review' and not item.get('reviewed_since'):
+            return ['review', 'dismiss']
+        return ['dismiss']
+    if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error') and not item.get('repair_superseded'):
+        return ['repair', 'dismiss']
+    return ['dismiss']
+
+
+def pending_item(store, project, item_id):
+    item = store.one(PENDING_INBOX + " AND i.id=? AND c.project=?", (item_id, project))
+    questions = store.rows("SELECT * FROM lead_questions WHERE inbox_id=?", (item_id,))
+    return present([item], store.chats(project), store.tasks(project), questions)[0]
+
+
+def require_task_action(store, worker, item_id, action):
+    item = pending_item(store, store.chat(worker)['project'], item_id)
+    if item['task_worker'] != worker or action not in activity_actions(item):
+        raise ValueError('This action is no longer pending for the worker')
+    return item

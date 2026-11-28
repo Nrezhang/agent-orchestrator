@@ -229,6 +229,56 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(start.call_count, 2)
         self.assertIn('Bad request', self.store.rows("SELECT * FROM inbox WHERE question LIKE 'Run failed:%'")[0]['question'])
 
+    def test_failed_worker_queue_keeps_retry_text_and_rejects_duplicate_retry(self):
+        text = 'Retry this exact direction'
+        with patch('agent_orchestrator.engine.skills.resolve', side_effect=ValueError('missing skill')):
+            commands.activity(self.store, 'p-demo', 'design', None, 'direction', text)
+        failure = self.store.one("SELECT * FROM inbox WHERE category='delivery' AND chat='design'")
+        from agent_orchestrator.inbox import choices
+        self.assertEqual(choices(failure)[0]['value'], text)
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','design','','chat','running',0)")
+        result = commands.activity(self.store, 'p-demo', 'design', failure['id'], 'retry', text)
+        self.assertIn('saved', result)
+        with self.assertRaises(ValueError):
+            commands.activity(self.store, 'p-demo', 'design', failure['id'], 'retry', text)
+        self.assertEqual(self.store.rows("SELECT prompt FROM lead_queue WHERE chat='design'"), [{'prompt': text}])
+
+    def test_queued_answer_launch_failure_reopens_original_question_with_saved_text(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        result = commands.activity(self.store, 'p-demo', 'frontend', number, 'answer', 'Keep archived projects')
+        self.assertIn('saved', result)
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        with patch('agent_orchestrator.engine.skills.resolve', return_value=Path(self.temp.name)), \
+                patch('agent_orchestrator.engine.subprocess.Popen', side_effect=OSError('cannot launch')):
+            lead_chat.pump(self.store)
+        self.assertEqual(self.store.one("SELECT status,response_run FROM lead_questions WHERE id='q-demo'"),
+                         {'status': 'awaiting_user', 'response_run': None})
+        self.assertEqual(self.store.one("SELECT closed,answer FROM inbox WHERE id=?", (number,)),
+                         {'closed': None, 'answer': 'Keep archived projects'})
+        self.assertEqual(self.store.rows("SELECT id FROM lead_queue"), [])
+
+    def test_lead_answer_can_retry_in_activity_without_remapping_value(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write("UPDATE inbox SET options=? WHERE id=?",
+                         ('[{"label":"Two columns","value":"2"},{"label":"One column","value":"1"}]', number))
+        result = commands.execute(self.store, 'lead', 'Two columns')
+        self.assertIn('saved', result)
+        self.assertEqual(self.store.one("SELECT answer FROM inbox WHERE id=?", (number,))['answer'], '2')
+        with self.assertRaises(ValueError):
+            commands.activity(self.store, 'p-demo', 'frontend', number, 'answer', '1')
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        with patch('agent_orchestrator.engine.skills.resolve', return_value=Path(self.temp.name)), \
+                patch('agent_orchestrator.engine.subprocess.Popen', side_effect=OSError('cannot launch')):
+            lead_chat.pump(self.store)
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy-retry','frontend','','chat','running',0)")
+        result = commands.activity(self.store, 'p-demo', 'frontend', number, 'answer', '2')
+        self.assertIn('saved', result)
+        self.assertEqual(self.store.one("SELECT answer FROM inbox WHERE id=?", (number,))['answer'], '2')
+        queued = self.store.one('SELECT chat,prompt FROM lead_queue')
+        self.assertEqual(queued['chat'], 'frontend')
+        self.assertTrue(queued['prompt'].endswith('\n2'))
+        self.assertTrue(any('Recorded answer: 2' in m['text'] for m in self.store.transcript('lead')))
+
     def test_feature_check_configuration_does_not_run_a_command(self):
         from agent_orchestrator import features
         with patch('agent_orchestrator.engine.verify') as verify:
@@ -298,8 +348,8 @@ class LeadChat(unittest.TestCase):
             process.assert_not_called()
             self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
             process.return_value.pid = 999999
-            engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
-            self.assertEqual(self.store.rows('SELECT * FROM lead_queue'), [])
+            run = engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
+            self.assertEqual(self.store.one('SELECT reserved_run FROM lead_queue WHERE id=?', (queued,))['reserved_run'], run)
             with self.assertRaisesRegex(ValueError, 'already consumed'):
                 engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
             self.assertEqual(process.call_count, 1)

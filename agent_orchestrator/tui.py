@@ -243,10 +243,14 @@ def read_input(win, buffer):
     return buffer.feed(keys)
 
 
-def background(root: object, chat: str, text: str) -> str:
+def background(root: object, chat: str, text: str, activity_target=None) -> str:
     store = Store(root)
     try:
-        result = commands.execute(store, chat, text)
+        if activity_target is None:
+            result = commands.execute(store, chat, text)
+        else:
+            project, item_id, action = activity_target
+            result = commands.activity(store, project, chat, item_id, action, text)
         store.message(chat, "desk", result)
         return result
     except (ValueError, OSError) as exc:

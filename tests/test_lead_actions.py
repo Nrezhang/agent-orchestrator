@@ -72,7 +72,7 @@ class LeadActions(unittest.TestCase):
         (self.store.root / 'checks.json').write_text(json.dumps({'p': ['python3', '-m', 'unittest']}))
         with patch.object(engine, 'verify', return_value=0) as verify:
             self.assertIn('passed', lead_actions.execute(self.store, self.lead, {'action': 'check', 'task': 't-one'}))
-        verify.assert_called_once_with(self.store, 't-one', ['python3', '-m', 'unittest'])
+        verify.assert_called_once_with(self.store, 't-one', ['python3', '-m', 'unittest'], check_item=None)
         with patch.object(engine, 'review') as review:
             lead_actions.execute(self.store, self.lead, {'action': 'review', 'task': 't-one'})
         review.assert_called_once_with(self.store, 't-one', 'qa')
