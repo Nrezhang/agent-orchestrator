@@ -28,11 +28,11 @@ def drop_paths(text):
         if word.startswith('file://'):
             try:
                 uri = urlsplit(word)
+                word = unquote(uri.path, errors='strict')
             except ValueError:
                 return []
             if uri.netloc.lower() not in ('', 'localhost') or uri.query or uri.fragment:
                 return []
-            word = unquote(uri.path)
         path = Path(word)
         if not path.is_absolute() or path.suffix.lower() not in FORMATS or '\0' in word:
             return []

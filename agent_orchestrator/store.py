@@ -96,7 +96,7 @@ class Store:
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
                       "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},
-            "inbox": {"retry_queue": "INTEGER", "category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
+            "inbox": {"retry_queue": "INTEGER", "answer_queue": "INTEGER", "category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
         }
         for table, definitions in columns.items():
             existing = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}

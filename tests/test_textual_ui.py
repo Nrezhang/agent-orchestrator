@@ -259,6 +259,27 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await wait_for_log_row(pilot, log, f'/retry {queued}')
             self.assertNotIn(f"/answer {notice['id']} ", '\n'.join(line.text for line in log.lines))
 
+    async def test_undecodable_file_uris_never_attach_a_replacement_filename(self):
+        from textual.events import Paste
+
+        folder = Path(self.temp.name)
+        replacement = folder / '\ufffd.png'
+        replacement.touch()
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            for encoded in ('%FE.png', '%FF.png'):
+                uri = folder.as_uri() + '/' + encoded
+                composer.load_text('')
+                composer.post_message(Paste(uri))
+                await pilot.pause()
+                self.assertEqual(composer.text, uri)
+                self.assertEqual(app.pending_images(), [])
+            composer.post_message(Paste(replacement.as_uri()))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [replacement])
+
     async def test_truncated_image_preserves_draft(self):
         from textual.events import Paste
 
