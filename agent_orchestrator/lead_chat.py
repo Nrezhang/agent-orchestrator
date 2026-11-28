@@ -91,7 +91,8 @@ def pump(store, submitting=None):
             try:
                 started[item['id']] = engine.start(store, item['chat'], item['prompt'], item['kind'], queued_id=item['id'])
             except (ValueError, OSError) as exc:
-                if 'already has a running turn' in str(exc) or 'already consumed' in str(exc):
+                if any(message in str(exc) for message in ('already has a running turn', 'already consumed',
+                        'Wait for the active worker or reviewer', 'Wait for feature integration or publication')):
                     continue
                 if not isinstance(exc, engine.QueuedLaunchError):
                     with store.db:

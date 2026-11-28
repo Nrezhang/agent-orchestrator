@@ -256,3 +256,11 @@ Run `overseer web` to monitor your real registered projects at http://127.0.0.1:
 Ordinary Lead replies are matched to pending decisions in the current project. Ambiguous replies keep the draft and offer the decision selector and numbered reply commands. New work requests continue to the Lead.
 
 Activity has a separate message editor for the selected agent. Enter sends and Shift-Enter adds a line. Agent drafts survive navigation. A reply to a waiting decision resumes its original recipient. Failed sends restore the draft.
+
+### Automatic delivery recovery
+
+Plans declare the files each task expects to change. Overseer queues overlapping tasks and waits for overlapping feature PRs to merge before starting their dependents. A committed implementation can publish a draft PR while checks or review are pending. The combined feature merges the current target branch, runs the configured check, and receives independent review before the PR becomes ready.
+
+Reviewers receive matching recorded test evidence from the configured interpreter. Unavailable verification and informational notes are distinct from blocking code findings. Malformed reviewer responses and recognized transient provider failures get up to three infrastructure retries with persisted backoff. These retries preserve their original recipient and image references and do not consume the code-repair budget. After code repairs are exhausted, the Lead gets one triage turn for the current evidence. Repeated unchanged blockers escalate with their exact cause.
+
+A detached lifecycle maintainer services retries and merge dependencies after the terminal closes. Human preference decisions and exhausted retries remain visible in Inbox.

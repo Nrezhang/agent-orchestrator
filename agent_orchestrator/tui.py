@@ -132,10 +132,16 @@ def agent_text(text: str) -> str:
             sections.append("\n".join("• " + option["label"] for option in options))
         if not (plan.get("features") or plan.get("tasks")):
             return "\n\n".join(sections)
-    if plan.get("verdict") in ("pass", "fail") and isinstance(plan.get("findings"), list):
-        findings = plan["findings"]
-        heading = "Changes needed" if findings or plan["verdict"] == "fail" else "Review passed"
-        return "\n".join([heading, *sections, *("• " + str(item) for item in findings)])
+    if plan.get("verdict") in ("pass", "fail", "blocked") and isinstance(plan.get("findings"), list):
+        from .engine import review_result
+        try:
+            verdict, findings = review_result(plan)
+        except ValueError:
+            return text
+        heading = 'Verification unavailable' if verdict == 'blocked' else 'Changes needed' if verdict == 'fail' else 'Review passed'
+        notes = plan.get('notes', [])
+        notes = [notes] if isinstance(notes, str) else notes if isinstance(notes, list) else []
+        return "\n".join([heading, *sections, *("• " + str(item) for item in findings), *(str(item) for item in notes)])
     if "searches" in plan or "installs" in plan:
         if not set(plan) <= {"summary", "searches", "installs"}:
             return text
@@ -253,13 +259,15 @@ def display_status(chat: dict, task: dict | None) -> str:
         return chat["status"]
     if chat["role"] == "reviewer" and chat.get("verdict") == "fail":
         return "changes_needed"
+    if chat["role"] == "reviewer" and chat.get("verdict") == "blocked":
+        return "verification_blocked"
     if task and chat["role"] == "worker":
         return "verified (recorded)" if task["status"] == "verified" else task["status"]
     return chat["status"]
 
 
 def status_color(status: str) -> int:
-    return 4 if status in ("failed", "blocked", "interrupted", "changes_needed") else 3 if status in ("needs_review", "queued", "preparing") else 2 if status in ("verified", "verified (recorded)") else 1 if status == "running" else 5
+    return 4 if status in ("failed", "blocked", "interrupted", "changes_needed") else 3 if status in ("needs_review", "queued", "preparing", "verification_blocked") else 2 if status in ("verified", "verified (recorded)") else 1 if status == "running" else 5
 
 
 def detail_sections(chat: dict, task: dict | None, messages: list[dict], evidence: str) -> list[tuple[str, str]]:
@@ -279,7 +287,7 @@ def detail_sections(chat: dict, task: dict | None, messages: list[dict], evidenc
 
 def readable_status(status):
     return {"idle": "Ready", "running": "Working", "finished": "Turn finished",
-            "needs_review": "Awaiting review", "queued": "Waiting", "preparing": "Getting ready",
+            "verification_blocked": "Verification unavailable", "needs_review": "Awaiting review", "queued": "Waiting", "preparing": "Getting ready",
             "blocked": "Needs attention", "failed": "Needs attention", "interrupted": "Stopped",
             "verified (recorded)": "Verified (recorded)"}.get(status, status.replace("_", " ").capitalize())
 

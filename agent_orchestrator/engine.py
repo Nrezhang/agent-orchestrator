@@ -10,12 +10,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .attachments import transcript
 from . import skills
 from .inbox import require_task_action
-from .store import Store, dumps, uid
+from .store import Store, dumps, uid, locked
 
 MAX_LEAD_ROUNDS = 6
 MAX_QUESTION_ROUNDS = 3
@@ -25,7 +26,7 @@ with {"summary":"your answer", "tasks":[]}; no specialty skill is needed for ans
 For implementation, break the request into independent tasks. Own architecture
 and shared API/data contracts in the plan, and include those contracts in every task prompt.
 Choose meaningful specialist task titles, e.g. UI: voice capture, Backend: transcription.
-Every task MUST use a real installed skill. Role labels are not skill assignments.
+Every task MUST include expected_files with the relative files or directory prefixes it will change, and use a real installed skill. Role labels are not skill assignments.
 Do not stop merely because a skill is missing. Request discovery/installation below.
 You are authorized to select and install relevant skills. Follow find-skills source quality
 guidance: inspect sources and reputation; do not treat search results as proof of quality.
@@ -58,8 +59,12 @@ REVIEW = """You are an independent reviewer in Agent Orchestrator. Read the assi
 QA skill and repository instructions. Inspect ALL changes, including untracked
 files, and acceptance criteria. Do not modify files, commit or push.
 Do not assume another agent's completion statement is evidence.
-Return ONLY JSON: {"verdict":"pass" or "fail", "findings":["..."]}.
-Use pass only when the scope is met and no blocking findings remain.
+Return ONLY JSON: {"verdict":"pass" or "fail" or "blocked", "findings":["blocking code defects"], "notes":["informational details"], "verification":"available or unavailable"}.
+Use pass only when the scope is met and no blocking findings remain. An inability to
+repeat a check in your read-only sandbox is a verification limitation, not a code defect.
+Use the operator's matching check record below as test evidence. Independently inspect
+the diff and acceptance criteria. Use blocked if required evidence is missing or insufficient;
+explain why in notes. Never put informational details in findings.
 If clarification is essential, return {"question":"..."}; the lead will handle it.
 """
 
@@ -141,7 +146,7 @@ class QueuedLaunchError(OSError):
     """The failed launch and its retry action are already recorded."""
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=(), *, inbox_id=None, inbox_revision=None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=(), *, inbox_id=None, inbox_revision=None, retry_key=None, triage_task=None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -162,6 +167,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 if queued is None:
                     raise ValueError("Queued message already consumed")
                 from .lead_chat import claim_decision
+                recovery_key = 'queue:' + str(queued_id)
+                if store.rows("SELECT key FROM workflow_retries WHERE key=? AND status='running'", (recovery_key,)):
+                    retry_key = recovery_key
                 question_id = queued["question_id"]
                 claim_decision(store, queued["decision_id"], chat_id, queued_id, question_id)
                 attachments = json.loads(queued["attachments"])
@@ -171,7 +179,7 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
             if chat["role"] in ("worker", "reviewer"):
                 worker = chat_id if chat["role"] == "worker" else chat["parent"]
                 busy = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
-                    WHERE t.chat=? AND f.status IN ('integrating','publishing')""", (worker,))
+                    WHERE t.chat=? AND f.status IN ('integrating','publishing','drafting')""", (worker,))
                 if busy:
                     raise ValueError("Wait for feature integration or publication to finish")
                 if worker and store.rows("""SELECT r.id FROM runs r JOIN chats c ON c.id=r.chat
@@ -182,9 +190,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
                     raise ValueError("Question mediation is already being handled")
-            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments,pending_submission) VALUES(?,?,?,?,?,?,?,?)",
+            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments,pending_submission,retry_key,triage_task) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (run, chat_id, prompt, kind, "running", now, dumps(attachments),
-                              dumps(dict(queued)) if queued_id is not None else None))
+                              dumps(dict(queued)) if queued_id is not None else None, retry_key, triage_task))
             if question_id:
                 claimed = store.db.execute("UPDATE lead_questions SET response_run=?,status=CASE WHEN status='awaiting_user' THEN 'answering' ELSE status END WHERE id=? AND worker=? AND status IN ('routing','answering','awaiting_user') AND response_run IS NULL", (run, question_id, chat_id)).rowcount
                 if not claimed:
@@ -195,6 +203,9 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                              (str(path), now, chat_id))
             if chat["role"] == "worker":
                 store.db.execute("UPDATE tasks SET status='running',updated=? WHERE chat=?", (now, chat_id))
+                store.db.execute("""UPDATE features SET status='building',error='',updated=? WHERE status='blocked'
+                    AND id=(SELECT feature FROM tasks WHERE chat=?)""", (now, chat_id))
+                store.db.execute("UPDATE automatic_reviews SET attempted=0 WHERE task IN (SELECT id FROM tasks WHERE chat=?)", (chat_id,))
     except sqlite3.IntegrityError as exc:
         raise ValueError("This chat already has a running turn") from exc
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
@@ -235,6 +246,9 @@ def dispatch(store: Store, task_id: str) -> str:
     proj = store.one("SELECT * FROM projects WHERE id=?", (task["project"],))
     if not has_commit(proj["path"]):
         raise ValueError("Feature workers require a Git repository with at least one commit. Use the lead chat to create a project first.")
+    from .planning import task_ready
+    if not task_ready(store, task):
+        raise ValueError('Waiting for an earlier task that changes the same files')
     path = skills.resolve(task["skill"])
     if git(proj["path"], "status", "--porcelain"):
         raise ValueError("Commit or stash project changes first; workers branch from committed HEAD")
@@ -255,6 +269,19 @@ def dispatch(store: Store, task_id: str) -> str:
     cwd.parent.mkdir(exist_ok=True)
     try:
         git(proj["path"], "worktree", "add", "-b", branch, str(cwd), base)
+        if task['feature'] and task['expected_files'] != '[]':
+            from .planning import overlaps
+            predecessors = store.rows("""SELECT * FROM tasks WHERE feature=? AND rowid<
+                (SELECT rowid FROM tasks WHERE id=?) ORDER BY rowid""", (task['feature'], task_id))
+            for predecessor in predecessors:
+                if overlaps(json.loads(task['expected_files']), json.loads(predecessor['expected_files'])):
+                    if not certify(store, predecessor['id']):
+                        raise ValueError('Earlier overlapping task needs current verification')
+                    earlier = store.chat(predecessor['chat'])
+                    if git(earlier['cwd'], 'status', '--porcelain'):
+                        raise ValueError('Earlier overlapping task has uncommitted changes')
+                    git(cwd, 'merge', '--no-edit', '--no-ff', git(earlier['cwd'], 'rev-parse', 'HEAD'))
+            base = git(cwd, 'rev-parse', 'HEAD')
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (proj["id"],))
         chat, now = uid("c-"), time.time()
         with store.db:
@@ -303,7 +330,9 @@ def certify(store: Store, task_id: str, *, revalidate: bool = False) -> bool:
     valid = bool(check and review and check[0]["exit_code"] == 0 and review[0]["verdict"] == "pass" and
                  all(row["revision"] == head and row["fingerprint"] == fp for row in (check[0], review[0])))
     if valid and not revalidate:
-        store.write("UPDATE tasks SET status='verified',updated=? WHERE id=?", (time.time(), task_id))
+        # Rechecking valid evidence must not defeat concurrent stale-evidence invalidation.
+        store.write("UPDATE tasks SET status='verified',updated=? WHERE id=? AND updated=? AND status!='verified'",
+                    (time.time(), task_id, task['updated']))
         store.write("UPDATE inbox SET closed=? WHERE chat=? AND question LIKE 'Review required:%'",
                     (time.time(), task["chat"]))
     elif not valid and task["status"] == "verified":
@@ -325,38 +354,45 @@ def operator_verify(store: Store, task_id: str, argv: list[str], *, inbox_id=Non
     return verify(store, task_id, argv)
 
 
-def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None, inbox_revision=None) -> int:
+def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None, inbox_revision=None, reuse=False) -> int:
     task = store.task(task_id)
     if not task["chat"] or not argv:
         raise ValueError("Dispatch a task, then supply a check command")
     chat = store.chat(task["chat"])
     if chat["status"] == "running":
         raise ValueError("Wait for the worker before verifying")
-    with store.checking(chat["id"]):
-        if inbox_id is not None:
-            with store.db:
-                store.db.execute('BEGIN IMMEDIATE')
-                inbox_revision = require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
-        before = fingerprint(chat["cwd"])
-        try:
-            proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, timeout=timeout)
-            rc, output = proc.returncode, proc.stdout
-        except subprocess.TimeoutExpired:
-            rc, output = 124, "Verification timed out"
-        after = fingerprint(chat["cwd"])
-        if before != after:
-            rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
-        with store.db:
+    # Automatic completion callbacks share a lock and reuse only matching passing evidence.
+    with locked(store, 'automatic-check:' + task_id, wait=True) if reuse else nullcontext(True):
+        with store.checking(chat["id"]):
             if inbox_id is not None:
-                # Certification or dismissal may finish while the check is running.
-                store.db.execute('BEGIN IMMEDIATE')
-                require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
-            store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
-                VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
-        store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
-        certify(store, task_id)
-        return rc
+                with store.db:
+                    store.db.execute('BEGIN IMMEDIATE')
+                    inbox_revision = require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
+            before = fingerprint(chat["cwd"])
+            if reuse:
+                previous = store.rows('SELECT * FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task_id,))
+                if previous and previous[0]['exit_code'] == 0 and json.loads(previous[0]['command']) == argv and (
+                        previous[0]['revision'], previous[0]['fingerprint']) == before:
+                    return 0
+            try:
+                proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, timeout=timeout)
+                rc, output = proc.returncode, proc.stdout
+            except subprocess.TimeoutExpired:
+                rc, output = 124, "Verification timed out"
+            after = fingerprint(chat["cwd"])
+            if before != after:
+                rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
+            with store.db:
+                if inbox_id is not None:
+                    # Certification or dismissal may finish while the check is running.
+                    store.db.execute('BEGIN IMMEDIATE')
+                    require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
+                store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
+                    VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
+            store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
+            certify(store, task_id)
+            return rc
 
 
 def review(store: Store, task_id: str, skill: str, *, inbox_id=None, inbox_revision=None) -> str:
@@ -380,6 +416,39 @@ def review(store: Store, task_id: str, skill: str, *, inbox_id=None, inbox_revis
         if not store.rows("SELECT id FROM runs WHERE chat=?", (id_,)):
             store.write("DELETE FROM chats WHERE id=?", (id_,))
         raise
+
+
+def review_evidence(store, task_id):
+    task = store.task(task_id)
+    try:
+        head, source = fingerprint(store.chat(task['chat'])['cwd'])
+    except (OSError, ValueError):
+        return '\nOperator verification evidence is unavailable for the current worktree.\n'
+    checks = store.rows('SELECT * FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task_id,))
+    evidence = {'revision': head, 'fingerprint': source, 'interpreter': sys.executable}
+    if checks and (checks[0]['revision'], checks[0]['fingerprint']) == (head, source):
+        evidence['check'] = {key: checks[0][key] for key in ('command', 'exit_code', 'output')}
+    else:
+        evidence['check'] = None
+    return '\nOperator-recorded verification evidence for the current source tree:\n' + dumps(evidence) + '\n'
+
+
+def review_result(obj):
+    if obj.get('verdict') not in ('pass', 'fail', 'blocked') or not isinstance(obj.get('findings'), list):
+        raise ValueError('Reviewer returned an invalid verdict')
+    findings = []
+    for item in obj['findings']:
+        if isinstance(item, str):
+            findings.append(item)
+        elif isinstance(item, dict) and item.get('severity') in ('info', 'optional'):
+            continue
+        elif isinstance(item, dict) and isinstance(item.get('message'), str):
+            findings.append(item['message'])
+        else:
+            raise ValueError('Reviewer returned an invalid finding')
+    if obj['verdict'] == 'blocked' or (not findings and obj.get('verification') == 'unavailable'):
+        return 'blocked', []
+    return ('fail' if findings else obj['verdict']), findings
 
 
 def model_policy(root: Path, role: str) -> dict:
@@ -448,8 +517,10 @@ def run(store: Store, run_id: str) -> None:
     from . import lead_actions, lead_chat, planning
     worker_done, failed_review = None, None
     code, completed, final, proc = 1, False, "", None
-    review_before = fingerprint(chat["cwd"]) if job["kind"].startswith("review:") else None
+    review_before = None
     try:
+        if job['kind'].startswith('review:'):
+            review_before = fingerprint(chat['cwd'])
         policy = model_policy(store.root, chat["role"])
         if job["kind"] in ("plan", "autoplan"):
             if "find-skills" not in skills.catalog():
@@ -460,6 +531,8 @@ def run(store: Store, run_id: str) -> None:
         instruction = Path(chat["skill_path"]).read_text() if chat["skill_path"] else ""
         prefix = WORKER if chat["role"] == "worker" else REVIEW if chat["role"] == "reviewer" else (
             "You are the project lead. Inspect and advise; do not implement, spawn, merge or push.\n")
+        if job['kind'].startswith('review:'):
+            prefix += review_evidence(store, job['kind'].split(':', 1)[1])
         if chat["role"] == "worker" and store.rows("""SELECT t.id FROM tasks t
                 LEFT JOIN features f ON f.integration_task=t.id
                 WHERE t.chat=? AND (t.feature IS NOT NULL OR f.id IS NOT NULL)""",(chat["id"],)):
@@ -520,6 +593,8 @@ def run(store: Store, run_id: str) -> None:
                             if submission.get('question_id'):
                                 store.db.execute("UPDATE lead_questions SET status='answered' WHERE id=? AND response_run=?",
                                                  (submission['question_id'], run_id))
+                            if job.get('retry_key'):
+                                store.db.execute("UPDATE workflow_retries SET status='done' WHERE key=?", (job['retry_key'],))
                         job['pending_submission'] = None
                     if kind == "thread.started":
                         store.write("UPDATE chats SET thread=? WHERE id=?", (event.get("thread_id"), chat["id"]))
@@ -573,6 +648,12 @@ def run(store: Store, run_id: str) -> None:
                     skills.install_managed("https://github.com/obra/superpowers", review_skill)
             if review_skill:
                 skills.resolve(review_skill)
+            if job.get('triage_task') and (obj.get('tasks') or obj.get('features')):
+                raise ValueError('Stalled-task triage must operate on existing work or report a concrete blocker')
+            if job.get('triage_task') and isinstance(obj.get('operation'), dict):
+                if obj['operation'].get('task') not in (None, job['triage_task']):
+                    raise ValueError('Triage must operate on the original stalled task')
+                obj['operation']['task'] = job['triage_task']
             if "operation" in obj:
                 if job["kind"] == "plan" or obj.get("tasks") or obj.get("features"):
                     raise ValueError("Operations require a separate Lead request")
@@ -589,17 +670,18 @@ def run(store: Store, run_id: str) -> None:
             if isinstance(obj.get("question"), str) and obj["question"].strip():
                 queue_question(store, chat, obj["question"])
             else:
-                if obj.get("verdict") not in ("pass", "fail") or not isinstance(obj.get("findings"), list):
-                    raise ValueError("Reviewer returned an invalid verdict")
+                verdict, findings = review_result(obj)
                 after = fingerprint(chat["cwd"])
-                verdict = obj["verdict"] if after == review_before else "fail"
-                if obj["findings"]:
-                    verdict = "fail"
+                if after != review_before:
+                    verdict, findings = 'blocked', []
                 store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
                     VALUES(?,?,?,?,?,?)""", (task_id, chat["id"], verdict, *after, time.time()))
                 certify(store, task_id)
+                if verdict == 'blocked':
+                    from . import recovery
+                    recovery.schedule_review(store, chat, task_id, str(obj.get('notes') or obj.get('findings') or 'Source changed or verification unavailable'))
                 if verdict == "fail":
-                    failed_review = (task_id, [str(f) for f in obj["findings"]] or ["Reviewer did not pass the current revision"])
+                    failed_review = (task_id, findings or ["Reviewer did not pass the current revision"])
                     store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.", task_id=task_id, findings=obj["findings"])
         elif job["kind"].startswith("mediate:"):
             resolve_worker_question(store, job["kind"].split(":", 1)[1], parse_json(final))
@@ -620,11 +702,16 @@ def run(store: Store, run_id: str) -> None:
                 store.question(chat["id"], "Review required: worker finished; run /verify and /review before accepting.")
         if chat["parent"]:
             store.message(chat["parent"], "desk", f"{chat['name']} ({chat['id']}) finished.\n{final[:6000]}")
+        from . import recovery
+        recovery.complete(store, chat['id'], job['kind'])
         status = "idle" if chat["role"] == "lead" else "finished"
         store.write("UPDATE chats SET status=?,updated=? WHERE id=?", (status, time.time(), chat["id"]))
         store.write("UPDATE runs SET status='finished',ended=?,exit_code=? WHERE id=?", (time.time(), code, run_id))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         store.message(chat["id"], "error", str(exc))
+        if job['kind'].startswith('review:'):
+            from . import recovery
+            recovery.schedule_review(store, chat, job['kind'].split(':', 1)[1], str(exc))
         if job["kind"].startswith("mediate:"):
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (job["kind"].split(":", 1)[1],))
             if item["status"] == "routing":
@@ -637,6 +724,9 @@ def run(store: Store, run_id: str) -> None:
             if not restored and not job["kind"].startswith("mediate:"):
                 store.db.execute('INSERT INTO inbox(chat,question,created) VALUES(?,?,?)',
                                  (chat["id"], f"Run failed: {exc}", time.time()))
+        if not job['kind'].startswith(('review:', 'mediate:')):
+            from . import recovery
+            recovery.schedule_run(store, chat, job, str(exc))
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -660,6 +750,9 @@ def run(store: Store, run_id: str) -> None:
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             store.question(chat["id"], f"Workflow follow-up needs attention: {exc}")
         pump(store)
+        from . import recovery
+        if recovery.delivery_pending(store):
+            recovery.wake(store)
 
 
 def enqueue(store: Store, project_id: str) -> int:
@@ -670,6 +763,9 @@ def enqueue(store: Store, project_id: str) -> int:
 
 def pump(store: Store) -> int:
     from . import features, lead_chat
+    from . import recovery
+    recovery.sweep(store)
+    recovery.pump(store)
     lead_chat.pump(store)
     pump_questions(store)
     pump_reviews(store)
@@ -677,6 +773,9 @@ def pump(store: Store) -> int:
         features.advance(store, item["id"])
     started = 0
     for task in store.rows("SELECT t.* FROM tasks t LEFT JOIN features f ON t.feature=f.id WHERE t.status='queued' AND (f.id IS NULL OR f.status='building') ORDER BY t.created"):
+        from .planning import task_ready
+        if not task_ready(store, task):
+            continue
         try:
             dispatch(store, task["id"])
             started += 1
@@ -708,7 +807,7 @@ def estimate_cost(store: Store, counts: list[int], model: str | None = None) -> 
         return None
 
 
-def recover(store: Store) -> int:
+def recover(store: Store, *, wake=True) -> int:
     """Mark interrupted runners without signalling possibly recycled process IDs."""
     from . import lead_chat
     count = 0
@@ -734,11 +833,19 @@ def recover(store: Store) -> int:
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (run_["kind"].split(":", 1)[1],))
             if item["status"] == "routing" and not item["response_run"]:
                 escalate_question(store, item, "Lead was interrupted while considering: " + item["question"])
+        elif run_['kind'].startswith('review:'):
+            from . import recovery
+            recovery.schedule_review(store, store.chat(run_['chat']), run_['kind'].split(':', 1)[1], 'Reviewer runner was interrupted')
         elif not restored:
             store.question(run_["chat"], "Runner was interrupted. Inspect the worker tree and resume this chat.")
         count += 1
     recover_questions(store)
     lead_chat.pump(store)
+    from . import recovery
+    recovery.recover(store)
+    recovery.sweep(store)
+    if wake and recovery.delivery_pending(store):
+        recovery.wake(store)
     return count
 
 
@@ -760,15 +867,26 @@ def prepare_skills(root: Path, obj: dict) -> str:
 
 
 def pump_reviews(store: Store) -> None:
+    from . import lead_actions
     for item in store.rows("SELECT a.*, t.chat FROM automatic_reviews a JOIN tasks t ON t.id=a.task JOIN chats c ON c.id=t.chat WHERE a.attempted=0 AND t.status='needs_review' AND c.status != 'running'"):
         with store.db:
             claimed = store.db.execute("UPDATE automatic_reviews SET attempted=1 WHERE task=? AND attempted=0", (item["task"],)).rowcount
         if not claimed:
             continue
         try:
+            task = store.task(item['task'])
+            if task['feature']:
+                check = store.rows('SELECT revision,fingerprint,exit_code FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task['id'],))
+                current = fingerprint(store.chat(task['chat'])['cwd'])
+                if not check or check[0]['exit_code'] or (check[0]['revision'], check[0]['fingerprint']) != current:
+                    lead_actions.after_worker(store, task['id'])
+                    if store.task(task['id'])['status'] != 'needs_review':
+                        continue
             review(store, item["task"], item["skill"])
         except (ValueError, OSError) as exc:
-            if "Wait for the worker" in str(exc):
+            if any(message in str(exc) for message in (
+                    'Wait for the worker', 'Wait for the active worker or reviewer',
+                    'Wait for feature integration or publication')):
                 store.write("UPDATE automatic_reviews SET attempted=0 WHERE task=?", (item["task"],))
                 continue
             store.question(item["chat"], f"Automatic review could not start: {exc}. Use /review to retry.")

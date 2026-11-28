@@ -85,6 +85,9 @@ class Store:
                 status TEXT NOT NULL DEFAULT 'building', integration_task TEXT, depends_on TEXT REFERENCES features(id),
                 pr TEXT, input_revision TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '',
                 created REAL NOT NULL, updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS feature_dependencies (
+                feature TEXT NOT NULL REFERENCES features(id), prerequisite TEXT NOT NULL REFERENCES features(id),
+                PRIMARY KEY(feature,prerequisite));
             CREATE TABLE IF NOT EXISTS pull_requests (
                 url TEXT PRIMARY KEY, state TEXT, merge_commit TEXT, attempted REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
@@ -116,6 +119,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS feature_split_decisions (
                 inbox_id INTEGER PRIMARY KEY REFERENCES inbox(id), run TEXT NOT NULL REFERENCES runs(id),
                 plan TEXT NOT NULL, target_branch TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS workflow_retries (
+                key TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id), kind TEXT NOT NULL,
+                prompt TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS active_checks (
                 id TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id), pid INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS checks (
@@ -129,13 +136,15 @@ class Store:
         """)
 
         columns = {
-            "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
+            "runs": {"triage_task": "TEXT REFERENCES tasks(id)", "retry_key": "TEXT", "attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
             "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT",
                            "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT", "question_id": "TEXT REFERENCES lead_questions(id)",
                            "origin_chat": "TEXT REFERENCES chats(id)"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
-            "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
+            "workflow_retries": {"triage_task": "TEXT REFERENCES tasks(id)", "attachments": "TEXT NOT NULL DEFAULT '[]'"},
+            "features": {"draft_attempted": "REAL NOT NULL DEFAULT 0"},
+            "tasks": {"expected_files": "TEXT NOT NULL DEFAULT '[]'", "definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
                       "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},
             "inbox": {"retry_queue": "INTEGER", "answer_queue": "INTEGER", "task_id": "TEXT REFERENCES tasks(id)", "findings": "TEXT", "category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
         }

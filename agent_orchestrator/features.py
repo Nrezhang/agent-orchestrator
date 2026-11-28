@@ -13,6 +13,9 @@ from pathlib import Path
 from . import engine, inbox
 from .store import Store, dumps, locked, pr_url, uid
 
+DRAFT_NOTE = 'Implementation is available for inspection. Checks and independent review are pending.'
+VERIFIED_NOTE = 'Validation: configured feature check and independent review passed against the combined committed changes.'
+
 
 def check_command(store, project_id):
     """Checks come from operator configuration, never model-generated shell text."""
@@ -112,10 +115,38 @@ def _advance(store, feature_id):
             return
         item = feature(store, feature_id)
     if item["status"] == "building":
-        if active_runs(store, item):
-            return
         tasks = store.rows("SELECT status FROM tasks WHERE feature=?", (feature_id,))
         if not tasks or any(task["status"] != "verified" for task in tasks):
+            if time.time() - item['draft_attempted'] >= 120:
+                try:
+                    project = store.one('SELECT path FROM projects WHERE id=?', (item['project'],))
+                    github_repo(project['path'])
+                    revisions = draft_revisions(store, item)
+                    retry_key = 'draft:' + feature_id + ':' + dumps(revisions)
+                    if store.rows("SELECT key FROM workflow_retries WHERE key=? AND status='exhausted'", (retry_key,)):
+                        return
+                    if item['integration_task']:
+                        integration = store.task(item['integration_task'])
+                        cwd = store.chat(integration['chat'])['cwd']
+                        if store.rows("SELECT id FROM chats WHERE cwd=? AND status='running'", (cwd,)) or store.rows(
+                                'SELECT k.id FROM active_checks k JOIN chats c ON c.id=k.chat WHERE c.cwd=?', (cwd,)):
+                            return
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return
+                store.write('UPDATE features SET draft_attempted=? WHERE id=?', (time.time(), feature_id))
+                store.write("UPDATE features SET status='drafting' WHERE id=?", (feature_id,))
+                try:
+                    integrate(store, item, draft=True)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    store.write('UPDATE features SET error=? WHERE id=?', ('Draft publication pending: ' + str(exc)[:1600], feature_id))
+                    from . import recovery
+                    lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (item['project'],))
+                    recovery.schedule(store, 'draft:' + feature_id + ':' + dumps(revisions), lead['id'],
+                                      'draft:' + feature_id, '', str(exc))
+                finally:
+                    store.write("UPDATE features SET status='building' WHERE id=? AND status='drafting'", (feature_id,))
+            return
+        if active_runs(store, item):
             return
         with store.db:
             claimed = store.db.execute("""UPDATE features SET status='integrating',updated=? WHERE id=? AND status='building'
@@ -145,12 +176,43 @@ def _advance(store, feature_id):
             publish(store, item)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             block(store, item, exc)
+            from . import recovery
+            cwd = store.chat(task['chat'])['cwd']
+            head, source = engine.fingerprint(cwd)
+            recovery.schedule(store, f'publish:{feature_id}:{head}:{source}', task['chat'],
+                              'publish:' + feature_id, '', str(exc))
 
 
-def integrate(store, item):
-    revisions = member_revisions(store, item)
+def draft_revisions(store, item):
+    revisions = {}
+    for task in store.rows('SELECT * FROM tasks WHERE feature=? ORDER BY created', (item['id'],)):
+        if not task['chat']:
+            continue
+        chat = store.chat(task['chat'])
+        if chat['status'] == 'running' or engine.git(chat['cwd'], 'status', '--porcelain'):
+            continue
+        if engine.git(chat['cwd'], 'branch', '--show-current') != task['branch']:
+            raise ValueError('Implementation branch changed')
+        head = engine.git(chat['cwd'], 'rev-parse', 'HEAD')
+        engine.git(chat['cwd'], 'merge-base', '--is-ancestor', task['base'], head)
+        if head == task['base']:
+            continue
+        revisions[task['id']] = head
+    if not revisions:
+        raise ValueError('Waiting for implementation tasks')
+    return revisions
+
+
+def integrate(store, item, *, draft=False):
+    if draft and item['integration_task']:
+        integration = store.task(item['integration_task'])
+        integration_cwd = store.chat(integration['chat'])['cwd']
+        if store.rows("SELECT id FROM chats WHERE cwd=? AND status='running'", (integration_cwd,)) or store.rows(
+                'SELECT k.id FROM active_checks k JOIN chats c ON c.id=k.chat WHERE c.cwd=?', (integration_cwd,)):
+            raise ValueError('Waiting for the active integration worker, reviewer or check')
+    revisions = draft_revisions(store, item) if draft else member_revisions(store, item)
     command = json.loads(item["check_command"])
-    if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command):
+    if not draft and (not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command)):
         raise ValueError("Feature has no valid configured check; configure a check and retry")
     project = store.one("SELECT * FROM projects WHERE id=?", (item["project"],))
     cwd = store.root / "worktrees" / item["id"]
@@ -191,15 +253,41 @@ def integrate(store, item):
                 (dumps(revisions), time.time(), item["id"]))
     from .lead_actions import after_check_failure
     try:
+        github_repo(project['path'])
+        github = True
+    except ValueError:
+        github = False
+    remote = None
+    if github and not draft:
+        target = item['target_branch']
+        remote = 'refs/remotes/origin/' + target
+        try:
+            engine.git(cwd, 'check-ref-format', 'refs/heads/' + target)
+            engine.git(cwd, 'fetch', 'origin', 'refs/heads/' + target + ':' + remote)
+        except ValueError as exc:
+            block(store, item, 'Target refresh failed: ' + str(exc))
+            from . import recovery
+            head, source = engine.fingerprint(cwd)
+            recovery.schedule(store, f"integrate:{item['id']}:{head}:{source}",
+                              store.task(task_id)['chat'], 'integrate:' + item['id'], '', str(exc))
+            return
+    try:
         if engine.git(cwd, "status", "--porcelain"):
             raise ValueError("Integration has uncommitted changes or conflicts. Resolve and commit intended changes.")
         for revision in revisions.values():
             # Keep conflicts intact for a scoped repair worker; never reset files.
             engine.git(cwd, "merge", "--no-edit", "--no-ff", revision)
+        if remote:
+            engine.git(cwd, 'merge', '--no-edit', '--no-ff', remote)
     except ValueError as exc:
         unmerged = engine.git(cwd, "diff", "--name-only", "--diff-filter=U")
         detail = f"Merge conflicts in:\n{unmerged}" if unmerged else str(exc)
+        if draft:
+            raise ValueError(detail) from exc
         after_check_failure(store, task_id, ["Repair combined-feature integration and commit the resolution: " + detail], integration_locked=True)
+        return
+    if draft:
+        publish(store, feature(store, item['id']), draft=True)
         return
     if engine.verify(store, task_id, command):
         after_check_failure(store, task_id, ["Combined feature check failed. Inspect its recorded output and repair the combined feature."], integration_locked=True)
@@ -270,7 +358,7 @@ def _recover_operation(store, feature_id):
             (SELECT lower(state) FROM pull_requests WHERE url=pr_url(features.pr)
              AND state IN ('CLOSED','MERGED')), 'blocked'),
         error=CASE WHEN error='' THEN 'Interrupted during feature ' || status ELSE error END,
-        updated=? WHERE id=? AND status IN ('integrating','publishing')""", (time.time(), feature_id))
+        updated=? WHERE id=? AND status IN ('integrating','publishing','drafting')""", (time.time(), feature_id))
 
 
 @contextmanager
@@ -283,7 +371,7 @@ def monitor_prs(root, *, revalidate_tasks=False):
             while not stop.is_set():
                 try:
                     store.clear_interrupted_checks()
-                    for item in store.rows("SELECT id FROM features WHERE status IN ('integrating','publishing')"):
+                    for item in store.rows("SELECT id FROM features WHERE status IN ('integrating','publishing','drafting')"):
                         with locked(store, item["id"]) as acquired:
                             if acquired:
                                 with store.db:
@@ -313,20 +401,21 @@ def monitor_prs(root, *, revalidate_tasks=False):
         thread.join(timeout=0.2)
 
 
-def publish(store, item):
+def publish(store, item, *, draft=False):
     item = feature(store, item["id"])
-    if active_runs(store, item):
+    if not draft and active_runs(store, item):
         raise ValueError("Wait for all feature workers and reviewers before publication")
-    if member_revisions(store, item) != json.loads(item["input_revision"]):
+    revisions = draft_revisions(store, item) if draft else member_revisions(store, item)
+    if revisions != json.loads(item["input_revision"]):
         raise ValueError("Worker changes changed after integration. Retry to integrate and review the current code.")
     task = store.task(item["integration_task"])
     cwd = store.chat(task["chat"])["cwd"]
-    if engine.git(cwd, "status", "--porcelain") or not engine.certify(store, task["id"]):
+    if engine.git(cwd, "status", "--porcelain") or (not draft and not engine.certify(store, task["id"])):
         raise ValueError("Combined feature changed after verification; retry checks and review")
     repo = github_repo(cwd)
     revision = engine.git(cwd, "rev-parse", "HEAD")
     existing = json.loads(gh(cwd, "pr", "list", "--repo", repo, "--head", item["branch"],
-                             "--state", "all", "--json", "url,state,headRefName,baseRefName,isCrossRepository", "--limit", "100"))
+                             "--state", "all", "--json", "url,state,headRefName,baseRefName,isCrossRepository,isDraft,body", "--limit", "100"))
     if not isinstance(existing, list) or len(existing) > 1 or any(not isinstance(pr, dict) for pr in existing):
         raise ValueError("Could not identify a unique feature pull request")
     if item["pr"] and (not existing or pr_url(existing[0].get("url")) != pr_url(item["pr"])):
@@ -340,31 +429,43 @@ def publish(store, item):
     pr_prefix = f"https://github.com/{repo.lower()}/pull/"
     if existing and not (pr_url(existing[0].get("url")) or "").startswith(pr_prefix):
         raise ValueError("Existing PR URL does not match the origin repository")
-    if member_revisions(store, item) != json.loads(item["input_revision"]) or not engine.certify(store, task["id"]):
+    current = draft_revisions(store, item) if draft else member_revisions(store, item)
+    if current != revisions or (not draft and not engine.certify(store, task["id"])):
         raise ValueError("Feature evidence changed while preparing publication; retry")
+    if draft and existing and existing[0].get('isDraft') is False:
+        gh(cwd, 'pr', 'ready', existing[0]['url'], '--undo')
     # Never force-push: remote divergence must be inspected rather than overwritten.
     engine.git(cwd, "push", "origin", revision + ":refs/heads/" + item["branch"])
     if existing:
         url = existing[0]["url"]
     else:
-        body = (item["title"] + "\n\nValidation: configured feature check passed; independent review "
-                "passed against the combined committed changes.\n")
+        body = item['title'] + '\n\n' + (DRAFT_NOTE if draft else VERIFIED_NOTE) + '\n'
         with tempfile.TemporaryDirectory(prefix="feature-pr-", dir=store.root) as temporary:
             path = Path(temporary) / "body.txt"
             path.write_text(body)
             url = gh(cwd, "pr", "create", "--repo", repo, "--head", item["branch"],
                      "--base", item["target_branch"], "--title", item["title"][:200],
-                     "--body-file", str(path))
+                     "--body-file", str(path), *(["--draft"] if draft else []))
     url = pr_url(url)
     if not url or not url.startswith(pr_prefix):
         raise ValueError("GitHub did not return a pull request URL")
+    if not draft and existing and existing[0].get('isDraft'):
+        body = existing[0].get('body', '')
+        if DRAFT_NOTE in body:
+            with tempfile.TemporaryDirectory(prefix='feature-pr-', dir=store.root) as temporary:
+                path = Path(temporary) / 'body.txt'
+                path.write_text(body.replace(DRAFT_NOTE, VERIFIED_NOTE))
+                gh(cwd, 'pr', 'edit', url, '--body-file', str(path))
+        gh(cwd, 'pr', 'ready', url)
     with store.db:
         store.db.execute("""UPDATE features SET status=CASE (SELECT state FROM pull_requests WHERE url=?)
             WHEN 'MERGED' THEN 'merged' WHEN 'CLOSED' THEN 'closed' ELSE 'pr_open' END,
             pr=?,error='',updated=? WHERE id=?""", (url, url, time.time(), item["id"]))
         store.db.execute("UPDATE tasks SET pr=? WHERE feature=? OR id=?", (url, item["id"], task["id"]))
+    if draft:
+        store.write("UPDATE features SET status='building' WHERE id=? AND status='pr_open'", (item['id'],))
     lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (item["project"],))
-    store.message(lead["id"], "desk", f"Feature PR: {item['title']}\n{url}")
+    store.message(lead["id"], "desk", f"{'Draft PR' if draft else 'Feature PR'}: {item['title']}\n{url}")
 
 
 def retry(store, feature_id):
@@ -399,7 +500,7 @@ def _retry(store, feature_id):
         return item["pr"]
     if active_runs(store, item):
         raise ValueError("Wait for the feature's workers and reviewers before retrying")
-    if item.get("depends_on") and item["status"] == "waiting":
+    if item["status"] == "waiting":
         if not _release_dependencies(store, item):
             return "Feature is waiting for its prerequisite PR to merge into the target branch"
     command = check_command(store, item["project"])
@@ -430,30 +531,38 @@ def release_dependencies(store, feature_id):
 def _release_dependencies(store, item):
     if item["status"] != "waiting":
         return True
-    if not item.get("depends_on"):
-        return item["status"] != "waiting"
-    prerequisite = feature(store, item["depends_on"])
-    if prerequisite["project"] != item["project"]:
-        raise ValueError("Feature dependency belongs to another project")
-    if not prerequisite["pr"]:
+    dependencies = [row['prerequisite'] for row in store.rows(
+        'SELECT prerequisite FROM feature_dependencies WHERE feature=?', (item['id'],))]
+    if item.get('depends_on'):
+        dependencies.append(item['depends_on'])
+    if not dependencies:
+        return True
+    prerequisites = [feature(store, fid) for fid in dict.fromkeys(dependencies)]
+    if any(row['project'] != item['project'] for row in prerequisites):
+        raise ValueError('Feature dependency belongs to another project')
+    if any(not row['pr'] for row in prerequisites):
         return False
     project = store.one("SELECT * FROM projects WHERE id=?", (item["project"],))
     try:
-        url = pr_url(prerequisite["pr"])
-        refresh_pr(store, url)
-        result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (url,))
-        if result["state"] != "MERGED":
-            return False
-        commit = result["merge_commit"]
-        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
-            raise ValueError("Merged prerequisite PR did not report a merge commit")
-        if not url.startswith("https://github.com/" + github_repo(project["path"]).lower() + "/pull/"):
-            raise ValueError("Prerequisite PR does not match the origin repository")
+        commits = []
+        for prerequisite in prerequisites:
+            url = pr_url(prerequisite["pr"])
+            refresh_pr(store, url)
+            result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (url,))
+            if result["state"] != "MERGED":
+                return False
+            commit = result["merge_commit"]
+            if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+                raise ValueError("Merged prerequisite PR did not report a merge commit")
+            if not url.startswith("https://github.com/" + github_repo(project["path"]).lower() + "/pull/"):
+                raise ValueError("Prerequisite PR does not match the origin repository")
+            commits.append(commit)
         target = item["target_branch"]
         engine.git(project["path"], "check-ref-format", "refs/heads/" + target)
         remote = "refs/remotes/origin/" + target
         engine.git(project["path"], "fetch", "origin", "refs/heads/" + target + ":" + remote)
-        engine.git(project["path"], "merge-base", "--is-ancestor", commit, remote)
+        for commit in commits:
+            engine.git(project["path"], "merge-base", "--is-ancestor", commit, remote)
         base = engine.git(project["path"], "rev-parse", remote)
         if store.rows("SELECT id FROM tasks WHERE feature=? AND chat IS NOT NULL", (item["id"],)):
             raise ValueError("Cannot change a feature base after its workers have started")

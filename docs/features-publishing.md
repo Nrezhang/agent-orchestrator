@@ -42,21 +42,19 @@ exit status from an irrelevant command is not evidence of useful behavior.
 
 1. The Lead records a feature, its acceptance criteria, and a frozen Git base,
    then creates its implementation tasks with real installed skills.
-2. Independent workers start in separate worktrees. They report a file manifest;
+2. Workers with overlapping declared files are queued. Independent workers start in separate worktrees. They report a file manifest;
    Overseer commits those intended files deterministically before final checks
    and review. Unreported changes and stale evidence prevent integration.
 3. After the implementation tasks pass their checks and independent review,
    Overseer merges their committed revisions into the feature worktree. It does
    not merge into your main checkout or target branch.
-4. The configured check runs against the combined feature. An independent
+4. Before final verification, the latest target branch is fetched and merged into the combined feature. The configured check runs against the combined feature. An independent
    reviewer examines the combined diff and feature acceptance criteria.
 5. A failed combined check, review finding, or merge conflict routes a bounded
    repair attempt to the integration worker. It uses an implementation skill;
    the independent reviewer remains read-only. Exhausted repairs become a Lead
-   blocker with evidence. Conflict files are retained rather than reset.
-6. Only current passing combined evidence allows publication. Overseer pushes
-   the certified commit, then creates or updates the feature's existing open PR.
-   The Lead displays its URL. Merging the PR remains your choice.
+   triage turn with evidence. Infrastructure failures have a separate three-attempt retry budget. Conflict files are retained rather than reset.
+6. As soon as committed implementation is available, Overseer can push a draft PR with checks and review explicitly pending. It can contain a partial feature while other tasks run. The feature stays in building state. Current passing combined evidence permits pushing the certified revision and marking that same PR ready. Follow-ups return an existing ready PR to draft before unverified commits are pushed. The Lead displays its URL. Merging the PR remains your choice.
 
 Publication uses Git and the authenticated `gh` CLI, not instructions asking an
 agent to push. It requires one matching fetch/push origin on `github.com`, a
@@ -66,18 +64,15 @@ prompts or local paths.
 
 ## Dependencies and follow-ups
 
-A feature can wait for one prerequisite feature. Its workers are held until
+A feature can name one prerequisite explicitly. Declared file overlap can add multiple automatic prerequisites. Every prerequisite must merge before the dependent feature starts. Its workers are held until
 GitHub reports that prerequisite PR as merged **and** a fetched target branch
 contains the reported merge commit. Overseer then freezes the dependent feature's
 base at that fetched target revision. A closed but unmerged PR does not satisfy
 the dependency. Plan-only requests remain planned until explicitly dispatched.
 
-Dependency checks run during lifecycle processing and explicit feature retries,
-not during UI polling. If nothing else is running when you merge a prerequisite,
-retry the waiting feature to refresh its dependency status.
+Dependency checks run in the detached lifecycle maintainer and explicit feature retries. They continue when the terminal is closed. UI snapshots remain read-only.
 
-Follow-up implementation can start from the feature's verified integration
-revision and update the same open PR after fresh combined checks and review.
+Follow-up implementation starts from the latest passing integration revision. An early draft without an integration review uses its clean committed integration HEAD. Fresh combined checks and review gate the final update to that same PR.
 Before pushing a follow-up, Overseer checks that the branch lookup returns the
 recorded PR and that it is open. A missing or different PR blocks publication.
 Once GitHub confirms closure or merge, start a new feature for further work.
@@ -105,6 +100,8 @@ or invalidated evidence blocks publication instead of overwriting remote work.
 If checks were not configured when workers finished, configure them and retry
 the feature. Finished member tasks receive their missing or stale check/review
 evidence before integration; you do not need to verify each one manually.
+
+Publication failures are retried against the same committed revision and matching evidence with a persisted, bounded infrastructure budget. Source changes cancel stale retries. Reviewer transport failures, invalid verdict responses and unavailable verification use this same recovery mechanism independently of code repairs.
 
 Automatic publishing requires network access and a working `gh` installation.
 GitHub Enterprise hosts are not supported by this initial implementation.
