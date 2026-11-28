@@ -281,12 +281,18 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         app = OverseerApp(self.store, 'lead', demo=True)
         async with app.run_test(size=(140, 45)) as pilot:
             await pilot.pause()
+            async def refresh_after_poll():
+                while app.refreshing:
+                    await pilot.pause()
+                await app.refresh_state()
+
             for selector in ('#chat', '#agent-log'):
                 if selector == '#agent-log':
                     app.screen.clear_selection()
                     await pilot.click(app.cards['frontend'])
                     await pilot.pause()
                 log = app.query_one(selector, RichLog)
+
                 async def copy_row():
                     while True:
                         for i, line in enumerate(log.lines):
@@ -310,10 +316,10 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     copy.assert_called_once_with('COPY')
                 before = [line.text for line in log.lines]
                 self.store.message('lead' if selector == '#chat' else 'frontend', 'agent', 'New output during selection')
-                await app.refresh_state()
+                await asyncio.wait_for(refresh_after_poll(), timeout=3)
                 self.assertEqual([line.text for line in log.lines], before)
                 app.screen.clear_selection()
-                await app.refresh_state()
+                await asyncio.wait_for(refresh_after_poll(), timeout=3)
                 self.assertTrue(any('New output during selection' in line.text for line in log.lines))
 
     async def test_native_macos_copy_passes_exact_text_without_touching_clipboard(self):
