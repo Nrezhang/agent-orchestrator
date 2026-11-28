@@ -11,7 +11,8 @@ are excluded from reply matching.
 When the destination is unclear, even with one open question, choose the intended question or
 **New message to Lead**. For example, if `2` could be a retry count or an
 option number on a split proposal, the composer shows both questions.
-Escape keeps the text in the composer for editing.
+A phrase such as “Prevent duplicate worker dispatch” could be a requested pull
+request title or a new task. Choose where to send it, or press Escape to keep editing.
 If a question offers alternatives such as public or private, name your choice.
 A bare “yes” prompts for clarification. Choosing a question that has already
 closed leaves the reply unsent.

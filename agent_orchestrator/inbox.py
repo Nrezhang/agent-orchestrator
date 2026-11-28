@@ -124,8 +124,33 @@ def question_subject(item):
     return match[1].split()[-1] if match else ''
 
 
+DIRECT_REQUEST = re.compile(
+    r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|new request|new message)\b', re.I)
+
+
 def route_reply(items, text):
     """Return a bound decision ID or a list of questions needing clarification."""
+    number, candidates = match_reply(items, text)
+    if not text.strip() or DIRECT_REQUEST.match(text.strip()):
+        return number, candidates
+    # A requested piece of prose can itself read like a complete work request.
+    prose = [item for item in items if requests_wording(item)]
+    if prose:
+        return None, [item for item in items if item in prose or item in candidates or item['id'] == number]
+    return number, candidates
+
+
+def requests_wording(item):
+    if choices(item):
+        return False
+    field = r'(?:title|heading|headline|caption|description|summary|message|wording|text|label)'
+    question = item['question'].splitlines()[0].casefold()
+    return bool(re.fullmatch(field, question_subject(item)) or re.match(
+        rf'^(?:what (?:should|will|would) .+?\b{field} (?:to )?(?:be|say|read)|'
+        rf'(?:what is|provide|enter|specify) (?:the |a |an )?(?:[\w-]+ )*{field})[?.!]?$', question))
+
+
+def match_reply(items, text):
     if not items:
         return None, []
     reply = text.strip().casefold()
@@ -159,8 +184,7 @@ def route_reply(items, text):
         return (exact[0]['id'], []) if len(exact) == 1 else (None, exact)
     if not reply or reply.endswith('?'):
         return None, []
-    if re.match(r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|'
-                r'what|how|why|when|new request|new message)\b', reply):
+    if DIRECT_REQUEST.match(reply) or re.match(r'^(?:please[, ]+)?(?:what|how|why|when)\b', reply):
         return None, []
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)

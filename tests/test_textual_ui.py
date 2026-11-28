@@ -302,6 +302,36 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(title, clarification)
             self.assertEqual(composer.text, reply)
 
+    async def test_work_request_can_be_a_pull_request_title(self):
+        from textual.widgets import OptionList
+        title = self.store.question('lead', 'What should the pull request title be?', 'decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            draft = 'Prevent duplicate worker dispatch'
+            composer.load_text(draft)
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [title])
+            options = app.screen.query_one(OptionList)
+            self.assertEqual(str(options.get_option_at_index(1).prompt), 'New message to Lead')
+            self.assertEqual(composer.text, draft)
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            await pilot.press('escape')
+            self.assertEqual(composer.text, draft)
+            await pilot.press('enter', 'end', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], draft)
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            composer.load_text(draft)
+            composer.focus()
+            await pilot.press('enter', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (title,))['answer'], draft)
+
     async def test_ambiguous_enter_can_send_original_as_new_message(self):
         self.store.question('lead', 'Should exports be public?', category='decision')
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
