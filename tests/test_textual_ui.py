@@ -36,12 +36,15 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_retiring_linked_standalone_task_selects_its_lead_and_keeps_draft(self):
-        from agent_orchestrator import engine, features
+        from agent_orchestrator import commands, engine, features
         other = Path(self.temp.name) / 'aaa'
         other.mkdir()
         engine.project(self.store, other)
         url = 'https://github.com/test/repo/pull/3'
-        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (url + '/',))
+        legacy = 'https://github.com/Test/REPO/pull/3/#issuecomment-123'
+        commands.execute(self.store, 'lead', '/link t-design ' + legacy)
+        self.assertEqual(self.store.task('t-design')['pr'], url)
+        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (legacy,))
         app = OverseerApp(self.store, 'qa', demo=True)
         async with app.run_test() as pilot:
             await pilot.pause()

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import engine
-from .store import Store, dumps, uid
+from .store import Store, dumps, pr_url, uid
 
 
 def check_command(store, project_id):
@@ -197,7 +197,7 @@ def integrate(store, item):
 def github_repo(cwd):
     def repository(remote):
         match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?", remote)
-        return match[1] if match else None
+        return match[1].lower() if match else None
     remote = repository(engine.git(cwd, "remote", "get-url", "origin"))
     pushes = engine.git(cwd, "remote", "get-url", "--push", "--all", "origin").splitlines()
     if not remote or len(pushes) != 1 or repository(pushes[0]) != remote:
@@ -217,8 +217,8 @@ PR_REFRESH_SECONDS = 120
 
 
 def refresh_pr(store, url):
-    url = url.rstrip("/")
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", url):
+    url = pr_url(url)
+    if not url:
         return
     now = time.time()
     # Claim before calling gh so other consoles and lifecycle pumps share the throttle.
@@ -241,12 +241,12 @@ def refresh_pr(store, url):
         if store.db.execute("UPDATE pull_requests SET state=?,merge_commit=? WHERE url=? AND attempted=?",
                             (state, oid, url, now)).rowcount:
             status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}[state]
-            store.db.execute("""UPDATE features SET status=?,updated=? WHERE rtrim(pr, '/')=? AND status!=?
+            store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr_url(pr)=? AND status!=?
                 AND status IN ('pr_open','merged','closed')""", (status, now, url, status))
 
 
 @contextmanager
-def monitor_prs(root):
+def monitor_prs(root, *, revalidate_tasks=False):
     stop = threading.Event()
 
     def monitor():
@@ -254,6 +254,8 @@ def monitor_prs(root):
         try:
             while not stop.is_set():
                 try:
+                    if revalidate_tasks:
+                        store.revalidate_tasks()
                     for item in store.rows("""SELECT pr FROM features WHERE pr IS NOT NULL
                             UNION SELECT pr FROM tasks WHERE pr IS NOT NULL"""):
                         if stop.is_set():
@@ -299,8 +301,8 @@ def publish(store, item):
         raise ValueError("Existing PR does not match this feature's head and target branches")
     if existing and existing[0].get("isCrossRepository") is not False:
         raise ValueError("Existing PR head must belong to the origin repository, not a fork")
-    url_pattern = r"https://github\.com/" + re.escape(repo) + r"/pull/[0-9]+"
-    if existing and not re.fullmatch(url_pattern, str(existing[0].get("url", ""))):
+    pr_prefix = f"https://github.com/{repo.lower()}/pull/"
+    if existing and not (pr_url(existing[0].get("url")) or "").startswith(pr_prefix):
         raise ValueError("Existing PR URL does not match the origin repository")
     if member_revisions(store, item) != json.loads(item["input_revision"]) or not engine.certify(store, task["id"]):
         raise ValueError("Feature evidence changed while preparing publication; retry")
@@ -317,7 +319,8 @@ def publish(store, item):
             url = gh(cwd, "pr", "create", "--repo", repo, "--head", item["branch"],
                      "--base", item["target_branch"], "--title", item["title"][:200],
                      "--body-file", str(path))
-    if not re.fullmatch(url_pattern, url):
+    url = pr_url(url)
+    if not url or not url.startswith(pr_prefix):
         raise ValueError("GitHub did not return a pull request URL")
     with store.db:
         store.db.execute("UPDATE features SET status='pr_open',pr=?,error='',updated=? WHERE id=?",
@@ -384,7 +387,7 @@ def _release_dependencies(store, item):
         return False
     project = store.one("SELECT * FROM projects WHERE id=?", (item["project"],))
     try:
-        url = prerequisite["pr"].rstrip("/")
+        url = pr_url(prerequisite["pr"])
         refresh_pr(store, url)
         result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (url,))
         if result["state"] != "MERGED":
@@ -392,7 +395,7 @@ def _release_dependencies(store, item):
         commit = result["merge_commit"]
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise ValueError("Merged prerequisite PR did not report a merge commit")
-        if not url.startswith("https://github.com/" + github_repo(project["path"]) + "/pull/"):
+        if not url.startswith("https://github.com/" + github_repo(project["path"]).lower() + "/pull/"):
             raise ValueError("Prerequisite PR does not match the origin repository")
         target = item["target_branch"]
         engine.git(project["path"], "check-ref-format", "refs/heads/" + target)

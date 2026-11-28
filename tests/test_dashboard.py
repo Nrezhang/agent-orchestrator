@@ -101,7 +101,7 @@ class Dashboard(unittest.TestCase):
         for fid, number in [('design-feature', 1), ('second-feature', 2)]:
             store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
                 review_skill,status,pr,created,updated) VALUES(?,'p-demo',?,'','base','main',?,
-                'qa','pr_open',?,0,0)""", (fid, fid, fid, f'https://github.com/test/repo/pull/{number}'))
+                'qa','pr_open',?,0,0)""", (fid, fid, fid, f'https://github.com/Test/Repo/pull/{number}#discussion_r123'))
         for chat, parent, role in [('integration', 'lead', 'worker'), ('integration-qa', 'integration', 'reviewer')]:
             store.write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,status,created,updated)
                 VALUES(?,'p-demo',?,?,?,'qa','','','finished',0,0)""", (chat, parent, chat, role))

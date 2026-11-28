@@ -5,12 +5,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import engine, features
+from agent_orchestrator import cli, engine, features
 from agent_orchestrator.store import Store, dumps
 
 
@@ -284,6 +285,43 @@ class Features(unittest.TestCase):
             features.refresh_pr(restarted, url)
             failed.assert_called_once()
         self.assertEqual(restarted.one("SELECT state FROM pull_requests")['state'], 'CLOSED')
+
+    def test_restart_consolidates_legacy_cached_pr_aliases(self):
+        canonical = 'https://github.com/test/repo/pull/9'
+        self.store.write("PRAGMA user_version=0")
+        self.store.write("INSERT INTO pull_requests VALUES(?, 'CLOSED', NULL, 1)",
+                         ('https://github.com/Test/Repo/pull/9',))
+        self.store.write("INSERT INTO pull_requests VALUES(?, NULL, NULL, ?)", (canonical, time.time()))
+        reopened = Store(self.store.root)
+        self.addCleanup(reopened.close)
+        with patch.object(features, 'gh', side_effect=AssertionError('alias bypassed throttle')):
+            features.refresh_pr(reopened, canonical + '#issuecomment-123')
+        self.assertEqual(reopened.rows("SELECT url,state FROM pull_requests"),
+                         [{'url': canonical, 'state': 'CLOSED'}])
+
+    def test_web_monitor_invalidates_edited_verified_worktree(self):
+        task, cwd = self.worker('frontend')
+        initial_check = threading.Event()
+        revalidate = Store.revalidate_tasks
+
+        def check(store):
+            revalidate(store)
+            initial_check.set()
+
+        def dashboard(*args, **kwargs):
+            self.assertTrue(initial_check.wait(4))
+            self.assertEqual(self.store.task(task)['status'], 'verified')
+            (cwd / 'frontend.txt').write_text('edited after passing review')
+            until = time.monotonic() + 4
+            while self.store.task(task)['status'] == 'verified' and time.monotonic() < until:
+                time.sleep(.02)
+            board = self.store.snapshot(verify=False)
+            self.assertEqual(next(t['status'] for t in board['tasks'] if t['id'] == task), 'needs_review')
+
+        with patch.dict(os.environ, {'AGENT_ORCHESTRATOR_HOME': str(self.store.root)}), \
+                patch.object(Store, 'revalidate_tasks', check), patch.object(features, 'PR_REFRESH_SECONDS', .05), \
+                patch.object(cli.web, 'serve', dashboard):
+            self.assertEqual(cli.main(['web']), 0)
 
     def test_only_configured_argument_lists_are_checks(self):
         self.assertEqual(features.check_command(self.store, self.project['id']), self.check)

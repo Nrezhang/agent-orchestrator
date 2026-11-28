@@ -270,7 +270,7 @@ def fingerprint(cwd: str) -> tuple[str, str]:
     return head, digest.hexdigest()
 
 
-def certify(store: Store, task_id: str) -> bool:
+def certify(store: Store, task_id: str, *, revalidate: bool = False) -> bool:
     task = store.task(task_id)
     if not task["chat"]:
         return False
@@ -282,12 +282,13 @@ def certify(store: Store, task_id: str) -> bool:
     review = store.rows("SELECT * FROM reviews WHERE task=? ORDER BY id DESC LIMIT 1", (task_id,))
     valid = bool(check and review and check[0]["exit_code"] == 0 and review[0]["verdict"] == "pass" and
                  all(row["revision"] == head and row["fingerprint"] == fp for row in (check[0], review[0])))
-    if valid:
+    if valid and not revalidate:
         store.write("UPDATE tasks SET status='verified',updated=? WHERE id=?", (time.time(), task_id))
         store.write("UPDATE inbox SET closed=? WHERE chat=? AND question LIKE 'Review required:%'",
                     (time.time(), task["chat"]))
-    elif task["status"] == "verified":
-        store.write("UPDATE tasks SET status='needs_review',updated=? WHERE id=?", (time.time(), task_id))
+    elif not valid and task["status"] == "verified":
+        store.write("UPDATE tasks SET status='needs_review',updated=? WHERE id=? AND updated=? AND status='verified'",
+                    (time.time(), task_id, task["updated"]))
     return valid
 
 

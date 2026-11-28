@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "recover":
             print(f"Recovered {engine.recover(store)} interrupted runners")
         elif args.command == "web":
-            with features.monitor_prs(store.root):
+            with features.monitor_prs(store.root, revalidate_tasks=True):
                 web.serve(store.root, args.port, monitor_limits=True)
         elif args.command == "watch":
             with features.monitor_prs(store.root):

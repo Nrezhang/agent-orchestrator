@@ -8,7 +8,7 @@ def active_tree(db, chats):
         JOIN tasks t ON t.project=c.project AND t.chat=CASE c.role
             WHEN 'reviewer' THEN c.parent ELSE c.id END
         LEFT JOIN features f ON f.project=t.project AND (f.id=t.feature OR f.integration_task=t.id)
-        JOIN pull_requests pr ON pr.url=rtrim(CASE WHEN f.id IS NULL THEN t.pr ELSE f.pr END, '/')
+        JOIN pull_requests pr ON pr.url=pr_url(CASE WHEN f.id IS NULL THEN t.pr ELSE f.pr END)
         WHERE c.role IN ('worker','reviewer') AND c.status IN ('finished','idle')
           AND t.status IN ('needs_review','verified') AND pr.state IN ('MERGED','CLOSED')
           AND NOT EXISTS (SELECT 1 FROM lead_questions q WHERE q.worker=c.id AND q.status!='answered')

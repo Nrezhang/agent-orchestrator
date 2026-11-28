@@ -136,7 +136,7 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
                 raise ValueError("An existing feature needs a valid ID")
             if group.get("id"):
                 feature = store.one("""SELECT f.*, pr.state AS pr_state FROM features f
-                    LEFT JOIN pull_requests pr ON pr.url=rtrim(f.pr, '/')
+                    LEFT JOIN pull_requests pr ON pr.url=pr_url(f.pr)
                     WHERE f.id=? AND f.project=?""", (group["id"], project))
                 if feature["pr_state"] in ("CLOSED", "MERGED") or feature["status"] in ("closed", "merged"):
                     raise ValueError("This feature PR is closed or merged. Start a new feature for further work.")

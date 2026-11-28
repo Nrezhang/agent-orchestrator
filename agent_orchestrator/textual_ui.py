@@ -17,6 +17,7 @@ from textual.strip import Strip
 from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
+from .store import pr_url
 from .graph import active_tree
 from .inbox import present
 from .engine import account_limits
@@ -73,6 +74,7 @@ class ConversationLog(RichLog):
 def read_state(root: Path, selected: str, revisions: dict) -> dict:
     """Read a consistent snapshot on a worker thread, without migrations or verification."""
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
+    db.create_function('pr_url', 1, pr_url, deterministic=True)
     db.row_factory = sqlite3.Row
     try:
         db.execute('BEGIN')

@@ -117,8 +117,13 @@ Reopening a closed PR brings its team back on the next successful check.
 After GitHub confirms closure or merge, finished or idle agents whose tasks
 are awaiting review or verified leave the terminal tree and browser Graph and Board. This includes member
 workers, the integration worker, and their reviewers. Standalone tasks use the
-PR recorded with `/link`. URLs with and without a trailing slash share one lookup.
+PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
+all identify the same PR and share its lookup limit.
 Agents stay visible while they have an active run or an unanswered question. Selecting a retired agent
 returns you to its project’s Lead and preserves your draft. The ledger retains
 the tasks, checks, reviews, transcripts and worktree paths, and the worktrees
 stay on disk.
+
+While the dashboard is open, Overseer also rechecks verified worktrees in the
+background. If the files change after a passing review, the Board shows that
+the task needs review at the next evidence check.

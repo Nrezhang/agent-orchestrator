@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import time
 import uuid
 from pathlib import Path
+
+
+def pr_url(value):
+    """GitHub PR identity shared by ledger joins, /link, and gh lookups."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)/pull/0*([1-9][0-9]*)/*(?:[?#].*)?",
+                         value, re.IGNORECASE | re.ASCII)
+    if match:
+        return f"https://github.com/{match[1].lower()}/pull/{match[2]}"
 
 
 def data_dir() -> Path:
@@ -23,6 +35,7 @@ class Store:
         self.root = (root or data_dir()).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.root / "orchestrator.sqlite3", timeout=20)
+        self.db.create_function("pr_url", 1, pr_url, deterministic=True)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -106,6 +119,21 @@ class Store:
                     for name in definitions.keys() - existing:
                         self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definitions[name]}")
 
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                # Older monitors could cache the same PR under several case variants.
+                for row in self.rows("SELECT DISTINCT pr_url(url) key FROM pull_requests WHERE url!=pr_url(url)"):
+                    key = row["key"]
+                    cached = self.one("""SELECT state,merge_commit,MAX(attempted) OVER () attempted_at
+                        FROM pull_requests WHERE pr_url(url)=?
+                        ORDER BY state IS 'MERGED' DESC, (state IS 'MERGED' AND merge_commit IS NOT NULL) DESC,
+                                 state IS NOT NULL DESC, attempted DESC LIMIT 1""", (key,))
+                    self.db.execute("DELETE FROM pull_requests WHERE pr_url(url)=?", (key,))
+                    self.db.execute("INSERT INTO pull_requests(url,state,merge_commit,attempted) VALUES(?,?,?,?)",
+                                    (key, cached["state"], cached["merge_commit"], cached["attempted_at"]))
+                self.db.execute("PRAGMA user_version=1")
+
     def rows(self, sql: str, args: tuple = ()) -> list[dict]:
         return [dict(row) for row in self.db.execute(sql, args)]
 
@@ -149,14 +177,18 @@ class Store:
         return self.rows("SELECT * FROM tasks " + ("WHERE project=? " if project else "") +
                          "ORDER BY created", (project,) if project else ())
 
-    def snapshot(self, verify: bool = True) -> dict:
+    def revalidate_tasks(self) -> None:
         from .engine import certify
+        for task in self.rows("SELECT id,updated FROM tasks WHERE status='verified'"):
+            try:
+                certify(self, task["id"], revalidate=True)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                self.write("UPDATE tasks SET status='needs_review' WHERE id=? AND updated=? AND status='verified'",
+                           (task["id"], task["updated"]))
+
+    def snapshot(self, verify: bool = True) -> dict:
         if verify:
-            for task in self.rows("SELECT * FROM tasks WHERE status='verified'"):
-                try:
-                    certify(self, task["id"])
-                except (ValueError, OSError):
-                    self.write("UPDATE tasks SET status='needs_review' WHERE id=?", (task["id"],))
+            self.revalidate_tasks()
         now = time.time()
         usage = self.one("""SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens,
