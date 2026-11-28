@@ -119,6 +119,10 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
         db.close()
 
 
+def skill_label(chat):
+    return f"Skill: {chat['skill']}" if chat['skill'] else 'No skill assigned'
+
+
 def branch_paths(chats):
     """Continuation rails follow the normalized parent tree, including review branches."""
     children = {}
@@ -205,8 +209,16 @@ class AgentCard(Static, can_focus=True):
             super().__init__()
             self.chat_id = chat_id
 
-    def __init__(self, chat_id):
+    def __init__(self, chat_id, role):
         super().__init__(classes='agent-card', markup=False)
+        roles = {
+            'lead': ('Planner', '#b794f6'),
+            'worker': ('Implementer', '#49dbe8'),
+            'reviewer': ('Reviewer', '#ffbf47'),
+        }
+        if role in roles:
+            self.border_subtitle, color = roles[role]
+            self.styles.border_left = ('heavy', color)
         self.chat_id = chat_id
         self.last_content = None
 
@@ -252,9 +264,8 @@ class OverseerApp(App):
     .branch-lines { height: 1; }
     .agent-card { width: 1fr; height: auto; min-height: 6; border: round $panel; padding: 0 1; margin-bottom: 1; }
     .agent-card:hover { border: round $primary; }
-    .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
     .agent-card.attention { border: round $warning; }
-    .agent-card.attention:focus { border: heavy $accent; }
+    .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
     #questions { height: 1fr; }
@@ -486,7 +497,7 @@ class OverseerApp(App):
         self.update_log('chat', self.lead_id, 'Lead')
         selected = next((c for c in self.state['chats'] if c['id'] == self.selected), None)
         if selected:
-            self.query_one('#agent-name', Static).update(selected['name'])
+            self.query_one('#agent-name', Static).update(f"{selected['name']} · {skill_label(selected)}")
             self.update_log('agent-log', self.selected, selected['name'])
         log = self.query_one('#questions', RichLog)
         width = log.scrollable_content_region.width
@@ -515,7 +526,7 @@ class OverseerApp(App):
             self.tree_signature = signature
             container = self.query_one('#cards', VerticalScroll)
             await container.remove_children()
-            self.cards = {id_: AgentCard(id_) for id_ in ids}
+            self.cards = {c['id']: AgentCard(c['id'], c['role']) for c in chats}
             await container.mount(*(Horizontal(BranchLines(paths[id_]), self.cards[id_], classes='agent-row') for id_ in ids))
         for chat in chats:
             card = self.cards[chat['id']]
@@ -527,10 +538,12 @@ class OverseerApp(App):
             parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
             relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
             summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
-            content = (chat['name'], readable_status(status), relation, summary)
+            skill = skill_label(chat)
+            content = (chat['name'], readable_status(status), relation, summary, skill)
             if card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
+                body.append(skill + '\n')
                 body.append(content[1] + '\n', style='yellow' if status in ('failed', 'blocked', 'changes_needed', 'interrupted') else 'cyan')
                 body.append(content[2] + '\n', style='dim')
                 body.append(content[3])

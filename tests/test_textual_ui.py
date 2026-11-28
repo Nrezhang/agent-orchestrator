@@ -125,6 +125,38 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.query_one('#team-tabs', TabbedContent).active, 'questions-pane')
             self.assertIn('pasted', composer.text)
 
+    async def test_chat_skills_on_cards_and_in_activity(self):
+        def visible_text(widget):
+            return ''.join(widget.render_line(y).text.strip() for y in range(widget.size.height))
+
+        self.store.write("UPDATE chats SET skill='textual-tui' WHERE id='design'")
+        self.store.write("UPDATE chats SET skill='find-bugs' WHERE id='qa'")
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(48, 60)) as pilot:
+            await pilot.pause()
+            heading = app.query_one('#agent-name')
+            for chat_id, name, skill in [('design', 'Design the workspace', 'textual-tui'),
+                                         ('qa', 'Review keyboard access', 'find-bugs')]:
+                card = app.cards[chat_id]
+                self.assertIn('Skill: ' + skill, visible_text(card))
+                card.focus()
+                await pilot.press('enter')
+                self.assertEqual(app.query_one('#team-tabs').active, 'activity')
+                self.assertEqual(str(heading.render()), f'{name} · Skill: {skill}')
+                await pilot.press('escape')
+
+            long_skill = 'accessibility-' * 6 + 'review'
+            for skill in (long_skill, ''):
+                self.store.write("UPDATE chats SET skill=? WHERE id='qa'", (skill,))
+                await app.refresh_state()
+                await pilot.pause()
+                expected = skill or 'No skill assigned'
+                self.assertIn(expected, visible_text(card))
+                card.focus()
+                await pilot.press('enter')
+                self.assertIn(expected, visible_text(heading))
+                await pilot.press('escape')
+
     async def test_agent_click_back_full_output_and_draft(self):
         self.store.message('frontend', 'tool', 'raw tool marker')
         app = OverseerApp(self.store, 'lead', demo=True)
@@ -515,6 +547,33 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await app.refresh_state()
             self.assertTrue(any('New hidden message' in line.text for line in log.lines))
             self.assertTrue(all(line.cell_length <= log.scrollable_content_region.width for line in log.lines))
+
+    async def test_role_accents_persist_with_attention_focus_and_selection(self):
+        self.store.write("UPDATE chats SET status='failed' WHERE id='qa'")
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            screenshot = app.export_screenshot()
+            for chat, label, color in [('lead', 'Planner', '#B794F6'),
+                                       ('frontend', 'Implementer', '#49DBE8'),
+                                       ('qa', 'Reviewer', '#FFBF47')]:
+                card = app.cards[chat]
+                self.assertIn(label, screenshot)
+                self.assertEqual(card.border_subtitle, label)
+                self.assertEqual(card.styles.border_left[1].hex, color)
+
+            review = app.cards['qa']
+            self.assertIn('Needs attention', str(review.render()))
+            self.assertIn('Selected', review.border_title)
+            self.assertEqual(review.styles.border_top[0], 'heavy')
+            worker = app.cards['frontend']
+            worker.focus()
+            await pilot.hover(worker)
+            await pilot.pause()
+            self.assertIs(app.focused, worker)
+            self.assertEqual(worker.styles.border_top[0], 'heavy')
+            self.assertEqual(worker.styles.border_left[1].hex, '#49DBE8')
+            self.assertEqual(review.styles.border_top[0], 'heavy')
 
     async def test_tree_connectors_follow_workers_and_nested_reviews(self):
         from agent_orchestrator.textual_ui import BranchLines, branch_paths
