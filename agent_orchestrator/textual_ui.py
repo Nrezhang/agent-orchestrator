@@ -258,6 +258,7 @@ class OverseerApp(App):
         self.state = {}
         self.revisions, self.messages, self.rendered = {}, {}, {}
         self.cards, self.drafts = {}, {}
+        self.failed_messages = {}
         self.tree_signature = None
         self.lead_id = None
         self.raw_output = False
@@ -283,6 +284,7 @@ class OverseerApp(App):
                 yield Composer(id='composer', soft_wrap=True, tab_behavior='focus')
                 with Horizontal(id='compose-actions'):
                     yield Static('Enter sends · Shift-Enter new line', id='compose-help')
+                    yield Button('Retry unsent', id='retry')
                     yield Button('Send', id='send', variant='primary')
                 yield Static('', id='notice', markup=False)
             with Vertical(id='team'):
@@ -300,6 +302,7 @@ class OverseerApp(App):
         yield Footer()
 
     async def on_mount(self):
+        self.query_one('#retry').display = False
         self.query_one('#decision-select').display = False
         self.query_one('#decision-option').display = False
         self.query_one('#decision-question').display = False
@@ -339,7 +342,7 @@ class OverseerApp(App):
             if state['projects'] != self.state.get('projects'):
                 names = Counter(p['name'] for p in state['projects'])
                 with selector.prevent(Select.Changed):
-                    selector.set_options([(p['name'] if names[p['name']] == 1 else p['path'], p['id'])
+                    selector.set_options([(Text(p['name'] if names[p['name']] == 1 else p['path']), p['id'])
                                           for p in state['projects']])
                     selector.value = state['lead']['project']
                     selector.disabled = False
@@ -416,7 +419,15 @@ class OverseerApp(App):
         composer.load_text(self.drafts.get(self.draft_key(), ''))
         self.render_decision()
 
+    def update_retry(self):
+        pending = self.failed_messages.get(self.draft_key(), [])
+        button = self.query_one('#retry', Button)
+        button.display = bool(pending)
+        button.disabled = self.sending
+        button.tooltip = Text(pending[0]) if pending else None
+
     def render_decision(self):
+        self.update_retry()
         decision = next((q for q in self.pending_decisions() if q['id'] == self.decision_id), None)
         self.query_one('#composer').border_title = f'Reply to decision #{self.decision_id}' if decision else 'Message Lead'
         question = self.query_one('#decision-question', Static)
@@ -602,9 +613,15 @@ class OverseerApp(App):
 
     @on(Composer.Send)
     @on(Button.Pressed, '#send')
-    def send_message(self):
+    @on(Button.Pressed, '#retry')
+    def send_message(self, event=None):
         composer = self.query_one('#composer', Composer)
-        text = composer.text.strip()
+        retry = isinstance(event, Button.Pressed) and event.button.id == 'retry'
+        draft_key = self.draft_key()
+        pending = self.failed_messages.get(draft_key)
+        if retry and not pending:
+            return
+        text = pending[0] if retry else composer.text.strip()
         if (not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected
                 or self.query_one('#project-select', Select).value != self.state['lead']['project']):
             return
@@ -616,35 +633,43 @@ class OverseerApp(App):
             return
         self.sending = True
         target = self.lead_id
-        draft_key = self.draft_key()
         original = text
         if self.decision_id:
             text = f'/answer {self.decision_id} {text}'
-        composer.load_text('')
-        self.drafts[draft_key] = ''
+        if not retry:
+            composer.load_text('')
+            self.drafts[draft_key] = ''
+        self.update_retry()
         self.query_one('#send', Button).disabled = True
         self.query_one('#notice', Static).update('Sending to Lead…')
-        self.run_worker(self.deliver(target, text, original, draft_key), exit_on_error=False)
+        self.run_worker(self.deliver(target, text, original, draft_key, retry), exit_on_error=False)
 
-    async def deliver(self, target, text, original=None, draft_key=None):
+    async def deliver(self, target, text, original, draft_key, retry):
         try:
             await asyncio.to_thread(background, self.root, target, text)
-            if target != self.lead_id or not self.query('#notice'):
-                return
-            self.query_one('#notice', Static).update('')
-            await self.refresh_state()
         except Exception as exc:
-            if not self.drafts.get(draft_key or target):
-                self.drafts[draft_key or target] = original or text
-            if target != self.lead_id or not self.query('#notice'):
-                return
-            if self.draft_key() == (draft_key or target) and not self.query_one('#composer', Composer).text:
-                self.query_one('#composer', Composer).load_text(original or text)
-            self.query_one('#notice', Static).update('Could not send: ' + str(exc))
+            active = self.draft_key() == draft_key and self.query('#composer')
+            composer = self.query_one('#composer', Composer) if active else None
+            if not retry:
+                if (composer.text if composer is not None else self.drafts.get(draft_key)):
+                    self.failed_messages.setdefault(draft_key, []).append(original)
+                elif composer is not None:
+                    composer.load_text(original)
+                else:
+                    self.drafts[draft_key] = original
+            if active:
+                self.query_one('#notice', Static).update('Could not send: ' + str(exc))
+        else:
+            if retry:
+                self.failed_messages[draft_key].pop(0)
+            if target == self.lead_id and self.query('#notice'):
+                self.query_one('#notice', Static).update('')
+                await self.refresh_state()
         finally:
             self.sending = False
             for button in self.query('#send'):
                 button.disabled = False
+                self.update_retry()
 
 
 def launch(store, selected, demo=False):

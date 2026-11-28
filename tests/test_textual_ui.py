@@ -191,7 +191,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.query_one(Composer).text, 'draft')
 
     async def test_project_selector_scopes_team_conversations_decisions_and_drafts(self):
-        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/alpha', 'alpha'))
+        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/[blue]demo', '[blue]demo'))
         self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
                             VALUES('other-lead','other','Lead','lead','find-skills','','/example/alpha',1,1)""")
         self.store.message('other-lead', 'agent', 'Alpha conversation')
@@ -219,6 +219,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.click(project)
                 await pilot.press('up', 'enter')
                 self.assertEqual((project.value, app.selected, app.lead_id), ('other', 'other-lead', 'other-lead'))
+                self.assertEqual(project.query_one('#label').render().plain, '[blue]demo')
                 self.assertEqual(list(app.cards), ['other-lead'])
                 self.assertIn('0 working', str(app.query_one('#heading').render()))
                 self.assertIn('All projects · In 12,400', str(app.query_one('#usage').render()))
@@ -275,6 +276,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.load_text('Launchpad message')
                 app.send_message()
                 self.assertTrue(await asyncio.to_thread(sending.wait, 3))
+                composer.load_text('Launchpad follow-up')
                 with patch('agent_orchestrator.textual_ui.read_state', side_effect=slow_read):
                     pending = asyncio.create_task(app.refresh_state())
                     try:
@@ -298,7 +300,15 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 app.send_message()  # The selector changed before its snapshot was loaded.
                 await pilot.pause()
                 send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
-                self.assertEqual(composer.text, 'Launchpad message')
+                self.assertEqual(composer.text, 'Launchpad follow-up')
+                self.assertTrue(app.query_one('#retry').display)
+                send.side_effect = None
+                await pilot.click('#retry')
+                await app.workers.wait_for_complete()
+                self.assertEqual(send.call_count, 2)
+                send.assert_called_with(app.root, 'lead', 'Launchpad message')
+                self.assertFalse(app.query_one('#retry').display)
+                self.assertEqual(composer.text, 'Launchpad follow-up')
 
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading
