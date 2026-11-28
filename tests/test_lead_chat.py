@@ -24,6 +24,28 @@ class LeadChat(unittest.TestCase):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
                          (name, 'lead', name, 'chat', 'running', time.time()))
 
+    def test_plain_option_label_does_not_remap_numeric_stored_value(self):
+        options = [{'label': 'Small', 'value': '2'}, {'label': 'Large', 'value': '20'}]
+        number = self.store.question('lead', 'Which size?', 'decision', options=options)
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'Small')
+        self.assertEqual(self.store.one('SELECT decision_answer FROM lead_queue WHERE decision_id=?', (number,))['decision_answer'], '2')
+
+    def test_plain_reply_uses_the_existing_durable_answer_path(self):
+        number = self.store.question('lead', 'Which database?', 'decision', options=['SQLite', 'Postgres'])
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'Use SQLite')
+        self.assertEqual(self.store.one('SELECT decision_answer FROM lead_queue WHERE decision_id=?', (number,))['decision_answer'], 'SQLite')
+        self.assertIn('Selected answer: SQLite', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+
+    def test_ambiguous_reply_keeps_decisions_open_and_does_not_queue(self):
+        first = self.store.question('lead', 'Which size should the report use?', 'decision', options=['Small', 'Large'])
+        second = self.store.question('lead', 'Choose a size for the preview.', 'decision')
+        with self.assertRaisesRegex(ValueError, 'Choose the question'):
+            commands.execute(self.store, 'lead', 'Small')
+        self.assertEqual(self.store.rows('SELECT * FROM lead_queue'), [])
+        self.assertEqual(len(self.store.rows('SELECT * FROM inbox WHERE closed IS NULL AND id IN (?,?)', (first, second))), 2)
+
     def test_busy_lead_keeps_messages_in_fifo_across_reopen(self):
         self.running('r-busy')
         with patch('agent_orchestrator.engine.start') as start:
@@ -47,6 +69,70 @@ class LeadChat(unittest.TestCase):
             self.store.write("UPDATE runs SET status='finished' WHERE chat='lead'")
             lead_chat.pump(self.store)
             self.assertEqual(launch.call_args.args[2], 'Second new request')
+
+    def test_exact_option_includes_open_ended_topic_matches(self):
+        from agent_orchestrator.inbox import route_reply
+        reports = {'id': 1, 'question': 'Which database should reports use?',
+                   'options': ['SQLite', 'Postgres']}
+        for question in ('Choose a database for events.', 'Name a database for events.',
+                         'Specify a database for events.', 'Describe the database for events.'):
+            events = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
+                    self.assertEqual(route_reply([reports], reply), (1, []))
+                    self.assertEqual(route_reply([events], reply), (2, []))
+                    self.assertEqual(route_reply([reports, events], reply), (None, [reports, events]))
+
+    def test_unclassified_option_subject_requires_destination_selection(self):
+        from agent_orchestrator.inbox import route_reply
+        preview = {'id': 2, 'question': 'Which size should the preview use?', 'options': []}
+        for question in ('Choose a size for the report.', 'Name a size for the report.',
+                         'Specify the report size.', 'Set the report size.'):
+            report = {'id': 1, 'question': question, 'options': ['Small', 'Large']}
+            with self.subTest(question=question):
+                for reply in ('Small', 'Large', 'Use Small'):
+                    self.assertEqual(route_reply([report], reply), (1, []))
+                    self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
+                    self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
+
+    def test_unclassified_free_text_subject_remains_an_exact_option_candidate(self):
+        from agent_orchestrator.inbox import route_reply
+        report = {'id': 1, 'question': 'Which size should the report use?', 'options': ['Small', 'Large']}
+        for question in ('Choose a size for the preview.', 'Name a size for the preview.',
+                         'Specify the preview size.', 'Describe the preview size.'):
+            preview = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('Small', 'Large', 'Use Small'):
+                    self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
+                    self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
+
+    def test_inline_alternatives_keep_plausible_open_ended_destinations(self):
+        from agent_orchestrator.inbox import route_reply
+        report = {'id': 1, 'question': 'Should the reports use Small or Large?', 'options': []}
+        for question in ('Which size should the preview use?', 'Choose a size for the preview.'):
+            preview = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('Small', 'Large'):
+                    self.assertEqual(route_reply([report], reply), (1, []))
+                    self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
+                    self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
+        report['question'] = 'Should the reports use SQLite or Postgres?'
+        preview['question'] = 'Which color should the preview use?'
+        self.assertEqual(route_reply([report, preview], 'SQLite'), (1, []))
+
+    def test_typed_values_keep_unclassified_destinations_with_or_without_options(self):
+        from agent_orchestrator.inbox import route_reply
+        for options in (['SQLite', 'Postgres'], []):
+            reports = {'id': 1, 'question': 'Which database should reports use?', 'options': options}
+            for question in ('Choose a storage engine for events.', 'Name a storage engine for events.',
+                             'Specify the storage engine for events.', 'Describe the storage engine for events.',
+                             'Which storage engine should events use?'):
+                events = {'id': 2, 'question': question, 'options': []}
+                with self.subTest(options=options, question=question):
+                    for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
+                        self.assertEqual(route_reply([reports], reply), (1, []))
+                        self.assertEqual(route_reply([reports, events], reply), (None, [reports, events]))
+                        self.assertEqual(route_reply([events, reports], reply), (None, [events, reports]))
 
     def test_new_message_does_not_answer_pending_decision(self):
         decision = self.store.question('lead', 'Which scope?', category='decision')

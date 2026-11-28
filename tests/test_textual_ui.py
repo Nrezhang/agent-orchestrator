@@ -40,6 +40,29 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
+    async def test_activity_send_targets_agent_and_preserves_navigation_drafts(self):
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(140, 60)) as pilot:
+                await app.open_agent(AgentCard.Open('frontend'))
+                editor = app.query_one('#activity-composer')
+                editor.load_text('First worker instructions')
+                await app.open_agent(AgentCard.Open('design'))
+                editor.load_text('Design draft')
+                await app.open_agent(AgentCard.Open('frontend'))
+                self.assertEqual(editor.text, 'First worker instructions')
+                editor.action_send()
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'frontend', 'First worker instructions', [])
+                self.assertEqual(editor.text, '')
+                await app.open_agent(AgentCard.Open('design'))
+                self.assertEqual(editor.text, 'Design draft')
+                send.side_effect = ValueError('Busy')
+                editor.action_send()
+                await app.workers.wait_for_complete()
+                self.assertEqual(editor.text, 'Design draft')
+                self.assertIn('Busy', app.query_one('#activity-notice').render().plain)
+
     async def test_status_labels_and_colors_follow_the_ledger_and_selection(self):
         from textual.style import Style
 
