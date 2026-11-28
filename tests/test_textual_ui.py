@@ -85,10 +85,10 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await check('qa', 'Turn finished', 'green')
             self.store.write("INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts) "
                              "VALUES('t-design','qa','fail','rev','snapshot',1)")
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             await check('qa', 'Changes needed', 'red')
             self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             await check('design', 'Verified (recorded)', 'light_sea_green')
 
     async def test_status_labels_remain_visible_without_color(self):
@@ -116,7 +116,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await check('design', 'Awaiting review')
                 await check('qa', 'Turn finished')
                 self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 await check('design', 'Verified (recorded)')
 
     async def test_retiring_linked_standalone_task_selects_its_lead_and_keeps_draft(self):
