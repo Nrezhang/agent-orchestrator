@@ -87,6 +87,34 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await app.refresh_state()
             await check('design', 'Verified (recorded)', 'light_sea_green')
 
+    async def test_status_labels_remain_visible_without_color(self):
+        self.store.write("UPDATE chats SET status='finished' WHERE id='qa'")
+        with patch.dict(os.environ, {'NO_COLOR': '1'}):
+            app = OverseerApp(self.store, 'lead', demo=True)
+            async with app.run_test(size=(140, 50)) as pilot:
+                self.assertTrue(app.no_color)
+
+                async def check(chat, label):
+                    await app.open_agent(AgentCard.Open(chat))
+                    await pilot.pause()
+                    self.assertIn(label, app.query_one('#agent-name').render().plain)
+                    app.action_all_agents()
+                    card = app.cards[chat]
+                    card.focus()
+                    await pilot.pause()
+                    self.assertTrue(card.has_class('selected'))
+                    x, y = card.content_region.offset
+                    cells = app.screen._compositor.render_strips()[y + 1].crop(x, x + len(label))
+                    self.assertEqual(cells.text, label)
+
+                await check('lead', 'Ready')
+                await check('frontend', 'Working')
+                await check('design', 'Awaiting review')
+                await check('qa', 'Turn finished')
+                self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+                await app.refresh_state()
+                await check('design', 'Verified (recorded)')
+
     async def test_usage_bar_refreshes_totals_and_marks_partial_cost(self):
         from agent_orchestrator.textual_ui import usage_text
         from textual.widgets import Static
