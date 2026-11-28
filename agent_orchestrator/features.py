@@ -53,7 +53,9 @@ def locked(store, feature_id, wait=False):
 
 def block(store, item, error):
     text = str(error)[:2000]
-    store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?",
+    store.write("""UPDATE features SET status=COALESCE(
+                    (SELECT lower(state) FROM pull_requests WHERE url=pr_url(features.pr)
+                     AND state IN ('MERGED','CLOSED')), 'blocked'),error=?,updated=? WHERE id=?""",
                 (text, time.time(), item["id"]))
     lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (item["project"],))
     store.message(lead["id"], "desk", f"Feature {item['title']} needs attention: {text}")
@@ -256,6 +258,7 @@ def monitor_prs(root, *, revalidate_tasks=False):
         try:
             while not stop.is_set():
                 try:
+                    store.clear_interrupted_checks()
                     if revalidate_tasks:
                         store.revalidate_tasks()
                     for item in store.rows("""SELECT pr FROM features WHERE pr IS NOT NULL
@@ -339,6 +342,15 @@ def retry(store, feature_id):
     with locked(store, feature_id) as acquired:
         if not acquired:
             raise ValueError("Feature integration or publication is already running")
+        store.db.execute("BEGIN IMMEDIATE")
+        with store.db:
+            terminal = store.rows("""SELECT f.pr, lower(p.state) status FROM features f
+                JOIN pull_requests p ON p.url=pr_url(f.pr) WHERE f.id=? AND p.state IN ('CLOSED','MERGED')""",
+                                  (feature_id,))
+            if terminal:
+                store.db.execute("UPDATE features SET status=?,updated=? WHERE id=? AND status='blocked'",
+                                 (terminal[0]["status"], time.time(), feature_id))
+                return terminal[0]["pr"]
         result = _retry(store, feature_id)
     if feature(store, feature_id)["status"] == "building" and store.rows(
             "SELECT id FROM tasks WHERE feature=? AND status='queued'", (feature_id,)):

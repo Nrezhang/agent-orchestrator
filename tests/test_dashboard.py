@@ -147,6 +147,35 @@ class Dashboard(unittest.TestCase):
         transcript = json.loads(self.request('/api/chat?id=integration-qa')['body'])
         self.assertEqual(transcript[-1]['text'], 'Retained review')
 
+    def test_member_remains_in_both_views_until_configured_check_exits(self):
+        from agent_orchestrator import engine, features, lead_actions
+        from agent_orchestrator.textual_ui import read_state
+
+        store = Store(self.root / 'state')
+        self.addCleanup(store.close)
+        url = 'https://github.com/test/repo/pull/1'
+        store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,review_skill,
+            pr,created,updated) VALUES('f','p-demo','Design','','base','main','branch','qa',?,0,0)""", (url,))
+        store.write("UPDATE tasks SET feature='f',status='needs_review' WHERE chat='design'")
+        features.configure_check(store, 'p-demo', ['check-design'])
+
+        def visible():
+            terminal = read_state(store.root, 'design', {})
+            graph = json.loads(self.request('/api/state')['body'])['graph']
+            return [any(c['id'] == 'design' for c in chats) for chats in (terminal['chats'], graph)]
+
+        def check(*args, **kwargs):
+            with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+                features.refresh_pr(store, url)
+            self.assertEqual(visible(), [True, True])
+            return subprocess.CompletedProcess(args[0], 0, 'passed')
+
+        with patch.object(engine, 'fingerprint', return_value=('head', 'source')), \
+                patch.object(engine.subprocess, 'run', side_effect=check) as command:
+            lead_actions.after_worker(store, 't-design')
+        command.assert_called_once()
+        self.assertEqual(visible(), [False, False])
+
     def test_host_and_unknown_chat_are_rejected(self):
         self.assertEqual(self.request("/api/state", "attacker.invalid")["status"], 403)
         self.assertEqual(self.request("/api/chat?id=missing")["status"], 404)

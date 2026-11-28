@@ -12,6 +12,7 @@ def active_tree(db, chats):
         WHERE c.role IN ('worker','reviewer') AND c.status IN ('finished','idle')
           AND t.status IN ('needs_review','verified') AND pr.state IN ('MERGED','CLOSED')
           AND NOT (c.role='worker' AND f.integration_task IS t.id AND f.status IN ('integrating','publishing'))
+          AND NOT EXISTS (SELECT 1 FROM active_checks k WHERE k.chat=c.id)
           AND NOT EXISTS (SELECT 1 FROM lead_questions q WHERE q.worker=c.id AND q.status!='answered')
           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.chat=c.id AND r.status='running')
     """)}

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -93,6 +94,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS feature_split_decisions (
                 inbox_id INTEGER PRIMARY KEY REFERENCES inbox(id), run TEXT NOT NULL REFERENCES runs(id),
                 plan TEXT NOT NULL, target_branch TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS active_checks (
+                id TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id), pid INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS checks (
                 id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
                 command TEXT NOT NULL, exit_code INTEGER NOT NULL, output TEXT NOT NULL,
@@ -176,6 +179,24 @@ class Store:
     def tasks(self, project: str | None = None) -> list[dict]:
         return self.rows("SELECT * FROM tasks " + ("WHERE project=? " if project else "") +
                          "ORDER BY created", (project,) if project else ())
+
+    @contextmanager
+    def checking(self, chat: str):
+        check_id = uid("check-")
+        self.write("INSERT INTO active_checks(id,chat,pid) VALUES(?,?,?)", (check_id, chat, os.getpid()))
+        try:
+            yield
+        finally:
+            self.write("DELETE FROM active_checks WHERE id=?", (check_id,))
+
+    def clear_interrupted_checks(self):
+        for check in self.rows("SELECT id,pid FROM active_checks"):
+            try:
+                os.kill(check["pid"], 0)
+            except ProcessLookupError:
+                self.write("DELETE FROM active_checks WHERE id=?", (check["id"],))
+            except PermissionError:
+                continue
 
     def revalidate_tasks(self) -> None:
         from .engine import certify

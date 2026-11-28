@@ -295,6 +295,43 @@ sys.exit(1)
         self.assertIn('Merge conflicts in:\nshared.txt', item['error'])
         self.assertIn('UU shared.txt', self.git('status', '--porcelain', cwd=self.store.root / 'worktrees/f-test'))
 
+    def test_retry_of_blocked_feature_with_closed_pr_starts_no_work(self):
+        self.worker('frontend')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET status='publishing',pr=? WHERE id='f-test'", (url,))
+        with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+            features.refresh_pr(self.store, url)
+        features.block(self.store, features.feature(self.store, 'f-test'), 'publication failed')
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'closed')
+        # A previous publication may already have left the two ledger records out of sync.
+        self.store.write("UPDATE features SET status='blocked' WHERE id='f-test'")
+        with patch.object(engine, 'verify') as verify, patch.object(engine, 'review') as review, \
+                patch.object(engine, 'pump') as pump:
+            self.assertEqual(features.retry(self.store, 'f-test'), url)
+            verify.assert_not_called()
+            review.assert_not_called()
+            pump.assert_not_called()
+        item = features.feature(self.store, 'f-test')
+        self.assertEqual((item['status'], item['error']), ('closed', 'publication failed'))
+
+    def test_interrupted_and_overlapping_checks_release_only_their_own_marker(self):
+        chat = self.lead['id']
+        with self.store.checking(chat):
+            with self.assertRaises(OSError), self.store.checking(chat):
+                self.assertEqual(len(self.store.rows("SELECT id FROM active_checks")), 2)
+                raise OSError('check failed to start')
+            self.store.write("INSERT INTO active_checks VALUES('interrupted',?,?)", (chat, os.getpid() + 1))
+
+            def probe(pid, signal):
+                self.assertEqual(signal, 0)
+                if pid != os.getpid():
+                    raise ProcessLookupError
+
+            with patch('os.kill', side_effect=probe):
+                self.store.clear_interrupted_checks()
+            self.assertEqual(self.store.rows("SELECT pid FROM active_checks"), [{'pid': os.getpid()}])
+        self.assertEqual(self.store.rows("SELECT id FROM active_checks"), [])
+
     def test_retry_cannot_race_active_feature(self):
         with features.locked(self.store, 'f-test'):
             with self.assertRaisesRegex(ValueError, 'already running'):

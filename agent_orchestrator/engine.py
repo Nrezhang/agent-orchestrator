@@ -312,21 +312,22 @@ def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> i
     chat = store.chat(task["chat"])
     if chat["status"] == "running":
         raise ValueError("Wait for the worker before verifying")
-    before = fingerprint(chat["cwd"])
-    try:
-        proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        rc, output = proc.returncode, proc.stdout
-    except subprocess.TimeoutExpired:
-        rc, output = 124, "Verification timed out"
-    after = fingerprint(chat["cwd"])
-    if before != after:
-        rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
-    store.write("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
-        VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
-    store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
-    certify(store, task_id)
-    return rc
+    with store.checking(chat["id"]):
+        before = fingerprint(chat["cwd"])
+        try:
+            proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, timeout=timeout)
+            rc, output = proc.returncode, proc.stdout
+        except subprocess.TimeoutExpired:
+            rc, output = 124, "Verification timed out"
+        after = fingerprint(chat["cwd"])
+        if before != after:
+            rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
+        store.write("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
+            VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
+        store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
+        certify(store, task_id)
+        return rc
 
 
 def review(store: Store, task_id: str, skill: str) -> str:

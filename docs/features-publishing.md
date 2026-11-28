@@ -82,6 +82,7 @@ Before pushing a follow-up, Overseer checks that the branch lookup returns the
 recorded PR and that it is open. A missing or different PR blocks publication.
 Once GitHub confirms closure or merge, start a new feature for further work.
 This also applies to repairs requested by task ID and to follow-ups already building.
+Retrying a blocked feature with a confirmed closed or merged PR returns its link and preserves the failure details.
 
 ## Failure and recovery
 
@@ -121,7 +122,7 @@ are awaiting review or verified leave the terminal tree and browser Graph and Bo
 workers, the integration worker, and their reviewers. Standalone tasks use the
 PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
 all identify the same PR and share its lookup limit.
-Agents stay visible while they have an active run or an unanswered question.
+Agents stay visible while they have an active run, a check in progress, or an unanswered question.
 The integration worker also stays visible while Overseer merges changes, runs
 the combined check, or publishes the PR. If the PR closes or merges during
 integration and a conflict or failed check prevents completion, the feature
