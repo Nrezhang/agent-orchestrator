@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 from .store import Store
 
 from .web_ui import HTML
-from .graph import agent_tree
+from .graph import active_tree
 from .inbox import present
 from .engine import account_limits
 
@@ -26,12 +26,13 @@ def serve(root: object, port: int, monitor_limits: bool = False) -> None:
                 store = Store(root)
                 try:
                     if url.path == "/api/state":
-                        result = store.snapshot()
+                        store.db.execute('BEGIN')
+                        result = store.snapshot(verify=False)
                         if monitor_limits:
                             result['usage']['account_limits'] = account_limits()
                         result['inbox'] = present(result['inbox'], result['chats'], result['tasks'],
                                                   store.rows('SELECT * FROM lead_questions'))
-                        result['graph'] = agent_tree(result['chats'])
+                        result['graph'] = active_tree(store.db, result['chats'])
                         for chat in result['graph']:
                             recent = store.rows("SELECT substr(text,1,240) text FROM messages WHERE chat=? AND role IN ('agent','tool') ORDER BY id DESC LIMIT 1", (chat['id'],))
                             chat['activity'] = recent[0]['text'] if recent else ''

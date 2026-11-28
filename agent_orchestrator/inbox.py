@@ -32,7 +32,12 @@ def present(items, chats, tasks, questions):
         summary = text
         action = 'Inspect the details with the Lead. Dismiss this notice only if it is resolved or outdated.'
         command = f"/dismiss {item['id']}"
-        if decision and decision['status'] != 'awaiting_user':
+        if item.get('answer_queue') is not None and item.get('closed') is None:
+            kind = 'response'
+            title = 'Reply pending delivery'
+            action = 'The saved reply is waiting for Codex.'
+            command = ''
+        elif decision and decision['status'] != 'awaiting_user':
             kind, title = 'response', 'Decision response received'
             action, command = 'Follow the responding agent’s progress.', '/tasks'
         elif decision or item.get('category') == 'decision':
@@ -54,7 +59,10 @@ def present(items, chats, tasks, questions):
             summary = text.splitlines()[0]
             action = 'Inspect the error details and resolve the cause before retrying. This is a run notice, not a product decision.'
             command = f"/answer {item['id']} RETRY INSTRUCTIONS"
-            if text.startswith('Automatic review could not start:'):
+            if item.get('retry_queue') is not None:
+                action = 'Resolve the error, then resend the saved message and attachments in the original Lead chat.'
+                command = f"/retry {item['retry_queue']}"
+            elif text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or source.get('name', 'Agent'), project=chat.get('project'),
@@ -105,6 +113,8 @@ def terminal_items(notices, tasks, chats, project, configured, settings_error=No
         if kind == 'notice' and ('still needs corrections after ' in detail or
                                  detail.startswith(('Could not resume ', CHECK_NOTICE_PREFIX, 'Workflow follow-up needs attention:'))):
             kind, title = 'error', 'Blocker needs attention'
+        if q.get('retry_queue') is not None:
+            actions.append('retry')
         if kind == 'error' and not activity_chat:
             activity_chat = q['chat']
         if activity_chat:
@@ -124,7 +134,7 @@ def terminal_items(notices, tasks, chats, project, configured, settings_error=No
             title = 'Repair in progress'
             detail = f"Repair in progress by {worker['name']} ({worker['id']}).\n\n" + detail
         items.append(dict(id=q['id'], project=project, chat=q['chat'], task=task.get('id'),
-                          activity_chat=activity_chat, kind=kind, title=title,
+                          activity_chat=activity_chat, retry_queue=q.get('retry_queue'), kind=kind, title=title,
                           context=context, detail=detail, actions=actions))
     if missing:
         affected = dict.fromkeys(f'{title} ({tid})' if tid else title for _, tid, title in missing)

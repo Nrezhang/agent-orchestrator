@@ -15,7 +15,7 @@ import time
 import unicodedata
 
 from . import commands
-from .graph import agent_tree
+from .graph import active_tree
 from .inbox import choices
 from .store import Store
 
@@ -251,6 +251,8 @@ def task_for(tasks: list[dict], chat: dict) -> dict | None:
 def display_status(chat: dict, task: dict | None) -> str:
     if chat["status"] in ("running", "failed", "interrupted"):
         return chat["status"]
+    if chat["role"] == "reviewer" and chat.get("verdict") == "fail":
+        return "changes_needed"
     if task and chat["role"] == "worker":
         return "verified (recorded)" if task["status"] == "verified" else task["status"]
     return chat["status"]
@@ -276,10 +278,10 @@ def detail_sections(chat: dict, task: dict | None, messages: list[dict], evidenc
 
 
 def readable_status(status):
-    return {"idle": "Ready", "running": "Working", "finished": "Finished",
+    return {"idle": "Ready", "running": "Working", "finished": "Turn finished",
             "needs_review": "Awaiting review", "queued": "Waiting", "preparing": "Getting ready",
             "blocked": "Needs attention", "failed": "Needs attention", "interrupted": "Stopped",
-            "verified (recorded)": "Checks passed (recorded)"}.get(status, status.replace("_", " ").capitalize())
+            "verified (recorded)": "Verified (recorded)"}.get(status, status.replace("_", " ").capitalize())
 
 
 def brief(text, columns, limit=6):
@@ -370,10 +372,10 @@ def read_input(win, buffer):
     return buffer.feed(keys)
 
 
-def background(root: object, chat: str, text: str, *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
+def background(root: object, chat: str, text: str, images=(), *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
     store = Store(root)
     try:
-        result = commands.execute(store, chat, text, configuration_ids=configuration_ids, inbox_id=inbox_id, inbox_revision=inbox_revision)
+        result = commands.execute(store, chat, text, images, configuration_ids=configuration_ids, inbox_id=inbox_id, inbox_revision=inbox_revision)
         store.message(chat, "desk", result)
         return result
     except (ValueError, OSError) as exc:
@@ -446,7 +448,11 @@ def screen(win: object, store: Store, selected: str, demo: bool) -> None:
         while True:
             pending = [job for job in pending if not job.done()]
             if not chats_cache or time.monotonic() - chats_refreshed >= 0.5:
-                chats_cache = agent_tree(store.chats())
+                all_chats = store.chats()
+                chats_cache = active_tree(store.db, all_chats)
+                if chats_cache and not any(c["id"] == selected for c in chats_cache):
+                    previous = next((c for c in all_chats if c["id"] == selected), chats_cache[0])
+                    selected = lead_for(chats_cache, previous)["id"]
                 chats_refreshed = time.monotonic()
                 activity_cache.clear()
             chats = chats_cache
