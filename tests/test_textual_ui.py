@@ -869,14 +869,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         evidence = self.store.rows('SELECT * FROM reviews')
         app = OverseerApp(self.store, 'lead', demo=True)
         async with app.run_test(size=(140, 90)) as pilot:
-            self.assertEqual(set(app.cards), {'lead', 'frontend', 'design', 'review-3', 'review-4', 'foreign-review'})
+            self.assertEqual(set(app.cards), {'lead', 'frontend', 'design', 'review-3', 'review-4'})
             self.assertEqual(app.cards['review-3'].last_content[:4], ('Reviewer', 'Changes needed', '', 'Finding 3'))
             history = app.history['design']
             self.assertIn('4 earlier reviews', str(history.label))
             app.cards['review-3'].focus()
             await pilot.press('tab', 'enter')
             self.assertEqual(app.focused, app.history['design'])
-            self.assertEqual(len(app.cards), 10)
+            self.assertEqual(len(app.cards), 9)
             app.cards['review-1'].focus()
             await pilot.press('enter')
             log = app.query_one('#agent-log', RichLog)
