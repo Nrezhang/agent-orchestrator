@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import TabbedContent, RichLog, Select
+from textual.widgets import TabbedContent, RichLog, Select, OptionList, Input, Static
+from textual.containers import VerticalScroll
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
@@ -149,6 +150,117 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
+
+    async def test_keyboard_decision_and_grouped_project_check(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        for task in self.store.tasks() + self.store.tasks()[:1]:
+            self.store.question('lead', f"Checks need configuration or attention for {task['title']}: "
+                                "Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                                task_id=task['id'])
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.engine.start', return_value='fake-run') as start:
+            async with app.run_test(size=(72, 48)) as pilot:
+                app.query_one(Composer).load_text('Unrelated draft')
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.focus()
+                await pilot.press('home', 'enter')
+                app.screen.query_one('#inbox-answer').focus()
+                await pilot.press('enter')
+                self.assertEqual(app.decision_id, number)
+                await pilot.press('y', 'enter')
+                await app.workers.wait_for_complete()
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[1], 'frontend')
+                decision = self.store.one('SELECT closed,answer FROM inbox WHERE id=?', (number,))
+                self.assertIsNotNone(decision['closed'])
+                self.assertEqual(decision['answer'], 'y')
+                await pilot.pause()
+                self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
+                self.assertEqual(listing.option_count, 2)
+                listing.focus()
+                await pilot.press('home', 'enter')
+                detail = str(app.screen.query_one('#inbox-detail Static').render())
+                for task in self.store.tasks():
+                    self.assertEqual(detail.count(task['id']), 1)
+                app.screen.query_one(Input).value = 'python3 -V'
+                await pilot.click('#inbox-configure')
+                await pilot.pause()
+                self.assertIn('Project check configured', str(listing.get_option_at_index(1).prompt))
+                self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
+                self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    async def test_review_details_repair_activity_and_stale_actions(self):
+        findings = [dict(severity='medium', detail='Read every wrapped word. ' * 5) for _ in range(30)]
+        findings.append(dict(severity='high', detail='Final keyboard finding'))
+        number = self.store.question('qa', 'QA found issues: many', findings=findings)
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as command:
+            async with app.run_test(size=(62, 46)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+
+                async def open_review():
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+
+                await open_review()
+                detail = app.screen.query_one('#inbox-detail', VerticalScroll)
+                detail.focus()
+                await pilot.press('end')
+                await pilot.pause(.3)
+                self.assertTrue(detail.is_vertical_scroll_end)
+                self.assertEqual(detail.max_scroll_x, 0)
+                content = str(detail.query_one(Static).render())
+                self.assertTrue(content.endswith('Finding 31\nseverity: high\ndetail: Final keyboard finding'))
+                self.store.write("UPDATE chats SET status='running' WHERE id='design'")
+                await pilot.click('#inbox-review')
+                await pilot.pause()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+                await pilot.press('escape')
+                await open_review()
+                self.assertFalse(app.screen.query('#inbox-review'))
+                self.assertFalse(app.screen.query('#inbox-check'))
+                await pilot.click('#inbox-activity')
+                await pilot.pause()
+                self.assertEqual(app.selected, 'design')
+                self.assertEqual(app.query_one('#team-tabs').active, 'activity')
+                self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
+                command.assert_not_called()
+
+    async def test_closed_verification_notice_cannot_run_a_check(self):
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as command:
+            async with app.run_test(size=(110, 42)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                self.assertFalse(app.screen.query('#inbox-dismiss'))
+                self.assertFalse(app.screen.query('#inbox-answer'))
+                app.screen.query_one(Input).value = 'python3 -V'
+                self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+                await pilot.click('#inbox-check')
+                await pilot.pause()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+                self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
+
+    async def test_activity_categories_are_readable_as_plain_text(self):
+        for role in ('error', 'check'):
+            self.store.message('design', role, role + ' detail')
+        app = OverseerApp(self.store, 'design', demo=True)
+        async with app.run_test(size=(80, 46)) as pilot:
+            await pilot.click('#--content-tab-activity')
+            await pilot.press('ctrl+r')
+            await pilot.pause()
+            lines = [line.text.strip() for line in app.query_one('#agent-log', RichLog).lines]
+            for label in ('Agent reply', 'Action', 'Check result', 'Failure'):
+                self.assertIn(label, lines)
 
     async def test_clear_cutoff_updates_view_without_deleting_history(self):
         from agent_orchestrator.lead_chat import clear

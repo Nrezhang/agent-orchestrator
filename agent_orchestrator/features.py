@@ -13,7 +13,11 @@ from .store import dumps, uid
 
 def check_command(store, project_id):
     """Checks come from operator configuration, never model-generated shell text."""
-    path = store.root / "checks.json"
+    return read_project_check(store.root, project_id)
+
+
+def read_project_check(root, project_id):
+    path = root / "checks.json"
     try:
         command = json.loads(path.read_text())[project_id]
     except (OSError, ValueError, KeyError, TypeError):

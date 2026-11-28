@@ -24,7 +24,8 @@ def present(items, chats, tasks, questions):
     for item in items:
         chat = by_chat.get(item['chat'], {})
         decision = decisions.get(item['id'])
-        worker = decision['worker'] if decision else chat.get('parent') if chat.get('role') == 'reviewer' else chat.get('id')
+        source = by_chat.get(decision['worker'], {}) if decision else chat
+        worker = source.get('parent') if source.get('role') == 'reviewer' else source.get('id')
         task = by_worker.get(worker, {})
         text = item['question']
         kind, title = 'notice', 'Message from ' + chat.get('name', 'agent')
@@ -53,6 +54,64 @@ def present(items, chats, tasks, questions):
             if text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
-                           context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
+                           context=task.get('title') or source.get('name', 'Agent'), project=chat.get('project'),
                            action=action, command=command, task=task.get('id'), options=choices(item)))
     return result
+
+
+def terminal_items(notices, tasks, chats, project, configured):
+    """Build project-scoped actions from recorded IDs and the current worker state."""
+    tasks = {t['id']: t for t in tasks if t['project'] == project}
+    chats = {c['id']: c for c in chats if c['project'] == project}
+    items, missing = [], []
+    for q in notices:
+        if q['project'] != project:
+            continue
+        detail = q['detail']
+        prefix = 'Checks need configuration or attention for '
+        suffix = ": Configure this project's check in Lead with /feature-check COMMAND [ARGS]"
+        if q['kind'] == 'notice' and detail.startswith(prefix) and detail.endswith(suffix):
+            task = tasks.get(q.get('task_id'), {})
+            title = detail[len(prefix):-len(suffix)]
+            missing.append((q['id'], task.get('id'), task.get('title', title)))
+            continue
+        task = tasks.get(q.get('task_id') or q['task'], {})
+        worker = chats.get(task.get('chat'), {})
+        kind = q['kind']
+        title = q['title']
+        actions = []
+        if kind == 'decision':
+            actions.append('answer')
+        elif task and worker.get('status') == 'running':
+            actions.append('activity')
+        elif kind in ('review', 'verification') or detail.startswith('Automatic review could not start:'):
+            if task.get('status') == 'needs_review' and worker:
+                actions.append('check')
+                if not any(c['parent'] == worker['id'] and c['status'] == 'running' for c in chats.values()):
+                    actions.append('review')
+        if kind == 'notice' and ('still needs corrections after ' in detail or
+                                 detail.startswith(('Could not resume ', prefix, 'Workflow follow-up needs attention:'))):
+            kind, title = 'error', 'Blocker needs attention'
+        if kind == 'error' and not actions and worker:
+            actions.append('activity')
+        if kind not in ('verification', 'decision'):
+            actions.append('dismiss')
+        findings = q.get('findings')
+        if kind == 'review' and findings:
+            values = json.loads(findings)
+            if values:
+                detail = '\n\n'.join(f'Finding {i}\n' + (
+                    '\n'.join(f'{key}: {value}' for key, value in f.items()) if isinstance(f, dict)
+                    else str(f)) for i, f in enumerate(values, 1))
+        items.append(dict(id=q['id'], project=project, chat=q['chat'], task=task.get('id'),
+                          worker=worker.get('id'), kind=kind, title=title,
+                          context=task.get('title') or q['context'], detail=detail, actions=actions))
+    if missing:
+        affected = dict.fromkeys(f'{title} ({tid})' if tid else title for _, tid, title in missing)
+        items.append(dict(id=missing[0][0], project=project, chat=None, task=None, worker=None,
+                          kind='notice' if configured else 'configuration',
+                          title='Project check configured' if configured else 'Project check needed',
+                          context='Affected tasks', detail='\n'.join(affected),
+                          members=[n for n, _, _ in missing], actions=['dismiss'] if configured else ['configure']))
+    rank = {'decision': 0, 'configuration': 1, 'error': 1, 'review': 2, 'verification': 3}
+    return sorted(items, key=lambda item: rank.get(item['kind'], 4))

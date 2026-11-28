@@ -537,7 +537,7 @@ def run(store: Store, run_id: str) -> None:
                 certify(store, task_id)
                 if verdict == "fail":
                     failed_review = (task_id, [str(f) for f in obj["findings"]] or ["Reviewer did not pass the current revision"])
-                    store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.")
+                    store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.", task_id=task_id, findings=obj["findings"])
         elif job["kind"].startswith("mediate:"):
             resolve_worker_question(store, job["kind"].split(":", 1)[1], parse_json(final))
         elif chat["role"] == "worker":
@@ -616,7 +616,7 @@ def pump(store: Store) -> int:
                 continue
             store.write("UPDATE tasks SET status='blocked' WHERE id=?", (task["id"],))
             lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (task["project"],))
-            store.question(lead["id"], f"Could not dispatch {task['id']}: {exc}")
+            store.question(lead["id"], f"Could not dispatch {task['id']}: {exc}", task_id=task["id"])
     return started
 
 

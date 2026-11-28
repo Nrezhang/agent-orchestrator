@@ -93,7 +93,7 @@ class Store:
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
                       "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},
-            "inbox": {"category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
+            "inbox": {"task_id": "TEXT REFERENCES tasks(id)", "findings": "TEXT", "category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
         }
         for table, definitions in columns.items():
             existing = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -123,9 +123,9 @@ class Store:
                    (chat, role, text, time.time()))
         self.write("UPDATE chats SET updated=? WHERE id=?", (time.time(), chat))
 
-    def question(self, chat: str, text: str, category: str = "notice", options=None) -> int:
-        return self.write("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,?,?)",
-                   (chat, text, time.time(), category, dumps(options or [])))
+    def question(self, chat: str, text: str, category: str = "notice", options=None, *, task_id=None, findings=None) -> int:
+        return self.write("INSERT INTO inbox(chat,question,created,category,options,task_id,findings) VALUES(?,?,?,?,?,?,?)",
+                   (chat, text, time.time(), category, dumps(options or []), task_id, dumps(findings) if findings is not None else None))
 
     def chat(self, id_: str) -> dict:
         return self.one("SELECT * FROM chats WHERE id=?", (id_,))
