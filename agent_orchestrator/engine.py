@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from . import skills
+from .inbox import require_task_action
 from .store import Store, dumps, uid
 
 MAX_LEAD_ROUNDS = 6
@@ -135,7 +136,7 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, *, inbox_id=None, inbox_revision=None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -150,6 +151,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     try:
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
+            if inbox_id is not None:
+                require_task_action(store, inbox_id, kind.removeprefix('review:'), 'review', inbox_revision)
             if queued_id is not None:
                 consumed = store.db.execute("DELETE FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
                                             (queued_id, chat_id, prompt, requested_kind)).rowcount
@@ -291,26 +294,30 @@ def certify(store: Store, task_id: str) -> bool:
     return valid
 
 
-def operator_verify(store: Store, task_id: str, argv: list[str]) -> int:
+def operator_verify(store: Store, task_id: str, argv: list[str], *, inbox_id=None, inbox_revision=None) -> int:
     """Serialize an operator's check with integration and publication of that feature."""
     from . import features
     owner = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
                           WHERE t.id=?""", (task_id,))
-    if owner:
-        with features.locked(store, owner[0]["id"]) as acquired:
+    if owner or inbox_id is not None:
+        with features.locked(store, owner[0]["id"] if owner else task_id) as acquired:
             if not acquired:
                 raise ValueError("Wait for feature integration or publication before running a check")
-            return verify(store, task_id, argv)
+            return verify(store, task_id, argv, inbox_id=inbox_id, inbox_revision=inbox_revision)
     return verify(store, task_id, argv)
 
 
-def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> int:
+def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None, inbox_revision=None) -> int:
     task = store.task(task_id)
     if not task["chat"] or not argv:
         raise ValueError("Dispatch a task, then supply a check command")
     chat = store.chat(task["chat"])
     if chat["status"] == "running":
         raise ValueError("Wait for the worker before verifying")
+    if inbox_id is not None:
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            inbox_revision = require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
     before = fingerprint(chat["cwd"])
     try:
         proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
@@ -321,14 +328,19 @@ def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> i
     after = fingerprint(chat["cwd"])
     if before != after:
         rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
-    store.write("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
-        VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
+    with store.db:
+        if inbox_id is not None:
+            # Certification or dismissal may finish while the check is running.
+            store.db.execute('BEGIN IMMEDIATE')
+            require_task_action(store, inbox_id, task_id, 'check', inbox_revision)
+        store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
+            VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
     store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
     certify(store, task_id)
     return rc
 
 
-def review(store: Store, task_id: str, skill: str) -> str:
+def review(store: Store, task_id: str, skill: str, *, inbox_id=None, inbox_revision=None) -> str:
     task = store.task(task_id)
     if not task["chat"]:
         raise ValueError("Dispatch a worker before requesting a review")
@@ -344,7 +356,7 @@ def review(store: Store, task_id: str, skill: str) -> str:
     prompt = f"Task: {task_id}\nAcceptance criteria: {task['prompt']}\nDefinition of done: {task['definition_of_done']}\n"
     prompt += f"Review ALL changes since base commit {task['base']}: git diff {task['base']}, plus untracked files."
     try:
-        return start(store, id_, prompt, "review:" + task_id)
+        return start(store, id_, prompt, "review:" + task_id, inbox_id=inbox_id, inbox_revision=inbox_revision)
     except ValueError:
         if not store.rows("SELECT id FROM runs WHERE chat=?", (id_,)):
             store.write("DELETE FROM chats WHERE id=?", (id_,))
@@ -537,7 +549,7 @@ def run(store: Store, run_id: str) -> None:
                 certify(store, task_id)
                 if verdict == "fail":
                     failed_review = (task_id, [str(f) for f in obj["findings"]] or ["Reviewer did not pass the current revision"])
-                    store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.")
+                    store.question(chat["id"], "QA found issues: " + "; ".join(str(finding) for finding in obj["findings"]) + ". Resume the worker with corrections, then request a new review.", task_id=task_id, findings=obj["findings"])
         elif job["kind"].startswith("mediate:"):
             resolve_worker_question(store, job["kind"].split(":", 1)[1], parse_json(final))
         elif chat["role"] == "worker":
@@ -616,7 +628,7 @@ def pump(store: Store) -> int:
                 continue
             store.write("UPDATE tasks SET status='blocked' WHERE id=?", (task["id"],))
             lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (task["project"],))
-            store.question(lead["id"], f"Could not dispatch {task['id']}: {exc}")
+            store.question(lead["id"], f"Could not dispatch {task['id']}: {exc}", task_id=task["id"])
     return started
 
 
@@ -755,11 +767,12 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
 
 
 def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
-    item = store.one("SELECT * FROM lead_questions WHERE id=? AND status='awaiting_user'", (question_id,))
+    item = store.one("SELECT * FROM lead_questions WHERE id=?", (question_id,))
+    if item["status"] != "awaiting_user":
+        raise ValueError("This decision is no longer awaiting an answer")
     decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
     resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
-    store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
-    store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["inbox_id"]))
+    finish_question(store, item, answer)
     store.message(item["lead"], "you", answer)
     return "Decision sent to the worker."
 
@@ -779,14 +792,23 @@ def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer
     return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
 
 
+def finish_question(store: Store, item: dict, answer: str | None = None) -> None:
+    with store.db:
+        store.db.execute("UPDATE lead_questions SET status='answered' WHERE id=?", (item["id"],))
+        if item["inbox_id"] is not None:
+            store.db.execute("UPDATE inbox SET answer=COALESCE(?,answer),closed=COALESCE(closed,?) WHERE id=?",
+                             (answer, time.time(), item["inbox_id"]))
+
+
 def recover_questions(store: Store) -> None:
+    # Repair decisions left open by older versions after the response was delivered.
+    store.write("""UPDATE inbox SET closed=? WHERE closed IS NULL AND id IN
+                   (SELECT inbox_id FROM lead_questions WHERE status='answered')""", (time.time(),))
     for item in store.rows("SELECT * FROM lead_questions WHERE status IN ('routing','answering')"):
         if item["response_run"]:
             response = store.one("SELECT status FROM runs WHERE id=?", (item["response_run"],))
             if response["status"] in ("running", "finished"):
-                store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (item["id"],))
-                if item["inbox_id"]:
-                    store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["inbox_id"]))
+                finish_question(store, item)
             elif item["status"] == "answering":
                 store.write("UPDATE lead_questions SET status='awaiting_user',response_run=NULL WHERE id=?", (item["id"],))
             else:

@@ -370,10 +370,10 @@ def read_input(win, buffer):
     return buffer.feed(keys)
 
 
-def background(root: object, chat: str, text: str) -> str:
+def background(root: object, chat: str, text: str, *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
     store = Store(root)
     try:
-        result = commands.execute(store, chat, text)
+        result = commands.execute(store, chat, text, configuration_ids=configuration_ids, inbox_id=inbox_id, inbox_revision=inbox_revision)
         store.message(chat, "desk", result)
         return result
     except (ValueError, OSError) as exc:

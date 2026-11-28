@@ -94,11 +94,16 @@ def execute(store, lead: dict, operation: dict) -> str:
     if action == 'check':
         code = engine.operator_verify(store, task['id'], features.check_command(store, lead['project']))
         return f"Check for {task['title']} {'passed' if code == 0 else f'failed (exit {code})'}."
-    assignments = store.rows('SELECT skill FROM automatic_reviews WHERE task=?', (task['id'],))
-    integration = _integration_feature(store, task['id'])
-    skill = integration['review_skill'] if integration else assignments[0]['skill'] if assignments else 'verification-before-completion'
-    engine.review(store, task['id'], skill)
+    engine.review(store, task['id'], review_skill(store, task['id']))
     return f"Independent review started for {task['title']}."
+
+
+def review_skill(store, task_id):
+    return store.one("""SELECT COALESCE(integration.review_skill, a.skill, owner.review_skill,
+                                        'verification-before-completion') AS skill
+        FROM tasks t LEFT JOIN features integration ON integration.integration_task=t.id
+        LEFT JOIN automatic_reviews a ON a.task=t.id
+        LEFT JOIN features owner ON owner.id=t.feature WHERE t.id=?""", (task_id,))['skill']
 
 
 def _repair(store, task, instructions: str, automatic: bool, feature_locked=False) -> str:
@@ -177,7 +182,7 @@ def _automatic_repair_locked(store, task, findings: str) -> None:
             store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?",
                         ('Automatic repair budget exhausted. ' + findings[:1600], time.time(), integration['id']))
         store.question(lead['id'], f"{task['title']} still needs corrections after {MAX_AUTOMATIC_REPAIRS} automatic attempts. "
-                       "Inspect the findings and ask the Lead to repair this task with specific direction.\n" + findings)
+                       "Inspect the findings and ask the Lead to repair this task with specific direction.\n" + findings, task_id=task['id'])
         return
     try:
         message = _repair(store, task, findings, automatic=True, feature_locked=True)
@@ -186,7 +191,7 @@ def _automatic_repair_locked(store, task, findings: str) -> None:
     except (OSError, ValueError) as exc:
         if integration:
             store.write("UPDATE features SET status='blocked',error=?,updated=? WHERE id=?", (str(exc), time.time(), integration['id']))
-        store.question(lead['id'], f"Could not resume {task['title']}: {exc}")
+        store.question(lead['id'], f"Could not resume {task['title']}: {exc}", task_id=task['id'])
 
 
 def _integration_feature(store, task_id):
@@ -214,7 +219,9 @@ def after_worker(store, task_id: str) -> None:
         code = engine.verify(store, task_id, argv)
     except (OSError, ValueError) as exc:
         lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (task['project'],))
-        store.question(lead['id'], f"Checks need configuration or attention for {task['title']}: {exc}")
+        category = 'check_configuration' if isinstance(exc, features.ProjectCheckConfigurationError) else 'notice'
+        store.question(lead['id'], f"Checks need configuration or attention for {task['title']}: {exc}",
+                       category=category, task_id=task['id'])
         return
     if code:
         check = store.one('SELECT output FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task_id,))

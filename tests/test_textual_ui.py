@@ -1,15 +1,18 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
 import json
+import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import TabbedContent, RichLog, Select
-from agent_orchestrator import demo
+from textual.widgets import TabbedContent, RichLog, Select, OptionList, Input, Static
+from textual.containers import VerticalScroll
+from agent_orchestrator import commands, demo, engine, features, lead_actions
 from agent_orchestrator.store import Store, dumps
-from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
+from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard, read_state
 
 
 async def wait_for_log_row(pilot, log, text):
@@ -166,10 +169,10 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                                 "Feature ID: f-color", "Skill: textual-tui", "Review skill: palette-qa",
                                 "Scope: Export chosen colors", "Definition of done: Verify the CSV round trip"):
                     self.assertIn(snippet, lead)
-                for snippet in (example, "Needs attention\n" + blank_error, "Changes needed\n• Missing default color",
+                for snippet in (example, "Failure\n" + blank_error, "Changes needed\n• Missing default color",
                                 "$ cat settings\nNo such file",
                                 "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
-                                "Expected blue, got green", "Needs attention\nConnection lost"):
+                                "Expected blue, got green", "Failure\nConnection lost"):
                     self.assertIn(snippet, worker)
                 self.assertEqual("All checks finished" in worker, details)
                 self.assertEqual(assignment in worker, details)
@@ -323,6 +326,500 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
+
+    async def test_keyboard_decision_and_grouped_project_check(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        for task in self.store.tasks() + self.store.tasks()[:1]:
+            self.store.question('lead', f"Checks need configuration or attention for {task['title']}: "
+                                "Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                                task_id=task['id'])
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.engine.start', return_value='fake-run') as start:
+            async with app.run_test(size=(72, 48)) as pilot:
+                app.query_one(Composer).load_text('Unrelated draft')
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.focus()
+                await pilot.press('home', 'enter')
+                app.screen.query_one('#inbox-answer').focus()
+                await pilot.press('enter')
+                self.assertEqual(app.decision_id, number)
+                await pilot.press('y', 'enter')
+                await app.workers.wait_for_complete()
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[1], 'frontend')
+                decision = self.store.one('SELECT closed,answer FROM inbox WHERE id=?', (number,))
+                self.assertIsNotNone(decision['closed'])
+                self.assertEqual(decision['answer'], 'y')
+                await pilot.pause()
+                self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
+                self.assertEqual(listing.option_count, 2)
+                listing.focus()
+                await pilot.press('home', 'enter')
+                detail = str(app.screen.query_one('#inbox-detail Static').render())
+                for task in self.store.tasks():
+                    self.assertEqual(detail.count(task['id']), 1)
+                app.screen.query_one(Input).value = 'python3 -V'
+                await pilot.click('#inbox-configure')
+                await pilot.pause()
+                self.assertIn('Project check configured', str(listing.get_option_at_index(1).prompt))
+                self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
+                self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    def test_invalid_project_check_groups_new_and_legacy_notices(self):
+        (self.store.root / 'checks.json').write_text('{"p-demo":[]}')
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
+                         review_skill,created,updated) VALUES('f','p-demo','Feature','','base','main','f','qa',0,0)""")
+        self.store.write("UPDATE tasks SET feature='f',status='needs_review'")
+        for task in self.store.tasks():
+            lead_actions.after_worker(self.store, task['id'])
+        notices = self.store.rows("SELECT * FROM inbox WHERE category='check_configuration'")
+        self.assertEqual({q['task_id'] for q in notices}, {'t-design', 't-nav'})
+        self.store.write("UPDATE inbox SET question='Project check cannot run' WHERE id=?", (notices[0]['id'],))
+        self.store.write("UPDATE inbox SET category='notice' WHERE id=?", (notices[1]['id'],))
+        items = read_state(self.store.root, 'lead', {})['inbox']
+        grouped = [item for item in items if 'configure' in item['actions']]
+        self.assertEqual(len(grouped), 1)
+        self.assertCountEqual(grouped[0]['members'], [q['id'] for q in notices])
+        for task in self.store.tasks():
+            self.assertIn(task['id'], grouped[0]['detail'])
+
+    async def test_inbox_configuration_keeps_command_saved_by_another_reviewer(self):
+        import fcntl
+
+        number = self.store.question('lead', 'Checks need configuration or attention for Design: '
+                                     "Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                                     task_id='t-design')
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+        competing = True
+
+        def lock_after_other_reviewer(file, operation):
+            nonlocal competing
+            if competing:
+                competing = False
+                other = Store(app.root)
+                try:
+                    commands.execute(other, 'lead', '/feature-check first-command')
+                finally:
+                    other.close()
+            return flock(file, operation)
+
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            app.screen.query_one(Input).value = 'second-command'
+            with patch.object(fcntl, 'flock', side_effect=lock_after_other_reviewer):
+                await pilot.click('#inbox-configure')
+                await app.workers.wait_for_complete()
+            self.assertIn('already configured', str(app.screen.query_one('#action-status').render()))
+            self.assertEqual(features.check_command(self.store, 'p-demo'), ['first-command'])
+            commands.execute(self.store, 'lead', '/feature-check replacement')
+            self.assertEqual(features.check_command(self.store, 'p-demo'), ['replacement'])
+
+    async def test_dismissed_member_prevents_group_configuration_after_dialog_reread(self):
+        import fcntl
+
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
+                         review_skill,created,updated) VALUES('f','p-demo','Feature','','base','main','f','qa',0,0)""")
+        members = [self.store.question('lead', 'Missing check', category='check_configuration', task_id=t['id'])
+                   for t in self.store.tasks()]
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+
+        def dismiss_before_lock(file, operation):
+            other = Store(app.root)
+            try:
+                commands.execute(other, 'lead', f'/dismiss {members[-1]}')
+            finally:
+                other.close()
+            return flock(file, operation)
+
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(members[0]))
+            listing.focus()
+            await pilot.press('enter')
+            app.screen.query_one(Input).value = 'my-check'
+            with patch.object(fcntl, 'flock', side_effect=dismiss_before_lock):
+                await pilot.click('#inbox-configure')
+                await app.workers.wait_for_complete()
+            self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+            self.assertEqual(app.screen.query_one(Input).value, 'my-check')
+            self.assertFalse((app.root / 'checks.json').exists())
+            self.assertEqual(self.store.one("SELECT check_command FROM features WHERE id='f'")['check_command'], '[]')
+
+    async def test_group_dismissal_requires_current_members_and_configured_check(self):
+        import fcntl
+
+        path = self.store.root / 'checks.json'
+        members = [self.store.question('lead', 'Missing check', category='check_configuration', task_id=t['id'])
+                   for t in self.store.tasks()]
+        app = OverseerApp(self.store, 'lead')
+        flock = fcntl.flock
+        path.write_text('{"p-demo":["check"]}')
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for change in ('close later member', 'remove check', 'no change'):
+                with self.subTest(change=change):
+                    self.store.write('UPDATE inbox SET closed=NULL WHERE id=?', (members[-1],))
+                    path.write_text('{"p-demo":["check"]}')
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(members[0]))
+                    listing.focus()
+                    await pilot.press('enter')
+
+                    def change_before_lock(file, operation):
+                        if change == 'close later member':
+                            other = Store(app.root)
+                            try:
+                                commands.execute(other, 'lead', f'/dismiss {members[-1]}')
+                            finally:
+                                other.close()
+                        elif change == 'remove check':
+                            path.write_text('{}')
+                        return flock(file, operation)
+
+                    with patch.object(fcntl, 'flock', side_effect=change_before_lock):
+                        await pilot.click('#inbox-dismiss')
+                        await app.workers.wait_for_complete()
+                    closed = [self.store.one('SELECT closed FROM inbox WHERE id=?', (n,))['closed'] for n in members]
+                    if change == 'no change':
+                        self.assertTrue(all(closed))
+                    else:
+                        self.assertIsNone(closed[0])
+                        self.assertEqual(closed[-1] is None, change == 'remove check')
+                        self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                        await pilot.press('escape')
+
+    async def test_unreadable_settings_offer_file_repair_and_preserve_other_projects(self):
+        number = self.store.question('lead', 'Missing check', category='check_configuration', task_id='t-design')
+        path = self.store.root / 'checks.json'
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for invalid, error in (('{"other":["keep"],', 'Expecting'), ('[]', 'expected a JSON object')):
+                with self.subTest(invalid=invalid):
+                    path.write_text(invalid)
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+                    body = str(app.screen.query_one('#inbox-detail Static').render())
+                    for expected in ('Repair checks.json', error, 'Repair or restore', 't-design'):
+                        self.assertIn(expected, body)
+                    self.assertFalse(app.screen.query('#inbox-configure'))
+                    self.assertFalse(app.screen.query('#inbox-dismiss'))
+                    with self.assertRaises(features.CheckSettingsFileError):
+                        commands.execute(self.store, 'lead', '/feature-check replacement')
+                    self.assertEqual(path.read_text(), invalid)
+                    await pilot.press('escape')
+            path.write_text('{"other":["keep"]}')
+            commands.execute(self.store, 'lead', '/feature-check new-check', configuration_ids=[number])
+            self.assertEqual(features.read_project_check(app.root, 'other'), ['keep'])
+
+    async def test_long_title_and_git_errors_keep_inbox_actions_and_drafts_accessible(self):
+        self.store.write("UPDATE tasks SET title=? WHERE id='t-design'", ('Long task ' * 20,))
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 42)) as pilot:
+            composer = app.query_one(Composer)
+            composer.load_text('Unsent Lead draft')
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            await pilot.resize_terminal(40, 16)
+            await pilot.pause()
+            for selector in ('#inbox-check', '#inbox-review', '#inbox-back'):
+                button = app.screen.query_one(selector)
+                x, y = button.region.center
+                self.assertIs(app.screen.get_widget_at(int(x), int(y))[0], button)
+            app.screen.query_one(Input).value = 'my-check'
+            app.screen.query_one('#inbox-check').active_effect_duration = 0
+            for error in (subprocess.TimeoutExpired('git diff', 30),
+                          subprocess.CalledProcessError(1, ['git', 'diff'])):
+                with self.subTest(error=type(error).__name__), patch.object(engine, 'fingerprint', side_effect=error):
+                    await pilot.click('#inbox-check')
+                    await app.workers.wait_for_complete()
+                    self.assertIn(str(error), str(app.screen.query_one('#action-status').render()))
+                    self.assertEqual(app.screen.query_one(Input).value, 'my-check')
+            await pilot.click('#inbox-back')
+            self.assertFalse(app.screen.query('#inbox-back'))
+            self.assertEqual(composer.text, 'Unsent Lead draft')
+            self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    def test_two_reviewers_can_deliver_only_one_mediated_answer(self):
+        number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write("UPDATE inbox SET category='decision' WHERE id=?", (number,))
+        self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        second = Store(self.store.root)
+        self.addCleanup(second.close)
+        resume = engine.resume_question_agent
+
+        def answer_while_first_is_delivering(*args, **kwargs):
+            run = resume(*args, **kwargs)
+            state = read_state(second.root, 'lead', {})
+            item = next(i for i in state['inbox'] if i['id'] == number)
+            self.assertNotIn('answer', item['actions'])
+            self.assertNotIn('dismiss', item['actions'])
+            self.assertEqual(item['task'], 't-nav')
+            with self.assertRaisesRegex(ValueError, 'no longer awaiting'):
+                commands.execute(second, 'lead', f'/answer {number} Second reply')
+            return run
+
+        with patch.object(engine, 'resume_question_agent', side_effect=answer_while_first_is_delivering), \
+                patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                patch('agent_orchestrator.engine.subprocess.Popen') as launch, \
+                patch.object(commands.lead_chat, 'submit') as lead_submit:
+            launch.return_value.pid = 12345
+            commands.execute(self.store, 'lead', f'/answer {number} First reply')
+            launch.assert_called_once()
+            lead_submit.assert_not_called()
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'First reply')
+
+    async def test_inbox_review_uses_assignment_and_failure_opens_reporting_chat(self):
+        number = self.store.question('qa', 'Run failed: reviewer could not read the worktree')
+        self.store.write("UPDATE chats SET status='failed' WHERE id='qa'")
+        self.store.write("INSERT INTO automatic_reviews(task,skill) VALUES('t-design','find-bugs')")
+        app = OverseerApp(self.store, 'lead')
+        with patch.object(engine, 'review', return_value='fake-review') as review:
+            async with app.run_test(size=(100, 40)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                await pilot.click('#inbox-activity')
+                await pilot.pause()
+                self.assertEqual(app.query_one('#team-tabs').active, 'activity')
+                self.assertEqual(app.selected, 'qa')
+                await pilot.click('#--content-tab-questions-pane')
+                notice = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")
+                listing.highlighted = listing.get_option_index(str(notice['id']))
+                listing.focus()
+                await pilot.press('enter')
+                await pilot.click('#inbox-review')
+                await pilot.pause()
+                review.assert_called_once()
+                self.assertEqual(review.call_args.args[1:], ('t-design', 'find-bugs'))
+
+    async def test_review_details_repair_activity_and_stale_actions(self):
+        findings = [dict(severity='medium', detail='Read every wrapped word. ' * 5) for _ in range(30)]
+        findings.append(dict(severity='high', detail='Final keyboard finding'))
+        number = self.store.question('qa', 'QA found issues: many', findings=findings)
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as command:
+            async with app.run_test(size=(62, 46)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+
+                async def open_review():
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+
+                await open_review()
+                detail = app.screen.query_one('#inbox-detail', VerticalScroll)
+                detail.focus()
+                await pilot.press('end')
+                await pilot.pause(.3)
+                self.assertTrue(detail.is_vertical_scroll_end)
+                self.assertEqual(detail.max_scroll_x, 0)
+                content = str(detail.query_one(Static).render())
+                self.assertTrue(content.endswith('Finding 31\nseverity: high\ndetail: Final keyboard finding'))
+                self.store.write("UPDATE chats SET status='running' WHERE id='design'")
+                await pilot.click('#inbox-review')
+                await pilot.pause()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+                await pilot.press('escape')
+                await open_review()
+                self.assertFalse(app.screen.query('#inbox-review'))
+                self.assertFalse(app.screen.query('#inbox-check'))
+                self.store.message('design', 'tool', '$ inspect fixture')
+                self.store.message('design', 'agent', dumps({'answer': 'Repair started.\n' * 30 + 'Last repair line.'}))
+                await app.refresh_state()
+                await pilot.click('#inbox-activity')
+                await pilot.pause()
+                self.assertEqual(app.selected, 'design')
+                self.assertEqual(app.query_one('#team-tabs').active, 'activity')
+                log = app.query_one('#agent-log', RichLog)
+                last = await wait_for_log_row(pilot, log, 'Last repair line.')
+                action = await wait_for_log_row(pilot, log, '$ inspect fixture')
+                self.assertLess(action, last)
+                log.focus()
+                await pilot.press('home', 'end')
+                await pilot.pause(.3)
+                self.assertGreater(log.scroll_y, 0)
+                self.assertTrue(log.is_vertical_scroll_end)
+                self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
+                command.assert_not_called()
+
+    async def test_open_qa_dialog_cannot_review_after_worker_finishes_repair(self):
+        number = self.store.question('qa', 'QA found issues: repair needed')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            self.store.write("UPDATE chats SET status='running' WHERE id='design'")
+            self.store.write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                                VALUES('repair','design','Repair','chat','running',2)""")
+            await app.refresh_state()
+            self.store.write("UPDATE runs SET status='finished', ended=3 WHERE id='repair'")
+            self.store.write("UPDATE chats SET status='finished' WHERE id='design'")
+            with patch('agent_orchestrator.textual_ui.background') as command:
+                await pilot.click('#inbox-review')
+                await app.workers.wait_for_complete()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+
+            # A fresh dialog may request review, unless another verdict arrives before reservation.
+            await pilot.press('escape')
+            listing.focus()
+            await pilot.press('enter')
+            start = engine.start
+
+            def record_verdict_then_start(store, *args, **kwargs):
+                store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                               VALUES('t-design','qa','fail','head','source',4)""")
+                return start(store, *args, **kwargs)
+
+            with patch.object(engine, 'start', side_effect=record_verdict_then_start) as reserve, \
+                    patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                    patch.object(engine.subprocess, 'Popen') as launch:
+                await pilot.click('#inbox-review')
+                await app.workers.wait_for_complete()
+                reserve.assert_called_once()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                launch.assert_not_called()
+                self.assertEqual(len(self.store.chats()), 4)
+
+    async def test_legacy_findings_are_loaded_only_for_the_open_notice(self):
+        findings = [dict(severity='high', detail='Last legacy finding')]
+        self.store.message('qa', 'agent', json.dumps(dict(verdict='fail', findings=findings)))
+        question = 'QA found issues: ' + str(findings[0]) + '. Resume the worker with corrections.'
+        self.store.question('qa', question)
+        number = self.store.question('qa', question)
+        lookups = []
+        connect = sqlite3.connect
+
+        def trace_connect(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(lambda sql: lookups.append(sql) if "AND role='agent' AND ts<=" in sql else None)
+            return db
+
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.sqlite3.connect', side_effect=trace_connect):
+            async with app.run_test(size=(100, 40)) as pilot:
+                await app.refresh_state()
+                await pilot.click('#--content-tab-questions-pane')
+                await app.refresh_state()
+                self.assertEqual(lookups, [])
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                self.assertIn('Finding 1\nseverity: high\ndetail: Last legacy finding',
+                              str(app.screen.query_one('#inbox-detail Static').render()))
+                await app.refresh_state()
+                self.assertEqual(len(lookups), 1)
+
+    async def test_closed_verification_notice_cannot_run_a_check(self):
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background') as command:
+            async with app.run_test(size=(110, 42)) as pilot:
+                await pilot.click('#--content-tab-questions-pane')
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                self.assertFalse(app.screen.query('#inbox-dismiss'))
+                self.assertFalse(app.screen.query('#inbox-answer'))
+                app.screen.query_one(Input).value = 'python3 -V'
+                self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+                await pilot.click('#inbox-check')
+                await pilot.pause()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+                self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
+
+    async def test_inbox_rejects_check_and_review_closed_after_dialog_reread(self):
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(110, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for action in ('check', 'review'):
+                with self.subTest(action=action):
+                    self.store.write("UPDATE tasks SET status='needs_review' WHERE id='t-design'")
+                    number = self.store.question('design', 'Review required: run checks and QA.')
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+                    app.screen.query_one(Input).value = 'false'
+                    original = features.locked if action == 'check' else engine.start
+
+                    def finish_before_reservation(store, *args, **kwargs):
+                        other = Store(store.root)
+                        try:
+                            other.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+                            other.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+                        finally:
+                            other.close()
+                        return original(store, *args, **kwargs)
+
+                    with patch.object(features if action == 'check' else engine,
+                                      'locked' if action == 'check' else 'start', side_effect=finish_before_reservation), \
+                            patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                            patch.object(engine.subprocess, 'run') as run, patch.object(engine.subprocess, 'Popen') as launch:
+                        await pilot.click('#inbox-' + action)
+                        await app.workers.wait_for_complete()
+                        self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                        run.assert_not_called()
+                        launch.assert_not_called()
+                    self.assertEqual(self.store.task('t-design')['status'], 'verified')
+                    self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+                    self.assertEqual(len(self.store.chats()), 4)
+                    await pilot.press('escape')
+
+    def test_inbox_check_discards_result_if_notice_closes_during_execution(self):
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+
+        def certify_during_check(argv, **kwargs):
+            self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+            self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+            return subprocess.CompletedProcess(argv, 1, stdout='failed')
+
+        with patch.object(engine, 'fingerprint', return_value=('head', 'source')), \
+                patch.object(engine.subprocess, 'run', side_effect=certify_during_check) as run:
+            with self.assertRaisesRegex(ValueError, 'item changed'):
+                commands.execute(self.store, 'lead', '/verify t-design false', inbox_id=number)
+            run.assert_called_once()
+        self.assertEqual(self.store.task('t-design')['status'], 'verified')
+        self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+
+    async def test_activity_categories_are_readable_as_plain_text(self):
+        for role in ('error', 'check'):
+            self.store.message('design', role, role + ' detail')
+        app = OverseerApp(self.store, 'design', demo=True)
+        async with app.run_test(size=(80, 46)) as pilot:
+            await pilot.click('#--content-tab-activity')
+            await pilot.pause()
+            lines = [line.text.strip() for line in app.query_one('#agent-log', RichLog).lines]
+            for label in ('Agent reply', 'Action', 'Check result', 'Failure'):
+                self.assertIn(label, lines)
 
     async def test_clear_cutoff_updates_view_without_deleting_history(self):
         from agent_orchestrator.lead_chat import clear

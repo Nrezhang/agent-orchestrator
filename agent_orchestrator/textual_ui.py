@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,13 +15,16 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets.option_list import Option
 from textual.strip import Strip
 from textual.css.query import NoMatches
-from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
+from textual.widgets import Button, Footer, Input, Label, OptionList, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import present
-from .engine import account_limits
+from .features import CheckSettingsFileError, ProjectCheckConfigurationError, read_project_check
+from .inbox import present, task_revision, terminal_items
+from .engine import account_limits, parse_json
 from .tui import activity_text, agent_text, background, clean, clip, desk_text, display_status, lead_for, readable_status, task_for
 
 
@@ -70,7 +75,7 @@ class ConversationLog(RichLog):
         return strip.apply_offsets(x, row)
 
 
-def read_state(root: Path, selected: str, revisions: dict) -> dict:
+def read_state(root: Path, selected: str, revisions: dict, detail_id=None) -> dict:
     """Read a consistent snapshot on a worker thread, without migrations or verification."""
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
@@ -93,13 +98,35 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
             SUM(cost) estimated_cost, COUNT(*) runs, COUNT(cost) priced_runs FROM runs''')[0]
         tasks = rows('SELECT * FROM tasks ORDER BY created')
+        questions = present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created,id'),
+                            chats, tasks, rows('SELECT * FROM lead_questions'))
+        for q in questions:
+            if q['id'] == detail_id and q['project'] == lead['project'] and q['kind'] == 'review' and q.get('findings') is None:
+                latest = rows("SELECT text FROM messages WHERE chat=? AND role='agent' AND ts<=? ORDER BY id DESC LIMIT 1",
+                              (q['chat'], q['created']))
+                if latest:
+                    try:
+                        findings = parse_json(latest[0]['text']).get('findings')
+                    except ValueError:
+                        continue
+                    if isinstance(findings, list) and q['detail'].startswith('QA found issues: ' + '; '.join(map(str, findings)) + '.'):
+                        q['findings'] = json.dumps(findings)
+        settings_error = None
+        try:
+            configured = bool(read_project_check(root, lead['project']))
+        except CheckSettingsFileError as exc:
+            configured = False
+            settings_error = str(exc)
+        except ProjectCheckConfigurationError:
+            configured = False
+        items = terminal_items(questions, tasks, chats, lead['project'], configured, settings_error)
+        for item in items:
+            if item['id'] == detail_id and 'check' in item['actions']:
+                item['revision'] = task_revision(db, item['task'])
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
-                'usage': usage,
-                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
-                'tasks': tasks,
-                'activity': {m['chat']: m['text'] for m in activity},
-                'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
-                                     chats, tasks, rows('SELECT * FROM lead_questions'))}
+                'usage': usage, 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
+                'tasks': tasks, 'activity': {m['chat']: m['text'] for m in activity},
+                'questions': questions, 'inbox': items}
     finally:
         db.close()
 
@@ -195,6 +222,86 @@ class AgentCard(Static, can_focus=True):
         self.action_open()
 
 
+ACTIONS = {'answer': 'Answer decision', 'activity': 'Open agent Activity', 'configure': 'Configure project check',
+           'check': 'Run check', 'review': 'Request independent review', 'dismiss': 'Dismiss notice'}
+
+
+class InboxDetail(ModalScreen):
+    BINDINGS = [('escape', 'close', 'Back to Inbox')]
+
+    def __init__(self, item, lead):
+        super().__init__()
+        self.item = item
+        self.lead = lead
+        self.busy = False
+
+    def compose(self):
+        item = self.item
+        with Vertical(id='inbox-dialog'):
+            with VerticalScroll(id='inbox-detail'):
+                title = clean(item['title'] + ' · ' + item['context'])
+                yield Static(Text.assemble((title, 'bold'), '\n\n', clean(item['detail'])))
+                yield Static('', id='action-status', markup=False)
+            if any(a in item['actions'] for a in ('configure', 'check')):
+                yield Input(placeholder='Check command and arguments', id='check-input')
+            for action in item['actions']:
+                yield Button(ACTIONS[action], id='inbox-' + action)
+            yield Button('Back to Inbox', id='inbox-back')
+
+    def action_close(self):
+        if not self.busy:
+            self.dismiss()
+
+    @on(Button.Pressed)
+    def choose(self, event):
+        action = event.button.id.removeprefix('inbox-')
+        if action == 'back':
+            self.action_close()
+        elif not self.busy:
+            self.busy = True
+            self.run_worker(self.apply(action))
+
+    async def apply(self, action):
+        status = self.query_one('#action-status', Static)
+
+        def show_status(text):
+            status.update(text)
+            self.call_after_refresh(status.scroll_visible, animate=False)
+
+        try:
+            state = await asyncio.to_thread(read_state, self.app.root, self.lead, {}, self.item['id'])
+            if self.app.lead_id != self.lead or self.item not in state.get('inbox', []) or action not in self.item['actions']:
+                show_status('This item changed. Return to Inbox for current actions.')
+                return
+            if action in ('answer', 'activity'):
+                self.dismiss((action, self.item))
+                return
+            if self.app.demo:
+                show_status('Preview only. Open a project to take this action.')
+                return
+            if action in ('configure', 'check'):
+                args = self.query_one(Input).value.strip()
+                if not args:
+                    show_status('Enter a check command and its arguments.')
+                    self.query_one(Input).focus()
+                    return
+                command = '/feature-check ' + args if action == 'configure' else f"/verify {self.item['task']} {args}"
+            elif action == 'review':
+                command = f"/review {self.item['task']}"
+            else:
+                command = f"/dismiss {self.item['id']}"
+            show_status('Working…')
+            await asyncio.to_thread(background, self.app.root, self.lead, command,
+                                    configuration_ids=self.item.get('members'),
+                                    inbox_id=self.item['id'] if action in ('check', 'review') else None,
+                                    inbox_revision=self.item.get('revision'))
+            self.dismiss()
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            show_status(clean(str(exc)))
+        finally:
+            self.busy = False
+
+
 class OverseerApp(App):
     TITLE = 'Overseer'
     CSS = """
@@ -225,6 +332,11 @@ class OverseerApp(App):
     .agent-card.attention:focus { border: heavy $accent; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
+    InboxDetail { align: center middle; }
+    #inbox-dialog { width: 90%; max-width: 80; height: 95%; border: round $accent; padding: 0 1; background: $surface; }
+    #inbox-detail { height: 1fr; }
+    #inbox-dialog Button { width: 100%; height: 1; min-height: 1; border: none; }
+    #inbox-dialog Button:focus { text-style: bold reverse; }
     #questions { height: 1fr; }
     #usage { height: auto; max-height: 3; padding: 0 1; color: $text-muted; background: $panel; }
     .narrow #workspace { layout: vertical; }
@@ -272,11 +384,13 @@ class OverseerApp(App):
                     with TabPane('Agents', id='agents'):
                         yield VerticalScroll(id='cards')
                     with TabPane('Activity', id='activity'):
+                        yield Label('Messages and actions from the selected agent.')
                         yield Button('← All agents', id='back')
                         yield Static('Select an agent', id='agent-name', markup=False)
                         yield ConversationLog(id='agent-log', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
                     with TabPane('Inbox', id='questions-pane'):
-                        yield ConversationLog(id='questions', wrap=True, min_width=1, markup=False, highlight=False)
+                        yield Label('Project decisions and blockers first. Open an item for details and actions.')
+                        yield OptionList(id='questions')
         yield Static('Loading usage…', id='usage', markup=False)
         yield Footer()
 
@@ -400,24 +514,45 @@ class OverseerApp(App):
         if selected:
             self.query_one('#agent-name', Static).update(selected['name'])
             self.update_log('agent-log', self.selected, selected['name'])
-        log = self.query_one('#questions', RichLog)
-        width = log.scrollable_content_region.width
-        if self.query_one('#team-tabs', TabbedContent).active != 'questions-pane' or width < 2:
+        items = self.state['inbox']
+        if items == self.question_content:
             return
-        project = self.state['lead']['project']
-        questions = [q for q in self.state['questions'] if any(c['id'] == q['chat'] and c['project'] == project for c in self.state['chats'])]
-        key = (questions, width)
-        if key != self.question_content:
-            self.question_content = key
-            log.clear()
-            decisions = sum(q['kind'] == 'decision' for q in questions)
-            log.write(Text(f'{decisions} decisions · {len(questions) - decisions} notices for your project.\n'), width=width)
-            for q in questions:
-                log.write(Text(clean(f"{q['title']} · #{q['id']}\n{q['context']}\n{q['summary']}\n\n{q['action']}\n{q['command']}\n")), width=width)
-                if q['detail'] != q['summary']:
-                    log.write(Text('Full original message: /inbox\n'), width=width)
-            if not questions:
-                log.write(Text('No decisions or notices waiting.'), width=width)
+        self.question_content = items
+        listing = self.query_one('#questions', OptionList)
+        previous = listing.highlighted_option
+        listing.clear_options()
+        for item in items:
+            actions = ' · '.join(ACTIONS[a] for a in item['actions']) or 'View details'
+            listing.add_option(Option(Text(clean(f"{item['title']} · {item['context']}\n{item['detail'][:120]}\n{actions}")),
+                                      id=str(item['id'])))
+        if previous and any(str(i['id']) == previous.id for i in items):
+            listing.highlighted = listing.get_option_index(previous.id)
+        if not items:
+            listing.add_option(Option('No decisions or notices waiting.', disabled=True))
+
+    @on(OptionList.OptionSelected, '#questions')
+    async def inspect_inbox(self, event):
+        lead = self.lead_id
+        number = int(event.option.id)
+        try:
+            state = await asyncio.to_thread(read_state, self.root, lead, {}, number)
+        except (sqlite3.Error, OSError) as exc:
+            self.notify(clean(str(exc)), severity='error')
+            return
+        item = next((i for i in state.get('inbox', []) if i['id'] == number), None)
+        if lead == self.lead_id and item and item['project'] == self.state['lead']['project']:
+            self.push_screen(InboxDetail(item, lead), self.inbox_closed)
+
+    async def inbox_closed(self, result):
+        if result:
+            action, item = result
+            if action == 'activity':
+                await self.open_agent(AgentCard.Open(item['activity_chat']))
+            else:
+                self.query_one('#decision-select', Select).value = item['id']
+                self.select_decision(item['id'])
+                self.action_compose()
+        await self.refresh_state()
 
     async def update_cards(self):
         chats = self.state['chats']
@@ -498,7 +633,12 @@ class OverseerApp(App):
                                 style='bright_white on #17364a', border_style='bright_cyan')
             else:
                 message = Text()
-                message.append(label + '\n', style='bold green' if role == 'agent' else 'bold yellow' if role == 'error' else 'dim')
+                style = 'bold green' if role == 'agent' else 'bold yellow' if role == 'error' else 'dim'
+                if widget_id == 'agent-log':
+                    label, style = {'agent': ('Agent reply', 'bold'), 'tool': ('Action', 'bold cyan'),
+                                    'error': ('Failure', 'bold bright_red'), 'check': ('Check result', 'bold bright_magenta')
+                                    }.get(role, (label, 'bold'))
+                message.append(label + '\n', style=style)
                 message.append(content, style='default')
             log.write(message, width=width)
             log.write('', width=width)
