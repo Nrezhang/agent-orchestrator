@@ -66,7 +66,10 @@ def option_value(item, text):
     options = choices(item)
     reply = ' '.join(text.casefold().split())
     for index, option in enumerate(options, 1):
-        if text.strip().casefold() in (str(index), option['label'].casefold(), option['value'].casefold()):
+        if str(index) == reply.lstrip('0'):
+            return option['value']
+    for option in options:
+        if text.strip().casefold() in (option['label'].casefold(), option['value'].casefold()):
             return option['value']
     wording = re.sub(r'^(?:yes|yeah|yep|please),? ', '', reply.rstrip('.!')).removesuffix(' please')
     for option in options:
@@ -98,7 +101,7 @@ def route_reply(items, text):
     if re.match(r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|'
                 r'what|how|why|when|new request|new message)\b', reply):
         return None, []
-    action = re.match(r'^(?:please )?(add|build|implement|create|delete|remove|fix|show|report|check|run|'
+    action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
                       r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
     if action:
         # "What should the worker run?" invites an imperative answer.
@@ -112,15 +115,24 @@ def route_reply(items, text):
                 candidates.append(item)
         return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     if confirmation:
-        if re.match(r'(?:should|can|may|will|would|do|does|is|are)\b', items[0]['question'], re.I):
+        question = items[0]['question'].strip()
+        if (not choices(items[0]) and re.match(r'(?:should|can|may|will|would|do|does|is|are)\b', question, re.I)
+                and not re.search(r'\bor\b|/|\?\s*\S', question, re.I)):
             return items[0]['id'], []
         return None, items
     words = set(re.findall(r'\w+', reply)) - set('a an the use to or i it for should is in as of by be and we with that please'.split())
     related = [item for item in items if words.intersection(re.findall(r'\w+', item['question'].splitlines()[0].casefold()))]
-    if not related and re.match(r"^(?:i prefer|i choose|let['’]s go with|keep (?:it|them))\b", reply):
-        related = items
-    if len(related) == 1:
+    # An alternative explicitly named on either side of "or" is a possible answer.
+    phrase = re.escape(reply.rstrip('.!'))
+    alternatives = [item for item in related if re.search(
+        rf'\b{phrase}\s+or\b|\bor\s+{phrase}\b', item['question'].splitlines()[0], re.I)]
+    if alternatives:
+        return (alternatives[0]['id'], []) if len(alternatives) == 1 else (None, alternatives)
+    preference = re.match(r"^(?:i prefer|i choose|let['’]s go with|keep|use|yes|no)\b", reply)
+    if preference and len(related) == 1:
         return related[0]['id'], []
+    if preference and not related:
+        return None, items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
     if not related:

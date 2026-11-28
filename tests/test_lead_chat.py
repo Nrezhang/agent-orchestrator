@@ -66,6 +66,24 @@ class LeadChat(unittest.TestCase):
         self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Delete the obsolete migration')
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
 
+    def test_shared_topic_alone_cannot_close_a_decision(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Should exports be public?', 'decision')
+        request = 'Document the exports API'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        clarification = commands.execute(self.store, 'lead', 'The exports API')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_choice_number_precedes_numeric_stored_value(self):
+        self.running('busy')
+        options = [{'label': 'Small', 'value': '2'}, {'label': 'Large', 'value': '20'}]
+        for explicit in (False, True):
+            number = self.store.question('lead', 'Which size?', 'decision', options=options)
+            commands.execute(self.store, 'lead', f'/answer {number} 2' if explicit else '2')
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], '20')
+
     def test_numbered_choice_keeps_original_question_in_durable_answer(self):
         self.running('r-busy')
         decision = self.store.question('lead', 'Which feature should be checked?', category='decision')

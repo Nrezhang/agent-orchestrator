@@ -407,7 +407,8 @@ class OverseerApp(App):
         question.display = bool(decision)
         question.update(clean(decision['detail']) if decision else '')
         options = self.query_one('#decision-option', Select)
-        options.set_options([(clean(option['label']), option['value']) for option in decision['options']] if decision else [])
+        options.set_options([(f"{index}. {clean(option['label'])}", str(index))
+                             for index, option in enumerate(decision['options'], 1)] if decision else [])
         options.display = bool(decision and decision['options'])
 
     @on(Select.Changed, '#decision-select')

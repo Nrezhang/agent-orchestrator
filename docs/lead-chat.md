@@ -9,7 +9,9 @@ are excluded from reply matching.
 
 When the destination is unclear, even with one open question, choose the intended question or
 **New message to Lead**. Escape keeps the text in the composer for editing.
-Choosing a question that has already closed leaves the reply unsent.
+If a question offers alternatives such as public or private, name your choice.
+A bare “yes” prompts for clarification. Choosing a question that has already
+closed leaves the reply unsent.
 
 You can still select a decision above the composer before typing. The full
 question and any suggested choices appear there. Each decision has its own

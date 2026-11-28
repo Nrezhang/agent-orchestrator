@@ -140,12 +140,12 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 app.query_one('#decision-select', Select).value = number
                 await pilot.pause()
                 self.assertEqual(composer.text, '')
-                app.query_one('#decision-option', Select).value = 'Keep archived projects hidden'
+                app.query_one('#decision-option', Select).value = '1'
                 await pilot.pause()
-                self.assertEqual(composer.text, 'Keep archived projects hidden')
+                self.assertEqual(composer.text, '1')
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} 1')
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
@@ -170,6 +170,28 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(composer.text, 'yes')
             self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
             self.assertIsNone(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'])
+
+    async def test_confirmation_to_either_or_question_retains_draft(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        number = self.store.question('lead', 'Should exports be public or private?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [number])
+            await pilot.press('escape')
+            self.assertEqual(composer.text, 'yes')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+            self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
+            self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+            composer.load_text('private')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'private')
 
     async def test_split_clarification_identifies_both_proposals(self):
         from agent_orchestrator import commands
