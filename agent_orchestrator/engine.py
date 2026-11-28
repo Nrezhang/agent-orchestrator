@@ -404,7 +404,13 @@ def event_text(item: dict) -> str:
             text += f"\nStatus: {item['status']}"
         return text
     if kind == "file_change":
-        return "Changes: " + dumps(item.get("changes", []))
+        text = "Changes: " + dumps(item.get("changes", []))
+        if item.get("status"):
+            text += f"\nStatus: {item['status']}"
+        if item.get("error"):
+            error = item["error"]
+            text += "\nError: " + (error if isinstance(error, str) else dumps(error))
+        return text
     return str(item.get("text") or item.get("message") or kind)[:1_000_000]
 
 

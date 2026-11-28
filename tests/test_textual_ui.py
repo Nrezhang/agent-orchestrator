@@ -147,6 +147,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             "type": "command_execution", "command": "interrupted command", "status": "failed"}))
         self.store.message("frontend", "tool", event_text({
             "type": "file_change", "changes": [{"kind": "update", "path": "settings.py"}]}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "file_change", "changes": [{"kind": "update", "path": "locked.py"}],
+            "status": "failed", "error": "Permission denied"}))
         assignment = "Using frontend-design | main"
         self.store.message("frontend", "desk", assignment)
         command = dumps(["python", "check.py"])
@@ -181,7 +184,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                                 "$ test -f missing\n\nPassed (exit 0)\nStatus: completed",
                                 "$ test -f missing\n\nFailed (exit 1)\nStatus: failed",
                                 "$ interrupted command\n\nStatus: failed",
-                                "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
+                                "Update: settings.py", "Update: locked.py\nStatus: failed\nError: Permission denied",
+                                "Passed: python check.py", "Failed (exit 1): python check.py",
                                 "Expected blue, got green", "Failure\nConnection lost"):
                     self.assertIn(snippet, worker)
                 self.assertEqual("All checks finished" in worker, details)
@@ -243,6 +247,28 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 if details:
                     await pilot.press('ctrl+r')
                 self.assertIn('Message queued for Lead:\n' + prompt, '\n'.join(line.text.rstrip() for line in log.lines))
+
+    def test_file_change_outcomes_survive_ingestion_and_formatting(self):
+        from agent_orchestrator.engine import event_text
+        from agent_orchestrator.tui import activity_text
+
+        for status, error in (('completed', None), ('failed', 'Permission denied'),
+                              ('failed', {'message': 'Patch rejected', 'code': 'invalid_patch'})):
+            with self.subTest(status=status, error=error):
+                event = dict(type='file_change', changes=[dict(kind='update', path='settings.py')],
+                             status=status, error=error)
+                stored = event_text(event)
+                for details in (False, True):
+                    rendered = activity_text('tool', stored, details)
+                    self.assertIn('Update: settings.py\nStatus: ' + status, rendered)
+                    if error:
+                        self.assertIn('Error: ' + (error if isinstance(error, str) else dumps(error)), rendered)
+        failed = event_text(dict(type='file_change', changes=[], status='failed', error='No patch applied'))
+        for details in (False, True):
+            self.assertIn('Status: failed\nError: No patch applied', activity_text('tool', failed, details))
+        legacy = 'Changes: ' + dumps([dict(kind='update', path='settings.py')])
+        self.assertEqual(activity_text('tool', legacy, False), 'Update: settings.py')
+        self.assertEqual(activity_text('tool', legacy, True), 'Update: settings.py\n' + legacy)
 
     def test_deep_json_records_fall_back_to_the_original_text(self):
         from agent_orchestrator.tui import activity_text, agent_text, desk_text

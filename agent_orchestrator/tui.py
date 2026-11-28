@@ -217,13 +217,13 @@ def activity_text(role: str, text: str, details: bool) -> str:
                 return heading + ("\n" + output if output and (details or not passed) else "")
     if role == "tool" and text.startswith("Changes: "):
         try:
-            changes = json.loads(text[len("Changes: "):])
+            changes, end = json.JSONDecoder().raw_decode(text, len("Changes: "))
         except (ValueError, RecursionError):
             return text
         if isinstance(changes, list) and changes and all(isinstance(c, dict) and
                 isinstance(c.get("path"), str) and isinstance(c.get("kind"), str) for c in changes):
             summary = "\n".join(f"{c['kind'].capitalize()}: {c['path']}" for c in changes)
-            return summary + ("\n" + text if details else "")
+            return summary + text[end:] + ("\n" + text if details else "")
     if role == "error" and text.startswith("{"):
         # The runner also stores provider error dictionaries using Python's repr.
         try:
