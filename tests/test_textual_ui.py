@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
-from agent_orchestrator.store import Store
+from agent_orchestrator.store import Store, dumps
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
 
 
@@ -97,11 +98,184 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.lead_id, 'lead')
             self.assertEqual(app.query_one(Composer).text, 'keep my draft')
             await pilot.press('ctrl+r')
-            self.assertTrue(app.raw_output)
+            self.assertTrue(app.activity_details)
             await pilot.click('#back')
             self.assertEqual(app.query_one('#team-tabs', TabbedContent).active, 'agents')
             self.assertEqual(app.focused, app.cards['frontend'])
             app.save_screenshot(str(Path(self.temp.name) / 'workspace.svg'))
+
+    async def test_stored_conversations_and_activity_detail(self):
+        from agent_orchestrator.engine import event_text
+
+        reply = "Paragraph one.\n\n```python\n    print(42)\n```\n" + "More text\n" * 12 + "Last reply line."
+        encoded = json.dumps({"answer": reply})
+        for chat in ("lead", "frontend"):
+            self.store.message(chat, "agent", event_text({"type": "agent_message", "text": encoded}))
+        literal = '{"answer": "literal user JSON"}'
+        self.store.message("lead", "you", literal)
+        self.store.message("lead", "agent", json.dumps({
+            "summary": "One decision", "question": "Which color?", "tasks": [],
+            "options": [{"label": "Sky blue", "value": "blue"}, {"label": "Mint", "value": "green"}]}))
+        self.store.message("lead", "agent", json.dumps({"question": "Use the saved palette?", "review_skill": "palette-qa", "features": [
+            {"id": "f-color", "title": "Color picker", "criteria": "Shows the chosen color", "depends_on": "Palette",
+             "tasks": [{"title": "Build picker", "prompt": "Export chosen colors",
+                        "skill": "textual-tui", "definition_of_done": "Verify the CSV round trip"}]}]}))
+        example = '{"question":"Color?", "response":"Blue", "examples":["sky"]}'
+        self.store.message("frontend", "agent", example)
+        document = json.dumps({"summary": "Example", "tasks": [], "payload": "this is the file to save"}, indent=2)
+        self.store.message("frontend", "agent", document)
+        geojson = json.dumps({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "id": "park", "properties": {},
+             "geometry": {"type": "Point", "coordinates": [12, 34]}}]}, indent=2)
+        self.store.message("frontend", "agent", geojson)
+        review = '{"verdict":"fail","findings":["Missing default color"]}'
+        self.store.message("lead", "desk", "Color review (c-review) finished.\n" + review)
+        blank_error = "{'message': '', 'code': 'quota_exceeded'}"
+        self.store.message("frontend", "error", blank_error)
+        self.store.message("frontend", "agent", review)
+        self.store.message("frontend", "tool", event_text({
+            "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "file_change", "changes": [{"kind": "update", "path": "settings.py"}]}))
+        assignment = "Using frontend-design | main"
+        self.store.message("frontend", "desk", assignment)
+        command = dumps(["python", "check.py"])
+        self.store.message("frontend", "check", f"exit 0: {command}\nAll checks finished")
+        self.store.message("frontend", "check", f"exit 1: {command}\nExpected blue, got green")
+        self.store.message("frontend", "error", "{'message': 'Connection lost'}")
+        app = OverseerApp(self.store, "lead", demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await pilot.click(app.cards["frontend"])
+            log = app.query_one("#agent-log", RichLog)
+            await wait_for_log_row(pilot, log, "Connection lost")
+            for details in (False, True):
+                if details:
+                    await pilot.press("ctrl+r")
+                lead, worker = ("\n".join(line.text.rstrip() for line in app.query_one(id_, RichLog).lines)
+                                for id_ in ("#chat", "#agent-log"))
+                for pane in (lead, worker):
+                    self.assertIn(reply, pane)
+                    self.assertNotIn(encoded, pane)
+                self.assertIn("Color review finished.\nChanges needed\n• Missing default color", lead)
+                self.assertNotIn(review, lead)
+                self.assertIn(document, worker)
+                self.assertIn(geojson, worker)
+                for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
+                                "Use the saved palette?", "Shows the chosen color", "Depends on: Palette", "• Build picker",
+                                "Feature ID: f-color", "Skill: textual-tui", "Review skill: palette-qa",
+                                "Scope: Export chosen colors", "Definition of done: Verify the CSV round trip"):
+                    self.assertIn(snippet, lead)
+                for snippet in (example, "Needs attention\n" + blank_error, "Changes needed\n• Missing default color",
+                                "$ cat settings\nNo such file",
+                                "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
+                                "Expected blue, got green", "Needs attention\nConnection lost"):
+                    self.assertIn(snippet, worker)
+                self.assertEqual("All checks finished" in worker, details)
+                self.assertEqual(assignment in worker, details)
+            self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
+
+    async def test_split_question_and_status_after_freeform_error(self):
+        split = ("Use separate feature PRs?\n- Logging: record changes\n- Totals: show counts"
+                 "\n\nOriginal request: Log 2 tasks added. Then show totals (c-demo)"
+                 "\nSelect decision #1 to choose.")
+        self.store.message('lead', 'desk', split)
+        self.store.message('lead', 'error', '{[1, 2]}')
+        self.store.message('lead', 'agent', dumps({'operation': {
+            'action': 'status', 'feature': 'f-demo', 'task': 't-demo', 'instructions': 'Include check results'}}))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(160, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Action: status')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                body = '\n'.join(line.text.rstrip() for line in log.lines)
+                self.assertIn(split, body)
+                self.assertIn('Needs attention\n{[1, 2]}', body)
+                self.assertIn('Lead replies\nAction: status\nFeature: f-demo\nTask: t-demo\nInstructions: Include check results', body)
+
+    async def test_skills_command_expands_paths_and_keeps_replies_readable(self):
+        path = '/fixture (c-test)/example/SKILL.md'
+        reply = '{"answer":"The reply stays readable."}'
+        self.store.message('lead', 'agent', reply)
+        app = OverseerApp(self.store, 'lead', demo=True)
+        with patch('agent_orchestrator.skills.catalog', return_value={'example': Path(path)}):
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                app.query_one(Composer).load_text('/skills')
+                await pilot.press('enter')
+                log = app.query_one('#chat', RichLog)
+                await wait_for_log_row(pilot, log, 'Available skills: example')
+                self.assertFalse(any(path in line.text for line in log.lines))
+                await pilot.press('ctrl+r')
+                await wait_for_log_row(pilot, log, 'example: ' + path)
+                body = '\n'.join(line.text for line in log.lines)
+                self.assertIn('The reply stays readable.', body)
+                self.assertNotIn(reply, body)
+
+    async def test_queued_prompt_keeps_its_literal_body(self):
+        from agent_orchestrator.lead_chat import submit
+
+        prompt = '{\n  "example": "2 tasks added. Keep this text (c-note)"\n}'
+        self.store.write("UPDATE runs SET chat='lead' WHERE id='r-demo-active'")
+        with patch('agent_orchestrator.engine.start') as start:
+            submit(self.store, 'lead', prompt)
+            start.assert_not_called()
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Message queued for Lead:')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                self.assertIn('Message queued for Lead:\n' + prompt, '\n'.join(line.text.rstrip() for line in log.lines))
+
+    def test_deep_json_records_fall_back_to_the_original_text(self):
+        from agent_orchestrator.tui import activity_text, agent_text, desk_text
+
+        nested = '[' * 1100 + '0' + ']' * 1100
+        self.assertEqual(desk_text(nested), nested)
+        self.assertEqual(agent_text(nested), nested)
+        question = json.dumps({'question': 'Choose?', 'options': nested})
+        self.assertEqual(agent_text(question), question)
+        for role, prefix in (('tool', 'Changes: '), ('check', 'exit 1: ')):
+            for details in (False, True):
+                self.assertEqual(activity_text(role, prefix + nested, details), prefix + nested)
+
+    async def test_review_card_and_conversation_follow_recorded_findings(self):
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await app.open_agent(AgentCard.Open('qa'))
+            for verdict, findings, summary, heading in (
+                ('pass', ['Focus is missing'], 'Keyboard review', 'Changes needed'),
+                ('fail', [], 'Check failed', 'Changes needed'),
+                ('pass', [], 'Checks complete', 'Review passed'),
+            ):
+                self.store.message('qa', 'agent', json.dumps(dict(verdict=verdict, findings=findings, summary=summary)))
+                await app.refresh_state()
+                log = app.query_one('#agent-log', RichLog)
+                await wait_for_log_row(pilot, log, summary)
+                expected = '\n'.join([heading, summary] + ['• ' + item for item in findings])
+                self.assertIn(expected, '\n'.join(line.text.rstrip() for line in log.lines))
+                self.assertEqual(app.cards['qa'].has_class('attention'), heading == 'Changes needed')
+                self.assertEqual(app.cards['qa'].last_content[1], 'Changes needed' if findings or verdict == 'fail' else 'Ready')
+
+    async def test_skill_plans_show_recorded_actions_in_both_modes(self):
+        self.store.message('lead', 'agent', json.dumps({'summary': 'Finding specialists', 'searches': ['keyboard navigation']}))
+        self.store.message('lead', 'agent', json.dumps({'summary': 'Installing specialists', 'installs': [
+            {'skill': 'keyboard-qa', 'source': 'https://example.org/skills', 'reason': 'Tests focus order'}]}))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Installing specialists')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                body = '\n'.join(line.text.rstrip() for line in log.lines)
+                self.assertIn('Finding specialists\n\nSearch: keyboard navigation', body)
+                self.assertIn('Installing specialists\n\nInstall: keyboard-qa\nSource: https://example.org/skills\nReason: Tests focus order', body)
 
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading

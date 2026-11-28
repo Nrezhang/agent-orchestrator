@@ -19,14 +19,12 @@ Agent Orchestrator is a local control center for a lead and a team of Codex codi
  Message Lead:                  │ │ Review the design            │
  What would you like to do?     │ │ Changes needed               │
  Enter to send · Tab to agents  │ └──────────────────────────────┘
- Ctrl-R full output / summary · Ctrl-L message Lead · Ctrl-Q exit
+ Ctrl-R activity detail · Ctrl-L message Lead · Ctrl-Q exit
 ```
 
-The terminal uses [Textual](https://textual.textualize.io/) for its multiline editor, clickable tabs, scrollbars, focus, and agent cards. It starts with short, readable updates. Agent cards show the task, status,
+The terminal uses [Textual](https://textual.textualize.io/) for its multiline editor, clickable tabs, scrollbars, focus, and agent cards. Both conversations show complete replies, including paragraphs and indented code. Agent cards show the task, status,
 assignment and latest summary without skill names or raw JSON. Click a card or press
-Enter to read its conversation; Escape returns to the team. **Ctrl-R** switches both
-conversations between summaries and full original output, including code, logs and
-long messages. Messages stay intact in local history. Your messages appear in blue-backed bordered panels labeled “You → Lead”; agent replies have their own speaker heading. Worker task prompts are labeled “Instructions” to avoid attributing delegated work to you. The message box always talks
+Enter to read its conversation; Escape returns to the team. **Ctrl-R** expands activity details in both panes. For example, a check shows `Passed: python check.py`; Ctrl-R reveals its recorded output. A failed check shows its exit code and output immediately. Messages stay intact in local history. Your messages appear in blue-backed bordered panels labeled “You → Lead”; agent replies have their own speaker heading. Worker task prompts are labeled “Instructions” to avoid attributing delegated work to you. The message box always talks
 to Lead; typing there does not send messages directly to workers.
 
 
@@ -104,7 +102,7 @@ Overseer looks in the shared collection first (`.agents/skills` and `.codex/skil
 
 The terminal splits equally down the middle at 100 columns or wider. The left pane is always the Lead chat and a multiline message editor. Enter or Send submits your message; Shift-Enter adds a new line (where supported by the terminal), and pasted line breaks are preserved. Ctrl-L focuses the editor. Selection, deletion, paste, undo, and cursor movement use Textual's text editor.
 
-The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Cards show readable status and a short progress summary. Click a card or focus it with Tab and press Enter to open Activity. Escape or All agents returns to the cards. Tab and Shift-Tab move keyboard focus; mouse wheels and scrollbars navigate long panels. Ctrl-R switches between summaries and original output. Drag across text in either conversation to highlight it, then press Ctrl-C to copy (including native clipboard support on macOS). New messages wait to display while that conversation has a selection; click to clear the selection and resume updates. Recent conversations show up to 150 messages, with a 5,000-line display buffer; full history remains in the ledger. Questions include their reply command for the main Lead chat.
+The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Cards show readable status and a short progress summary. Click a card or focus it with Tab and press Enter to open Activity. Escape or All agents returns to the cards. Tab and Shift-Tab move keyboard focus; mouse wheels and scrollbars navigate long panels. Ctrl-R toggles additional activity details. Lead questions show their choices in the conversation. Drag across text in either conversation to highlight it, then press Ctrl-C to copy (including native clipboard support on macOS). New messages wait to display while that conversation has a selection; click to clear the selection and resume updates. Recent conversations show up to 150 messages, with a 5,000-line display buffer; full history remains in the ledger. Questions include their reply command for the main Lead chat.
 
 Below 100 columns the panes stack vertically. Ctrl-Q closes the UI while detached agents continue. Ledger polling and command execution run off the UI thread. Unchanged conversation widgets are not rebuilt during typing or polling. Use /help for commands and /tasks to recheck verification evidence.
 

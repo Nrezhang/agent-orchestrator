@@ -37,8 +37,9 @@ HELP = """Describe work in the lead chat, or use:
 /help                      show this guide
 /quit                      close the console; background runs continue
 
-Tab switches Lead chat / agents. Ctrl-N/P selects agents. Ctrl-O toggles overview/chat.
-Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. Ctrl-Q exits. /quit also exits.
+Tab moves focus. Enter opens a focused agent card. Escape returns to the cards.
+Both panes show full replies. Ctrl-R toggles additional activity details.
+Page Up/Down scrolls the focused pane. Enter in the editor sends to Lead. Ctrl-Q exits.
 """
 
 
