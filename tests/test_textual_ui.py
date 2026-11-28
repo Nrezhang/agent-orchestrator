@@ -153,7 +153,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
     async def test_activity_answer_by_keyboard_resolves_inbox_once(self):
         number = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
         self.store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
-        self.store.write("UPDATE inbox SET options=? WHERE id=?", ('["Hide archived"]', number))
+        self.store.write("UPDATE inbox SET options=? WHERE id=?", ('[{"label":"Two columns","value":"2"},{"label":"One column","value":"1"}]', number))
         app = OverseerApp(self.store, 'lead')
         with patch('agent_orchestrator.engine.skills.resolve', return_value=Path(self.temp.name)), \
                 patch('agent_orchestrator.engine.subprocess.Popen') as launch:
@@ -167,16 +167,16 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(selector.value, ('answer', number))
                 self.assertIn('Should archived projects', str(app.query_one('#agent-detail').render()))
                 choices = app.query_one('#agent-option', Select)
-                choices.value = 'Hide archived'
+                choices.value = '2'
                 await pilot.pause()
                 editor = app.query_one('#agent-composer', Composer)
-                self.assertEqual(editor.text, 'Hide archived')
-                editor.load_text('Only show active projects')
+                self.assertEqual(editor.text, '2')
                 await pilot.press('enter', 'enter')
                 await app.workers.wait_for_complete()
                 await app.refresh_state()
                 self.assertEqual(launch.call_count, 1)
-                self.assertEqual(self.store.one("SELECT answer FROM inbox WHERE id=? AND closed IS NOT NULL", (number,))['answer'], 'Only show active projects')
+                self.assertEqual(self.store.one("SELECT answer FROM inbox WHERE id=? AND closed IS NOT NULL", (number,))['answer'], '2')
+                self.assertTrue(self.store.one("SELECT prompt FROM runs WHERE chat='frontend' AND status='running'")['prompt'].endswith('\n2'))
                 self.assertEqual(self.store.one("SELECT status FROM lead_questions WHERE id='q-demo'")['status'], 'answered')
                 self.assertNotIn(number, [item['id'] for item in app.state['questions']])
                 self.assertEqual(selector.value, ('direction', None))

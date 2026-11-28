@@ -150,36 +150,41 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
         if store.chat(item["chat"])["project"] != chat["project"]:
             raise ValueError("That inbox item belongs to a different project")
-        if item["question"].startswith("Review required:"):
-            raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
         options = choices(item)
         if answer.strip().isdigit() and 1 <= int(answer.strip()) <= len(options):
             answer = options[int(answer.strip()) - 1]['value']
         else:
             answer = next((option['value'] for option in options if option['label'] == answer.strip()), answer)
-        splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
-            JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
-        if splits:
-            return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],))
-        if decisions:
-            return engine.answer_worker_decision(store, decisions[0]["id"], answer)
-        target = store.chat(item["chat"])
-        kind = "chat"
-        if target["role"] == "lead":
-            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
-            kind = previous[0]["kind"] if previous else "autoplan"
-            prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind)
-        else:
-            result = engine.start(store, item["chat"], answer, engine.agent_turn_kind(store, target))
-        store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
-        return "Answer delivered: " + result
+        return answer_item(store, item, answer)
     if cmd == "/usage":
         return dumps(store.snapshot()["usage"])
     if cmd == "/recover":
         return f"Recovered {engine.recover(store)} interrupted runners"
     raise ValueError(f"Unknown command: {cmd}. Type /help")
+
+
+def answer_item(store, item, answer):
+    if item["question"].startswith("Review required:"):
+        raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
+    if not answer.strip():
+        raise ValueError("An answer is required")
+    splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
+        JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
+    if splits:
+        return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
+    decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=?", (item["id"],))
+    if decisions:
+        return engine.answer_worker_decision(store, decisions[0]["id"], answer)
+    target = store.chat(item["chat"])
+    if target["role"] == "lead":
+        previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
+        kind = previous[0]["kind"] if previous else "autoplan"
+        prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
+        result = lead_chat.submit(store, item['chat'], prompt, kind)
+    else:
+        result = engine.start(store, item["chat"], answer, engine.agent_turn_kind(store, target))
+    store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["id"]))
+    return "Answer delivered: " + result
 
 
 def owned_task(store: Store, chat: dict, id_: str) -> dict:
@@ -201,7 +206,7 @@ def activity(store, project, chat_id, item_id, action, text):
     if entry['recipient'] != chat_id or action not in activity_actions(entry):
         raise ValueError('This action is no longer available for the selected agent')
     if action == 'answer':
-        return execute(store, chat_id, f'/answer {item_id} {text}')
+        return answer_item(store, item, text)
     if action == 'dismiss':
         return execute(store, chat_id, f'/dismiss {item_id}')
     if action == 'retry':
@@ -210,6 +215,7 @@ def activity(store, project, chat_id, item_id, action, text):
     operation = {'action': action, 'task': entry['task']}
     if action == 'repair':
         operation['instructions'] = text.strip() or entry['detail']
+        return lead_actions.execute(store, lead, operation, repair_item=item_id)
     result = lead_actions.execute(store, lead, operation)
     if action == 'check':
         engine.pump(store)

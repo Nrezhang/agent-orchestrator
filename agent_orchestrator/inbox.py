@@ -55,7 +55,7 @@ def present(items, chats, tasks, questions):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, recipient=recipient, source_role=source.get('role'), kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
-                           action=action, command=command, task=task.get('id'), options=choices(item)))
+                           action=action, command=command, task=task.get('id'), task_status=task.get('status'), options=choices(item)))
     return result
 
 
@@ -70,6 +70,6 @@ def activity_actions(item):
         return ['review', 'dismiss']
     if item['task'] and item['kind'] == 'error' and item.get('source_role') == 'reviewer':
         return ['review', 'dismiss']
-    if item['task'] and item['kind'] in ('review', 'error'):
+    if item['task_status'] in ('blocked', 'needs_review') and item['kind'] in ('review', 'error'):
         return ['repair', 'dismiss']
     return ['dismiss']

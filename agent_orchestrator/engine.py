@@ -139,7 +139,7 @@ class BusyTurn(ValueError):
     """The target can accept this message on a later turn."""
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, repair_item: int | None = None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -169,6 +169,16 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                         WHERE r.status='running' AND c.id!=? AND (c.id=? OR c.parent=?)""",
                         (chat_id, worker, worker)):
                     raise BusyTurn("Wait for the active worker or reviewer of this task")
+            if repair_item is not None:
+                claimed = store.db.execute("""UPDATE inbox SET closed=? WHERE id=? AND closed IS NULL
+                    AND chat IN (SELECT id FROM chats WHERE id=? OR parent=?)
+                    AND EXISTS (SELECT 1 FROM tasks WHERE chat=? AND status IN ('blocked','needs_review'))
+                    AND NOT EXISTS (SELECT 1 FROM runs WHERE chat=? AND started>inbox.created AND status='finished')
+                    AND NOT EXISTS (SELECT 1 FROM reviews r JOIN tasks t ON t.id=r.task
+                                    WHERE t.chat=? AND r.ts>inbox.created)""",
+                    (now, repair_item, chat_id, chat_id, chat_id, chat_id, chat_id)).rowcount
+                if not claimed:
+                    raise ValueError("These findings are no longer pending for repair")
             if kind.startswith("mediate:"):
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
@@ -207,6 +217,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.write("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
         store.write("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
         store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+        if repair_item is not None:
+            store.write("UPDATE inbox SET closed=NULL WHERE id=? AND closed=?", (repair_item, now))
         if queued_id is not None:
             from . import lead_chat
             lead_chat.delivery_failure(store, chat_id, prompt, exc)
@@ -406,8 +418,8 @@ def run(store: Store, run_id: str) -> None:
     from . import lead_actions, planning
     worker_done, failed_review = None, None
     code, completed, final, proc = 1, False, "", None
-    review_before = fingerprint(chat["cwd"]) if job["kind"].startswith("review:") else None
     try:
+        review_before = fingerprint(chat["cwd"]) if job["kind"].startswith("review:") else None
         policy = model_policy(store.root, chat["role"])
         if job["kind"] in ("plan", "autoplan"):
             if "find-skills" not in skills.catalog():
@@ -575,6 +587,9 @@ def run(store: Store, run_id: str) -> None:
             item = store.one("SELECT * FROM lead_questions WHERE id=?", (job["kind"].split(":", 1)[1],))
             if item["status"] == "routing":
                 escalate_question(store, item, f"Lead could not resolve this question: {exc}\n{item['question']}")
+        elif proc is None and chat["role"] in ("worker", "reviewer"):
+            from . import lead_chat
+            lead_chat.delivery_failure(store, chat["id"], job["prompt"], exc)
         else:
             store.question(chat["id"], f"Run failed: {exc}")
         store.write("UPDATE runs SET status='failed',ended=?,exit_code=? WHERE id=?", (time.time(), code, run_id))

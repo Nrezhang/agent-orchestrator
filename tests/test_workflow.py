@@ -541,6 +541,62 @@ class Workflow(unittest.TestCase):
         with self.assertRaises(ValueError):
             act('review')
 
+    def test_activity_repair_consumes_current_notice_and_rejects_stale_findings(self):
+        task, worker = self.worker()
+        stub = self.root / 'bin/codex'
+        stub.write_text(STUB.replace('"verdict":"pass","findings":[]', '"verdict":"fail","findings":["Fix focus order"]'))
+        reviewer = self.wait(engine.review(self.store, task, 'verification-before-completion'))['chat']
+        stub.write_text(STUB)
+
+        def notice():
+            return self.store.question(reviewer, 'QA found issues: fix the focus order')
+        def repair(number):
+            return commands.activity(self.store, self.project['id'], reviewer, number, 'repair', '')
+        current = self.store.one("SELECT id FROM inbox WHERE chat=? AND question LIKE 'QA found issues:%'", (reviewer,))['id']
+        stale = notice()
+        with patch.object(engine.subprocess, 'Popen', side_effect=OSError('runner unavailable')):
+            with self.assertRaises(OSError):
+                repair(current)
+        self.assertIsNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (current,))['closed'])
+        repair(current)
+        self.assertIsNotNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (current,))['closed'])
+        job = self.store.one("SELECT id FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1", (worker,))
+        self.assertEqual(self.wait(job['id'])['status'], 'finished')
+        for number in (current, stale):
+            with self.assertRaises(ValueError):
+                repair(number)
+        engine.verify(self.store, task, ['git', 'status', '--short'])
+        self.wait(engine.review(self.store, task, 'verification-before-completion'))
+        self.assertEqual(self.store.task(task)['status'], 'verified')
+        verified_notice = notice()
+        with self.assertRaises(ValueError):
+            repair(verified_notice)
+
+    def test_failed_provider_launch_retries_direction_on_original_reviewer(self):
+        import shutil
+        from agent_orchestrator.inbox import choices
+        task, worker = self.worker()
+        reviewer = self.wait(engine.review(self.store, task, 'verification-before-completion'))['chat']
+        self.store.write("UPDATE chats SET thread='original-review' WHERE id=?", (reviewer,))
+        isolated = self.root / 'only-git'
+        isolated.mkdir()
+        (isolated / 'git').symlink_to(shutil.which('git'))
+        direction = 'Review the keyboard path again'
+        def send(action, number, text):
+            result = commands.activity(self.store, self.project['id'], reviewer, number, action, text)
+            return self.wait(result.split()[-1])
+        with patch.dict(os.environ, {'PATH': str(isolated)}):
+            self.assertEqual(send('direction', None, direction)['status'], 'failed')
+        notice = self.store.one("SELECT * FROM inbox WHERE chat=? AND category='delivery' AND closed IS NULL", (reviewer,))
+        original = choices(notice)[0]['value']
+        self.assertEqual(original, direction)
+        run = send('retry', notice['id'], original)
+        self.assertEqual((run['chat'], run['kind'], run['status']), (reviewer, 'review:' + task, 'finished'))
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertIn('original-review', trace['argv'])
+        self.assertIn('sandbox_mode="read-only"', trace['argv'])
+        self.assertTrue(trace['prompt'].endswith(direction))
+
     def test_question_recursion_budget_escalates_instead_of_looping(self):
         task, worker = self.worker()
         for i in range(engine.MAX_QUESTION_ROUNDS):

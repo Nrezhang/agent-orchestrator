@@ -31,7 +31,7 @@ def _question(store, lead, operation, candidates, noun):
     return f"Choose the {noun} for this request (decision {number})."
 
 
-def execute(store, lead: dict, operation: dict) -> str:
+def execute(store, lead: dict, operation: dict, *, repair_item=None) -> str:
     from . import engine, features
 
     if lead.get('role') != 'lead':
@@ -90,7 +90,7 @@ def execute(store, lead: dict, operation: dict) -> str:
     if not task.get('chat'):
         raise ValueError('Dispatch the task before requesting checks, repairs or review')
     if action == 'repair':
-        return _repair(store, task, operation.get('instructions', 'Address the latest check and review findings.'), automatic=False)
+        return _repair(store, task, operation.get('instructions', 'Address the latest check and review findings.'), automatic=False, repair_item=repair_item)
     if action == 'check':
         code = engine.operator_verify(store, task['id'], features.check_command(store, lead['project']))
         return f"Check for {task['title']} {'passed' if code == 0 else f'failed (exit {code})'}."
@@ -101,7 +101,7 @@ def execute(store, lead: dict, operation: dict) -> str:
     return f"Independent review started for {task['title']}."
 
 
-def _repair(store, task, instructions: str, automatic: bool, feature_locked=False) -> str:
+def _repair(store, task, instructions: str, automatic: bool, feature_locked=False, repair_item=None) -> str:
     from . import features
 
     integration = _integration_feature(store, task['id'])
@@ -113,11 +113,11 @@ def _repair(store, task, instructions: str, automatic: bool, feature_locked=Fals
             current = store.one('SELECT * FROM features WHERE id=?', (owner['id'],))
             if current['status'] in ('integrating', 'publishing'):
                 raise ValueError('Wait for feature integration or publication before requesting a repair')
-            return _start_repair(store, task, instructions, automatic)
-    return _start_repair(store, task, instructions, automatic)
+            return _start_repair(store, task, instructions, automatic, repair_item)
+    return _start_repair(store, task, instructions, automatic, repair_item)
 
 
-def _start_repair(store, task, instructions: str, automatic: bool) -> str:
+def _start_repair(store, task, instructions: str, automatic: bool, repair_item=None) -> str:
     from . import engine
 
     if store.rows("""SELECT r.id FROM runs r JOIN chats c ON c.id=r.chat
@@ -142,7 +142,7 @@ def _start_repair(store, task, instructions: str, automatic: bool) -> str:
     if integration:
         prompt += '\nResolve any merge conflicts deliberately, preserve both intended feature changes, and commit the repaired integration before finishing.'
     try:
-        engine.start(store, task['chat'], prompt)
+        engine.start(store, task['chat'], prompt, repair_item=repair_item)
     except (OSError, ValueError):
         if owner:
             store.write('UPDATE features SET status=?,error=?,updated=? WHERE id=?',
