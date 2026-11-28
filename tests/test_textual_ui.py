@@ -8,7 +8,7 @@ from unittest.mock import patch
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
 from agent_orchestrator.store import Store
-from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
+from agent_orchestrator.textual_ui import OverseerApp, Composer
 
 
 async def wait_for_log_row(pilot, log, text):
@@ -190,19 +190,115 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.messages['lead'][-1]['text'], 'Fresh response')
             self.assertEqual(app.query_one(Composer).text, 'draft')
 
-    async def test_project_switch_restores_drafts(self):
-        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/other', 'other'))
-        self.store.write("INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated) VALUES(?,?,?,?,?,?,?,?,?)", ('other-lead', 'other', 'Lead', 'lead', 'find-skills', '', '/example/other', 1, 1))
-        app = OverseerApp(self.store, 'lead', demo=True)
-        async with app.run_test(size=(140, 45)) as pilot:
+    async def test_project_selector_scopes_team_conversations_decisions_and_drafts(self):
+        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/alpha', 'alpha'))
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/alpha',1,1)""")
+        self.store.message('other-lead', 'agent', 'Alpha conversation')
+        number = self.store.question('other-lead', 'Alpha decision?', category='decision')
+        app = OverseerApp(self.store, 'frontend')
+        with patch('agent_orchestrator.textual_ui.background') as send:
+            async with app.run_test(size=(140, 52)) as pilot:
+                await pilot.pause()
+                project = app.query_one('#project-select', Select)
+                composer = app.query_one(Composer)
+                self.assertEqual((project.value, app.selected), ('p-demo', 'frontend'))
+                self.assertEqual(list(app.cards), ['lead', 'frontend', 'design', 'qa'])
+                self.assertEqual(app.state['chats'][-1]['graph_parent'], 'design')
+                self.assertIn('1 working', str(app.query_one('#heading').render()))
+                composer.load_text('Launchpad draft')
+                app.cards['qa'].focus()
+                await pilot.press('enter')
+                await wait_for_log_row(pilot, app.query_one('#agent-log'), 'Reviewing the design')
+                self.assertEqual((app.selected, app.lead_id), ('qa', 'lead'))
+                self.assertEqual(composer.text, 'Launchpad draft')
+                decision = app.pending_decisions()[0]['id']
+                app.query_one('#decision-select', Select).value = decision
+                await pilot.pause()
+                composer.load_text('Launchpad answer')
+                await pilot.click(project)
+                await pilot.press('up', 'enter')
+                self.assertEqual((project.value, app.selected, app.lead_id), ('other', 'other-lead', 'other-lead'))
+                self.assertEqual(list(app.cards), ['other-lead'])
+                self.assertIn('0 working', str(app.query_one('#heading').render()))
+                self.assertIn('All projects · In 12,400', str(app.query_one('#usage').render()))
+                self.assertEqual(composer.text, '')
+                for log in ('#chat', '#agent-log'):
+                    await wait_for_log_row(pilot, app.query_one(log), 'Alpha conversation')
+                await pilot.click('#--content-tab-questions-pane')
+                inbox = app.query_one('#questions')
+                await wait_for_log_row(pilot, inbox, 'Alpha decision?')
+                self.assertNotIn('archived', ' '.join(line.text for line in inbox.lines))
+                app.query_one('#decision-select', Select).value = number
+                await pilot.pause()
+                composer.load_text('Alpha answer')
+                await pilot.click('#send')
+                await app.workers.wait_for_complete()
+                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer')
+                project.focus()
+                await pilot.press('enter', 'down', 'enter')
+                self.assertEqual((app.selected, app.lead_id), ('lead', 'lead'))
+                self.assertEqual(composer.text, 'Launchpad draft')
+                await wait_for_log_row(pilot, inbox, 'archived')
+                self.assertNotIn('Alpha decision', ' '.join(line.text for line in inbox.lines))
+                app.query_one('#decision-select', Select).value = decision
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Launchpad answer')
+
+    async def test_pending_read_and_failed_send_stay_with_their_project(self):
+        import threading
+        from agent_orchestrator.textual_ui import read_state
+
+        self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/other',1,1)""")
+        reading, release_read = threading.Event(), threading.Event()
+        sending, release_send = threading.Event(), threading.Event()
+
+        def slow_read(*args):
+            state = read_state(*args)
+            reading.set()
+            release_read.wait(5)
+            return state
+
+        def failed_send(*args):
+            sending.set()
+            release_send.wait(5)
+            raise ValueError('Old project send failed')
+
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
             await pilot.pause()
             composer = app.query_one(Composer)
-            composer.load_text('first draft')
-            await app.open_agent(AgentCard.Open('other-lead'))
-            self.assertEqual(composer.text, '')
-            composer.load_text('second draft')
-            await app.open_agent(AgentCard.Open('lead'))
-            self.assertEqual(composer.text, 'first draft')
+            project = app.query_one('#project-select', Select)
+            with patch('agent_orchestrator.textual_ui.background', side_effect=failed_send) as send:
+                composer.load_text('Launchpad message')
+                app.send_message()
+                self.assertTrue(await asyncio.to_thread(sending.wait, 3))
+                with patch('agent_orchestrator.textual_ui.read_state', side_effect=slow_read):
+                    pending = asyncio.create_task(app.refresh_state())
+                    try:
+                        self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                        project.value = 'other'
+                        async def wait_for_switch():
+                            while app.project_id != 'other':
+                                await asyncio.sleep(.01)
+                        await asyncio.wait_for(wait_for_switch(), timeout=3)
+                    finally:
+                        release_read.set()
+                        await pending
+                await pilot.pause()
+                self.assertEqual(app.lead_id, 'other-lead')
+                composer.load_text('Other draft')
+                release_send.set()
+                await app.workers.wait_for_complete()
+                self.assertEqual(composer.text, 'Other draft')
+                self.assertNotIn('Old project send failed', str(app.query_one('#notice').render()))
+                project.value = 'p-demo'
+                app.send_message()  # The selector changed before its snapshot was loaded.
+                await pilot.pause()
+                send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
+                self.assertEqual(composer.text, 'Launchpad message')
 
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading

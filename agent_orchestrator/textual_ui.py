@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
 
 from rich.text import Text
@@ -70,14 +71,22 @@ class ConversationLog(RichLog):
         return strip.apply_offsets(x, row)
 
 
-def read_state(root: Path, selected: str, revisions: dict) -> dict:
+def read_state(root: Path, selected: str, revisions: dict, project: str | None = None) -> dict:
     """Read a consistent snapshot on a worker thread, without migrations or verification."""
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
     try:
         db.execute('BEGIN')
         rows = lambda sql, args=(): [dict(row) for row in db.execute(sql, args)]
-        chats = agent_tree(rows('SELECT c.*, p.name project_name FROM chats c JOIN projects p ON p.id=c.project ORDER BY p.name,c.created'))
+        projects = rows("""SELECT p.*, c.id lead FROM projects p JOIN chats c
+                           ON c.project=p.id AND c.role='lead' ORDER BY p.name,p.path""")
+        if project is None:
+            launch_chat = db.execute('SELECT project FROM chats WHERE id=?', (selected,)).fetchone()
+            if not projects:
+                return {'chats': []}
+            project = launch_chat[0] if launch_chat else projects[0]['id']
+        chats = agent_tree(rows("""SELECT c.*, p.name project_name FROM chats c JOIN projects p
+                                   ON p.id=c.project WHERE c.project=? ORDER BY c.created""", (project,)))
         if not chats:
             return {'chats': []}
         chat = next((c for c in chats if c['id'] == selected), chats[0])
@@ -88,18 +97,21 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
             revision = (db.execute('SELECT MAX(id) FROM messages WHERE chat=?', (id_,)).fetchone()[0], cutoff)
             if id_ not in revisions or revisions[id_] != revision:
                 messages[id_] = (revision, list(reversed(rows('SELECT * FROM messages WHERE chat=? AND id>? ORDER BY id DESC LIMIT 150', (id_, cutoff)))))
-        activity = rows("SELECT chat,text FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE role='agent' GROUP BY chat)")
+        activity = rows("""SELECT chat,text FROM messages WHERE id IN (
+                           SELECT MAX(m.id) FROM messages m JOIN chats c ON c.id=m.chat
+                           WHERE c.project=? AND m.role='agent' GROUP BY m.chat)""", (project,))
         usage = rows('''SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
             SUM(cost) estimated_cost, COUNT(*) runs, COUNT(cost) priced_runs FROM runs''')[0]
-        tasks = rows('SELECT * FROM tasks ORDER BY created')
-        return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
+        tasks = rows('SELECT * FROM tasks WHERE project=? ORDER BY created', (project,))
+        inbox = rows('''SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
+                        WHERE c.project=? AND i.closed IS NULL ORDER BY i.created''', (project,))
+        return {'projects': projects, 'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage,
-                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
+                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE chat=? GROUP BY chat', (lead['id'],)),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
-                'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
-                                     chats, tasks, rows('SELECT * FROM lead_questions'))}
+                'questions': present(inbox, chats, tasks, rows('SELECT * FROM lead_questions WHERE lead=?', (lead['id'],)))}
     finally:
         db.close()
 
@@ -199,7 +211,10 @@ class OverseerApp(App):
     TITLE = 'Overseer'
     CSS = """
     Screen { background: $background; }
-    #heading { height: 3; padding: 1 2; text-style: bold; color: $text; }
+    #project-bar { height: 3; }
+    #project-label { padding: 1 1 0 0; }
+    #project-select { width: 2fr; }
+    #heading { width: 3fr; height: 3; padding: 1 2; text-style: bold; color: $text; }
     #workspace { height: 1fr; }
     #main, #team { width: 1fr; padding: 0 1; }
     #main { border-right: solid $panel; }
@@ -239,13 +254,14 @@ class OverseerApp(App):
     def __init__(self, store, selected, demo=False):
         super().__init__()
         self.root, self.selected, self.demo = store.root, selected, demo
+        self.project_id = None
         self.state = {}
         self.revisions, self.messages, self.rendered = {}, {}, {}
         self.cards, self.drafts = {}, {}
         self.tree_signature = None
         self.lead_id = None
         self.raw_output = False
-        self.refreshing = False
+        self.refresh_lock = asyncio.Lock()
         self.sending = False
         self.question_content = None
         self.layout_size = None
@@ -253,7 +269,10 @@ class OverseerApp(App):
         self.decision_signature = None
 
     def compose(self) -> ComposeResult:
-        yield Static('Overseer', id='heading', markup=False)
+        with Horizontal(id='project-bar'):
+            yield Static('Overseer', id='heading', markup=False)
+            yield Label('Project', id='project-label')
+            yield Select([('Loading…', '')], allow_blank=False, disabled=True, id='project-select')
         with Horizontal(id='workspace'):
             with Vertical(id='main'):
                 yield Label('Chat with Lead', classes='section-title')
@@ -298,15 +317,33 @@ class OverseerApp(App):
         self.rendered.clear()
         self.set_class(self.size.width < 100, 'narrow')
 
-    async def refresh_state(self):
-        if self.refreshing:
+    @property
+    def refreshing(self):
+        return self.refresh_lock.locked()
+
+    async def refresh_state(self, *, navigation=False):
+        if self.refreshing and not navigation:
             return
-        self.refreshing = True
-        requested = self.selected
+        async with self.refresh_lock:
+            await self.refresh_snapshot()
+
+    async def refresh_snapshot(self):
+        requested = self.project_id, self.selected
         try:
-            state = await asyncio.to_thread(read_state, self.root, requested, dict(self.revisions))
-            if requested != self.selected or not state['chats']:
+            state = await asyncio.to_thread(read_state, self.root, self.selected, dict(self.revisions), self.project_id)
+            if requested != (self.project_id, self.selected) or not state['chats']:
                 return
+            selector = self.query_one('#project-select', Select)
+            if self.project_id is not None and selector.value != self.project_id:
+                return
+            if state['projects'] != self.state.get('projects'):
+                names = Counter(p['name'] for p in state['projects'])
+                with selector.prevent(Select.Changed):
+                    selector.set_options([(p['name'] if names[p['name']] == 1 else p['path'], p['id'])
+                                          for p in state['projects']])
+                    selector.value = state['lead']['project']
+                    selector.disabled = False
+            self.project_id = state['lead']['project']
             self.state, self.selected = state, state['selected']
             if not self.demo:
                 state['usage']['account_limits'] = account_limits()
@@ -317,6 +354,7 @@ class OverseerApp(App):
                 composer = self.query_one('#composer', Composer)
                 if self.lead_id:
                     self.drafts[self.draft_key()] = composer.text
+                self.query_one('#notice', Static).update('')
                 self.lead_id = lead['id']
                 self.decision_id = 0
                 composer.load_text(self.drafts.get(self.lead_id, ''))
@@ -333,8 +371,16 @@ class OverseerApp(App):
             return
         except (sqlite3.Error, OSError) as exc:
             self.query_one('#notice', Static).update('Unable to refresh. Retrying automatically. ' + str(exc))
-        finally:
-            self.refreshing = False
+
+    @on(Select.Changed, '#project-select')
+    async def project_selected(self, event):
+        if event.value != event.select.value or event.value == self.project_id:
+            return
+        project = next((p for p in self.state.get('projects', []) if p['id'] == event.value), None)
+        if project is None:
+            return
+        self.project_id, self.selected = project['id'], project['lead']
+        await self.refresh_state(navigation=True)
 
     @on(TabbedContent.TabActivated)
     def tab_opened(self):
@@ -345,8 +391,7 @@ class OverseerApp(App):
         return f'{self.lead_id}:decision:{self.decision_id}' if self.decision_id else self.lead_id
 
     def pending_decisions(self):
-        return [q for q in self.state.get('questions', []) if q['kind'] == 'decision'
-                and q['project'] == self.state.get('lead', {}).get('project')]
+        return [q for q in self.state.get('questions', []) if q['kind'] == 'decision']
 
     def update_decisions(self):
         decisions = self.pending_decisions()
@@ -388,7 +433,7 @@ class OverseerApp(App):
 
     @on(Select.Changed, '#decision-option')
     def decision_option_selected(self, event):
-        if isinstance(event.value, str) and self.decision_id:
+        if event.value == event.select.value and isinstance(event.value, str) and self.decision_id:
             self.query_one('#composer', Composer).load_text(event.value)
             self.query_one('#composer').focus()
 
@@ -404,8 +449,7 @@ class OverseerApp(App):
         width = log.scrollable_content_region.width
         if self.query_one('#team-tabs', TabbedContent).active != 'questions-pane' or width < 2:
             return
-        project = self.state['lead']['project']
-        questions = [q for q in self.state['questions'] if any(c['id'] == q['chat'] and c['project'] == project for c in self.state['chats'])]
+        questions = self.state['questions']
         key = (questions, width)
         if key != self.question_content:
             self.question_content = key
@@ -511,8 +555,10 @@ class OverseerApp(App):
 
     @on(AgentCard.Open)
     async def open_agent(self, event):
+        if self.state['lead']['project'] != self.project_id or event.chat_id not in self.cards:
+            return
         self.selected = event.chat_id
-        await self.refresh_state()
+        await self.refresh_state(navigation=True)
         self.query_one('#team-tabs', TabbedContent).active = 'activity'
         self.query_one('#agent-log').focus()
         self.call_after_refresh(self.render_conversations)
@@ -549,7 +595,7 @@ class OverseerApp(App):
         self.raw_output = not self.raw_output
         self.query_one('#chat').border_title = 'Full output' if self.raw_output else 'Summary'
         self.query_one('#agent-log').border_title = 'Full output' if self.raw_output else 'Summary'
-        if self.state:
+        if self.state and self.state['selected'] == self.selected:
             self.update_log('chat', self.lead_id, 'Lead')
             chat = next(c for c in self.state['chats'] if c['id'] == self.selected)
             self.update_log('agent-log', self.selected, chat['name'])
@@ -559,7 +605,8 @@ class OverseerApp(App):
     def send_message(self):
         composer = self.query_one('#composer', Composer)
         text = composer.text.strip()
-        if not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected:
+        if (not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected
+                or self.query_one('#project-select', Select).value != self.state['lead']['project']):
             return
         if text == '/quit':
             self.exit()
@@ -582,13 +629,14 @@ class OverseerApp(App):
     async def deliver(self, target, text, original=None, draft_key=None):
         try:
             await asyncio.to_thread(background, self.root, target, text)
-            if not self.query('#notice'):
+            if target != self.lead_id or not self.query('#notice'):
                 return
             self.query_one('#notice', Static).update('')
             await self.refresh_state()
         except Exception as exc:
-            self.drafts[draft_key or target] = original or text
-            if not self.query('#notice'):
+            if not self.drafts.get(draft_key or target):
+                self.drafts[draft_key or target] = original or text
+            if target != self.lead_id or not self.query('#notice'):
                 return
             if self.draft_key() == (draft_key or target) and not self.query_one('#composer', Composer).text:
                 self.query_one('#composer', Composer).load_text(original or text)
