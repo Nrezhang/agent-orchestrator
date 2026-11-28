@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,11 +98,57 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.lead_id, 'lead')
             self.assertEqual(app.query_one(Composer).text, 'keep my draft')
             await pilot.press('ctrl+r')
-            self.assertTrue(app.raw_output)
+            self.assertTrue(app.activity_details)
             await pilot.click('#back')
             self.assertEqual(app.query_one('#team-tabs', TabbedContent).active, 'agents')
             self.assertEqual(app.focused, app.cards['frontend'])
             app.save_screenshot(str(Path(self.temp.name) / 'workspace.svg'))
+
+    async def test_stored_conversations_and_activity_detail(self):
+        from agent_orchestrator.engine import event_text
+
+        reply = "Paragraph one.\n\n```python\n    print(42)\n```\n" + "More text\n" * 12 + "Last reply line."
+        encoded = json.dumps({"answer": reply})
+        for chat in ("lead", "frontend"):
+            self.store.message(chat, "agent", event_text({"type": "agent_message", "text": encoded}))
+        literal = '{"answer": "literal user JSON"}'
+        self.store.message("lead", "you", literal)
+        self.store.message("lead", "agent", json.dumps({
+            "summary": "One decision", "question": "Which color?", "tasks": [],
+            "options": [{"label": "Sky blue", "value": "blue"}, {"label": "Mint", "value": "green"}]}))
+        self.store.message("lead", "agent", json.dumps({"features": [
+            {"title": "Color picker", "criteria": "Shows the chosen color", "tasks": [{"title": "Build picker"}]}]}))
+        self.store.message("frontend", "agent", '{"verdict":"fail","findings":["Missing default color"]}')
+        self.store.message("frontend", "tool", event_text({
+            "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "file_change", "changes": [{"kind": "update", "path": "settings.py"}]}))
+        self.store.message("frontend", "check", 'exit 0: ["python", "check.py"]\nAll checks finished')
+        self.store.message("frontend", "check", 'exit 1: ["python", "check.py"]\nExpected blue, got green')
+        self.store.message("frontend", "error", "{'message': 'Connection lost'}")
+        app = OverseerApp(self.store, "lead", demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await pilot.click(app.cards["frontend"])
+            log = app.query_one("#agent-log", RichLog)
+            await wait_for_log_row(pilot, log, "Connection lost")
+            for details in (False, True):
+                if details:
+                    await pilot.press("ctrl+r")
+                lead, worker = ("\n".join(line.text.rstrip() for line in app.query_one(id_, RichLog).lines)
+                                for id_ in ("#chat", "#agent-log"))
+                for pane in (lead, worker):
+                    self.assertIn(reply, pane)
+                    self.assertNotIn(encoded, pane)
+                for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
+                                "Shows the chosen color", "• Build picker"):
+                    self.assertIn(snippet, lead)
+                for snippet in ("Changes needed\n• Missing default color", "$ cat settings\nNo such file",
+                                "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
+                                "Expected blue, got green", "Needs attention\nConnection lost"):
+                    self.assertIn(snippet, worker)
+                self.assertEqual("All checks finished" in worker, details)
+            self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
 
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading

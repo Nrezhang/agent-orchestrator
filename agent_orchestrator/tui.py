@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import curses
 from functools import lru_cache
 import json
 import locale
 import re
+import shlex
 import sys
 import time
 import unicodedata
 
 from . import commands
 from .graph import agent_tree
+from .inbox import choices
 from .store import Store
 
 
@@ -94,18 +97,73 @@ def agent_text(text: str) -> str:
         plan = json.loads(value)
     except (ValueError, TypeError):
         return text
-    if isinstance(plan, dict) and set(plan).issubset({"answer", "question"}):
-        value = plan.get("answer") or plan.get("question")
-        if isinstance(value, str):
-            return value
-    if isinstance(plan, dict) and "verdict" in plan:
+    if not isinstance(plan, dict):
+        return text
+    if set(plan) <= {"answer", "question"} and isinstance(plan.get("answer"), str) and plan["answer"]:
+        return plan["answer"]
+    if isinstance(plan.get("question"), str) and plan["question"]:
+        sections = [s for s in (plan.get("summary"), plan["question"]) if isinstance(s, str) and s]
+        options = choices(plan)
+        if options:
+            sections.append("\n".join("• " + option["label"] for option in options))
+        return "\n\n".join(sections)
+    if "verdict" in plan:
         heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed" if plan["verdict"] == "pass" else "Review update"
         findings = plan.get("findings", [])
         return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if isinstance(findings, list) and findings else "")
-    if not isinstance(plan, dict) or not isinstance(plan.get("summary"), str) or not any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
+    sections = [plan["summary"]] if isinstance(plan.get("summary"), str) else []
+    if isinstance(plan.get("features"), list):
+        groups = plan["features"]
+    elif sections and any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
+        groups = [plan]
+    else:
         return text
-    titles = [task["title"] for task in plan.get("tasks", []) if isinstance(task, dict) and isinstance(task.get("title"), str)]
-    return plan["summary"] + ("\n\nProposed tasks:\n" + "\n".join(f"• {title}" for title in titles) if titles else "")
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        if group is not plan:
+            sections.extend(v for v in (group.get("title") or group.get("id"), group.get("criteria")) if isinstance(v, str))
+        tasks = group.get("tasks")
+        if isinstance(tasks, list):
+            titles = [t["title"] for t in tasks if isinstance(t, dict) and isinstance(t.get("title"), str)]
+            if titles:
+                sections.append("Proposed tasks:\n" + "\n".join("• " + title for title in titles))
+    return "\n\n".join(sections) or text
+
+
+def activity_text(role: str, text: str, details: bool) -> str:
+    """Describe the ledger record using only the outcome it actually contains."""
+    first, _, output = text.partition("\n")
+    if role == "check":
+        match = re.fullmatch(r"exit (-?\d+): (.+)", first)
+        if match:
+            try:
+                argv = json.loads(match[2])
+            except ValueError:
+                return text
+            if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+                passed = match[1] == "0"
+                result = "Passed" if passed else f"Failed (exit {match[1]})"
+                heading = f"{result}: {shlex.join(argv)}"
+                return heading + ("\n" + output if output and (details or not passed) else "")
+    if role == "tool" and text.startswith("Changes: "):
+        try:
+            changes = json.loads(text[len("Changes: "):])
+        except ValueError:
+            return text
+        if isinstance(changes, list) and changes and all(isinstance(c, dict) and
+                isinstance(c.get("path"), str) and isinstance(c.get("kind"), str) for c in changes):
+            summary = "\n".join(f"{c['kind'].capitalize()}: {c['path']}" for c in changes)
+            return summary + ("\n" + text if details else "")
+    if role == "error" and text.startswith("{"):
+        # The runner also stores provider error dictionaries using Python's repr.
+        try:
+            error = ast.literal_eval(text)
+        except (ValueError, SyntaxError, RecursionError):
+            return text
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            return error["message"] + ("\n" + text if details else "")
+    return text
 
 
 def conversation_label(entry: dict) -> str:

@@ -20,7 +20,7 @@ from textual.widgets import Button, Footer, Label, RichLog, Select, Static, Tabb
 from .graph import agent_tree
 from .inbox import present
 from .engine import account_limits
-from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
+from .tui import activity_text, agent_text, background, clean, clip, desk_text, display_status, lead_for, readable_status, task_for
 
 
 def usage_text(usage: dict) -> str:
@@ -233,7 +233,7 @@ class OverseerApp(App):
     .narrow #composer { height: 3; margin-top: 0; }
     .narrow #heading { height: 1; padding: 0 1; }
     """
-    BINDINGS = [Binding('ctrl+q', 'quit', 'Close'), Binding('ctrl+r', 'toggle_output', 'Full output'),
+    BINDINGS = [Binding('ctrl+q', 'quit', 'Close'), Binding('ctrl+r', 'toggle_output', 'Activity detail'),
                 Binding('escape', 'all_agents', 'All agents'), Binding('ctrl+l', 'compose', 'Message Lead'), Binding('ctrl+c', 'screen.copy_text', 'Copy selection')]
 
     def __init__(self, store, selected, demo=False):
@@ -244,7 +244,7 @@ class OverseerApp(App):
         self.cards, self.drafts = {}, {}
         self.tree_signature = None
         self.lead_id = None
-        self.raw_output = False
+        self.activity_details = False
         self.refreshing = False
         self.sending = False
         self.question_content = None
@@ -434,12 +434,15 @@ class OverseerApp(App):
             card = self.cards[chat['id']]
             status = display_status(chat, task_for(self.state['tasks'], chat))
             activity = self.state['activity'].get(chat['id'], '')
-            failed_review = chat['role'] == 'reviewer' and agent_text(activity).startswith('Changes needed')
+            progress = agent_text(activity).lstrip()
+            failed_review = chat['role'] == 'reviewer' and progress.startswith('Changes needed')
             if failed_review and status not in ('running', 'failed', 'interrupted'):
                 status = 'changes_needed'
             parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
             relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
-            summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
+            summary = clip(progress.partition('\n')[0], 65) if progress else 'Updates will appear here'
+            if progress.startswith(('{', '[', '```', '#!/', 'set -e')):
+                summary = 'Open Activity to read the update.'
             content = (chat['name'], readable_status(status), relation, summary)
             if card.last_content != content:
                 body = Text()
@@ -464,7 +467,7 @@ class OverseerApp(App):
         width = log.scrollable_content_region.width
         if width < 2:
             return
-        key = (chat_id, self.revisions.get(chat_id), self.raw_output, width)
+        key = (chat_id, self.revisions.get(chat_id), self.activity_details, width)
         if self.rendered.get(widget_id) == key:
             return
         self.rendered[widget_id] = key
@@ -473,24 +476,21 @@ class OverseerApp(App):
         position = log.scroll_y
         log.clear()
         log.write(Text('Recent conversation · up to 150 messages\n', style='dim'))
-        hidden = False
         for msg in self.messages.get(chat_id, []):
-            role = msg['role']
-            if role == 'tool' and not self.raw_output:
-                if not hidden:
-                    log.write(Text('Activity details hidden · Ctrl-R to show\n', style='dim'))
-                hidden = True
-                continue
-            hidden = False
-            body = msg['text'] if self.raw_output else desk_text(msg['text']) if role == 'desk' else agent_text(msg['text'])
+            role, body = msg['role'], msg['text']
+            if role == 'agent':
+                body = agent_text(body)
+            elif role == 'desk':
+                body = desk_text(body)
+            elif role in ('tool', 'check', 'error'):
+                body = activity_text(role, body, self.activity_details)
             if not body:
                 continue
             outgoing = role == 'you'
             label = {'you': 'You → Lead' if chat_id == self.lead_id else 'Instructions → ' + name,
                      'agent': name + ' replies', 'desk': 'Update', 'tool': 'Activity',
                      'error': 'Needs attention', 'check': 'Checks'}.get(role, 'Update')
-            content_width = max(1, min(78, width - (4 if outgoing else 0)))
-            content = clean(body) if self.raw_output else '\n'.join(brief(body, content_width, 8))
+            content = clean(body.expandtabs(4))
             if outgoing:
                 # A border and explicit sender remain distinct without color support.
                 message = Panel(Text(content), title=Text(label, style='bold'),
@@ -546,9 +546,9 @@ class OverseerApp(App):
         self.query_one('#composer').focus()
 
     def action_toggle_output(self):
-        self.raw_output = not self.raw_output
-        self.query_one('#chat').border_title = 'Full output' if self.raw_output else 'Summary'
-        self.query_one('#agent-log').border_title = 'Full output' if self.raw_output else 'Summary'
+        self.activity_details = not self.activity_details
+        self.query_one('#chat').border_title = 'Activity details' if self.activity_details else 'Conversation'
+        self.query_one('#agent-log').border_title = 'Activity details' if self.activity_details else 'Conversation'
         if self.state:
             self.update_log('chat', self.lead_id, 'Lead')
             chat = next(c for c in self.state['chats'] if c['id'] == self.selected)
