@@ -41,14 +41,17 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         other.mkdir()
         engine.project(self.store, other)
         url = 'https://github.com/test/repo/pull/3'
-        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (url,))
+        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (url + '/',))
         app = OverseerApp(self.store, 'qa', demo=True)
         async with app.run_test() as pilot:
             await pilot.pause()
             editor = app.query_one(Composer)
             editor.load_text('draft for launchpad')
-            with patch.object(features, 'gh', return_value='{"state":"MERGED"}'):
+            with patch.object(features, 'gh', return_value='{"state":"MERGED"}') as lookup:
+                features.refresh_pr(self.store, self.store.task('t-design')['pr'])
+                lookup.assert_called_once_with(self.store.root, 'pr', 'view', url, '--json', 'state,mergeCommit')
                 features.refresh_pr(self.store, url)
+                self.assertEqual(lookup.call_count, 1)
             await app.refresh_state()
             self.assertEqual(app.selected, 'lead')
             self.assertEqual(app.lead_id, 'lead')

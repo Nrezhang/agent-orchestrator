@@ -112,6 +112,7 @@ class Dashboard(unittest.TestCase):
         store.write("UPDATE tasks SET feature='second-feature',status='verified' WHERE chat='frontend'")
         store.write("UPDATE chats SET status='finished' WHERE id='frontend'")
         store.write("UPDATE runs SET status='finished' WHERE chat='frontend'")
+        store.write("UPDATE lead_questions SET status='answered' WHERE worker='frontend'")
         store.message('integration-qa', 'agent', 'Retained review')
         url = 'https://github.com/test/repo/pull/1'
         def assert_views(ids):
@@ -128,9 +129,14 @@ class Dashboard(unittest.TestCase):
             features.refresh_pr(store, url)
         assert_views(all_ids)
         store.write("UPDATE pull_requests SET attempted=0")
+        store.write("UPDATE tasks SET status='needs_review' WHERE id='integrate'")
+        store.write("""INSERT INTO lead_questions(id,worker,lead,question,status,created)
+                VALUES('q-review','integration-qa','lead','Which target?','awaiting_user',0)""")
         with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
             features.refresh_pr(store, url)
         with patch.object(features, 'gh', side_effect=AssertionError('lookup during rendering')):
+            assert_views({'lead', 'frontend', 'integration-qa'})
+            store.write("UPDATE lead_questions SET status='answered' WHERE id='q-review'")
             assert_views({'lead', 'frontend'})
             store.write("UPDATE chats SET status='running' WHERE id='integration-qa'")
             assert_views({'lead', 'frontend', 'integration-qa'})

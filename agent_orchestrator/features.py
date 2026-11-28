@@ -217,6 +217,7 @@ PR_REFRESH_SECONDS = 120
 
 
 def refresh_pr(store, url):
+    url = url.rstrip("/")
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", url):
         return
     now = time.time()
@@ -240,7 +241,7 @@ def refresh_pr(store, url):
         if store.db.execute("UPDATE pull_requests SET state=?,merge_commit=? WHERE url=? AND attempted=?",
                             (state, oid, url, now)).rowcount:
             status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}[state]
-            store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr=? AND status!=?
+            store.db.execute("""UPDATE features SET status=?,updated=? WHERE rtrim(pr, '/')=? AND status!=?
                 AND status IN ('pr_open','merged','closed')""", (status, now, url, status))
 
 
@@ -383,14 +384,15 @@ def _release_dependencies(store, item):
         return False
     project = store.one("SELECT * FROM projects WHERE id=?", (item["project"],))
     try:
-        refresh_pr(store, prerequisite["pr"])
-        result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (prerequisite["pr"],))
+        url = prerequisite["pr"].rstrip("/")
+        refresh_pr(store, url)
+        result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (url,))
         if result["state"] != "MERGED":
             return False
         commit = result["merge_commit"]
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise ValueError("Merged prerequisite PR did not report a merge commit")
-        if not prerequisite["pr"].startswith("https://github.com/" + github_repo(project["path"]) + "/pull/"):
+        if not url.startswith("https://github.com/" + github_repo(project["path"]) + "/pull/"):
             raise ValueError("Prerequisite PR does not match the origin repository")
         target = item["target_branch"]
         engine.git(project["path"], "check-ref-format", "refs/heads/" + target)

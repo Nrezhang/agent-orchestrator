@@ -78,8 +78,8 @@ retry the waiting feature to refresh its dependency status.
 
 Follow-up implementation can start from the feature's verified integration
 revision and update the same open PR after fresh combined checks and review.
-A closed or merged feature PR is not silently reopened or replaced; start a new
-feature for further work.
+Once GitHub confirms closure or merge, start a new feature for further work.
+This also applies when an earlier follow-up is still building.
 
 ## Failure and recovery
 
@@ -117,7 +117,8 @@ Reopening a closed PR brings its team back on the next successful check.
 After GitHub confirms closure or merge, finished or idle agents whose tasks
 are awaiting review or verified leave the terminal tree and browser Graph and Board. This includes member
 workers, the integration worker, and their reviewers. Standalone tasks use the
-PR recorded with `/link`. Active runs stay visible. Selecting a retired agent
+PR recorded with `/link`. URLs with and without a trailing slash share one lookup.
+Agents stay visible while they have an active run or an unanswered question. Selecting a retired agent
 returns you to its project’s Lead and preserves your draft. The ledger retains
 the tasks, checks, reviews, transcripts and worktree paths, and the worktrees
 stay on disk.
