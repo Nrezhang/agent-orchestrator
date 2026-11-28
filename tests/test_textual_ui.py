@@ -178,7 +178,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 lookup.assert_called_once_with(self.store.root, 'pr', 'view', url, '--json', 'state,mergeCommit')
                 features.refresh_pr(self.store, url)
                 self.assertEqual(lookup.call_count, 1)
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertEqual(app.selected, 'lead')
             self.assertEqual(app.lead_id, 'lead')
             self.assertEqual(editor.text, 'draft for launchpad')
@@ -211,12 +211,12 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Est. cost unavailable', str(bar.render()))
             self.assertIn('Account limits unavailable', str(bar.render()))
             self.store.write("UPDATE runs SET cost=.12 WHERE id='r-demo'")
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertIn('Est. $0.1200 (1/2 runs priced)', str(bar.render()))
             self.assertIn('Cached 4,000', str(bar.render()))
             self.limits.return_value = {'status': 'ready', 'windows': [
                 {'name': 'codex', 'remaining_percent': 75, 'window_minutes': 300}]}
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertIn('codex 5h 75% left', str(bar.render()))
             self.assertGreater(bar.region.y, app.query_one('#workspace').region.y)
         self.assertIn('Est. $0.0000', usage_text({'estimated_cost': 0, 'priced_runs': 1, 'runs': 1}))
@@ -242,7 +242,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.post_message(Paste(' pasted\nsecond line'))
                 await pilot.pause()
                 self.assertIn('pasted\nsecond line', composer.text)
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 self.assertEqual(redraw.call_count, 0)
             await pilot.click('#--content-tab-questions-pane')
             self.assertEqual(app.query_one('#team-tabs', TabbedContent).active, 'questions-pane')
@@ -271,7 +271,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             long_skill = 'accessibility-' * 6 + 'review'
             for skill in (long_skill, ''):
                 self.store.write("UPDATE chats SET skill=? WHERE id='qa'", (skill,))
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 await pilot.pause()
                 expected = skill or 'No skill assigned'
                 self.assertIn(expected, visible_text(card))
@@ -507,7 +507,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 ('pass', [], 'Checks complete', 'Review passed'),
             ):
                 self.store.message('qa', 'agent', json.dumps(dict(verdict=verdict, findings=findings, summary=summary)))
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 log = app.query_one('#agent-log', RichLog)
                 await wait_for_log_row(pilot, log, summary)
                 expected = '\n'.join([heading, summary] + ['• ' + item for item in findings])
@@ -742,7 +742,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(change=change):
                     self.store.write('UPDATE inbox SET closed=NULL WHERE id=?', (members[-1],))
                     path.write_text('{"p-demo":["check"]}')
-                    await app.refresh_state()
+                    await app.refresh_state(navigation=True)
                     listing = app.query_one('#questions', OptionList)
                     listing.highlighted = listing.get_option_index(str(members[0]))
                     listing.focus()
@@ -780,7 +780,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             for invalid, error in (('{"other":["keep"],', 'Expecting'), ('[]', 'expected a JSON object')):
                 with self.subTest(invalid=invalid):
                     path.write_text(invalid)
-                    await app.refresh_state()
+                    await app.refresh_state(navigation=True)
                     listing = app.query_one('#questions', OptionList)
                     listing.highlighted = listing.get_option_index(str(number))
                     listing.focus()
@@ -917,7 +917,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
                 command.assert_not_called()
                 await pilot.press('escape')
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 prompt = str(listing.get_option_at_index(listing.get_option_index(str(number))).prompt)
                 self.assertIn('Repair in progress', prompt)
                 self.assertIn('Design the workspace (design)', prompt)
@@ -929,7 +929,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(app.screen.query('#inbox-check'))
                 self.store.message('design', 'tool', '$ inspect fixture')
                 self.store.message('design', 'agent', dumps({'answer': 'Repair started.\n' * 30 + 'Last repair line.'}))
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 await pilot.click('#inbox-activity')
                 await pilot.pause()
                 self.assertEqual(app.selected, 'design')
@@ -958,7 +958,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.store.write("UPDATE chats SET status='running' WHERE id='design'")
             self.store.write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
                                 VALUES('repair','design','Repair','chat','running',2)""")
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.store.write("UPDATE runs SET status='finished', ended=3 WHERE id='repair'")
             self.store.write("UPDATE chats SET status='finished' WHERE id='design'")
             with patch('agent_orchestrator.textual_ui.background') as command:
@@ -1005,9 +1005,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         app = OverseerApp(self.store, 'lead')
         with patch('agent_orchestrator.textual_ui.sqlite3.connect', side_effect=trace_connect):
             async with app.run_test(size=(100, 40)) as pilot:
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 await pilot.click('#--content-tab-questions-pane')
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 self.assertEqual(lookups, [])
                 listing = app.query_one('#questions', OptionList)
                 listing.highlighted = listing.get_option_index(str(number))
@@ -1015,7 +1015,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.press('enter')
                 self.assertIn('Finding 1\nseverity: high\ndetail: Last legacy finding',
                               str(app.screen.query_one('#inbox-detail Static').render()))
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
                 self.assertEqual(len(lookups), 1)
 
     async def test_closed_verification_notice_cannot_run_a_check(self):
@@ -1046,7 +1046,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(action=action):
                     self.store.write("UPDATE tasks SET status='needs_review' WHERE id='t-design'")
                     number = self.store.question('design', 'Review required: run checks and QA.')
-                    await app.refresh_state()
+                    await app.refresh_state(navigation=True)
                     listing = app.query_one('#questions', OptionList)
                     listing.highlighted = listing.get_option_index(str(number))
                     listing.focus()
@@ -1111,11 +1111,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             before = self.store.transcript('lead')
             clear(self.store, 'lead')
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertEqual(app.messages['lead'], [])
             self.assertEqual(self.store.transcript('lead'), before)
             self.store.message('lead', 'agent', 'After clearing')
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertEqual([m['text'] for m in app.messages['lead']], ['After clearing'])
 
     async def test_failed_decision_send_restores_its_answer_draft(self):
@@ -1140,7 +1140,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.has_class('narrow'))
             app.query_one(Composer).load_text('draft')
             self.store.message('lead', 'agent', 'Fresh response')
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertEqual(app.messages['lead'][-1]['text'], 'Fresh response')
             self.assertEqual(app.query_one(Composer).text, 'draft')
 
@@ -1598,13 +1598,13 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(line.cell_length <= log.scrollable_content_region.width for line in log.lines))
             await pilot.click('#back')
             self.store.message('frontend', 'agent', 'New hidden message must stay readable when reopened.')
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             await pilot.click('#--content-tab-activity')
             await pilot.pause()
             self.assertTrue(any('New hidden message' in line.text for line in log.lines))
             await pilot.resize_terminal(100, 35)
             await pilot.pause()
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertTrue(any('New hidden message' in line.text for line in log.lines))
             self.assertTrue(all(line.cell_length <= log.scrollable_content_region.width for line in log.lines))
 
@@ -1695,7 +1695,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             for id_ in ('qa', 'review-0'):
                 write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
                          VALUES(?,?,'','review:t-design','running',?)""", ('r-' + id_, id_, created + 10))
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertIn('qa', app.cards)
             self.assertEqual(app.cards['review-0'].last_content[1], 'Working')
             self.assertNotIn('Finding 0', app.cards['review-0'].last_content)
@@ -1773,7 +1773,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await wait_for_log_row(pilot, log, 'Second finding')
             self.assertEqual(app.messages['qa'], self.store.transcript('qa', limit=151))
             self.store.write("UPDATE chats SET display_after=? WHERE id='qa'", (verdict['id'],))
-            await app.refresh_state()
+            await app.refresh_state(navigation=True)
             self.assertTrue(all('Second finding' not in line.text for line in log.lines))
             self.assertEqual(len(app.messages['qa']), 150)
 
@@ -1807,7 +1807,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             async def refresh_after_poll():
                 while app.refreshing:
                     await pilot.pause()
-                await app.refresh_state()
+                await app.refresh_state(navigation=True)
 
             for selector in ('#chat', '#agent-log'):
                 if selector == '#agent-log':
