@@ -5,12 +5,19 @@ import time
 from . import engine
 
 
-def submit(store, chat_id, prompt, kind='autoplan'):
+def submit(store, chat_id, prompt, kind='autoplan', *, decision=None):
     if not prompt.strip():
         raise ValueError('A message is required')
     if store.chat(chat_id)['role'] != 'lead':
         return 'Started ' + engine.start(store, chat_id, prompt, kind)
-    queued = store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', (chat_id, prompt, kind))
+    with store.db:
+        if decision:
+            number, answer = decision
+            if not store.db.execute("UPDATE inbox SET answer=?,closed=? WHERE id=? AND chat=? AND closed IS NULL",
+                                    (answer, time.time(), number, chat_id)).rowcount:
+                raise ValueError("This decision has already been answered")
+        queued = store.db.execute('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)',
+                                  (chat_id, prompt, kind)).lastrowid
     store.message(chat_id, 'desk', 'Message queued for Lead:\n' + prompt)
     started = pump(store)
     if queued in started:

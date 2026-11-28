@@ -1,16 +1,28 @@
 # Talking with the Lead
 
-Ordinary messages always start a new Lead request. You can ask about progress or
-describe work in natural language. A pending decision does not silently turn your
-next message into its answer.
+Press Enter in the Lead composer to answer an open question in the current
+project. Enter checks the ledger for newly opened questions even before the
+next screen refresh. Type a free-text reply, a suggested label, or its number (starting at
+1). For example, “yes, separate PRs” approves a proposed split. The chat
+records the question, the answer value, and what happened. An unrelated
+request goes into the normal Lead queue. Notices and verification reminders
+are excluded from reply matching.
 
-When a decision needs you, the terminal main pane shows a selector above the
-composer. Keep **New message to Lead** selected for unrelated requests, or select
-the decision you want to answer. The question appears above the composer. If the
-Lead supplied choices, select one or type your own response, then press Send.
-Changing the selection preserves separate drafts for the new message and each
-decision. Switch back to **New message to Lead** to use commands; text entered
-while a decision is selected is always an answer, including text starting `/`.
+When the destination is unclear, even with one open question, choose the intended question or
+**New message to Lead**. For example, if `2` could be a retry count or an
+option number on a split proposal, the composer shows both questions.
+A phrase such as “Prevent duplicate worker dispatch” could be a requested pull
+request title or a new task. Choose where to send it, or press Escape to keep editing.
+If a question offers alternatives such as public or private, name your choice.
+A bare “yes” prompts for clarification. Choosing a question that has already
+closed leaves the reply unsent.
+
+You can still select a decision above the composer before typing. The full
+question and any suggested choices appear there. Each decision has its own
+draft. Switch back to the main message draft to use commands. Text entered
+while a decision is selected is always an answer, including text starting
+with `/`. Use `/run REQUEST` to explicitly send a new implementation request
+or `/plan REQUEST` for planning only.
 
 You can also answer explicitly with `/answer NUMBER TEXT`. For a decision with
 choices, `/answer NUMBER 2` sends the second choice. The browser lists the same

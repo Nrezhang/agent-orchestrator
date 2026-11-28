@@ -140,15 +140,252 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 app.query_one('#decision-select', Select).value = number
                 await pilot.pause()
                 self.assertEqual(composer.text, '')
-                app.query_one('#decision-option', Select).value = 'Keep archived projects hidden'
+                app.query_one('#decision-option', Select).value = '1'
                 await pilot.pause()
-                self.assertEqual(composer.text, 'Keep archived projects hidden')
+                self.assertEqual(composer.text, '1')
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} 1')
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
+
+    async def test_ordinary_enter_asks_destination_and_retains_text_on_stale_choice(self):
+        from textual.widgets import OptionList
+        self.store.question('lead', 'Should exports be public?', category='decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter')
+            options = app.screen.query_one(OptionList)
+            self.assertEqual(options.option_count, 3)
+            self.assertEqual(composer.text, 'yes')
+            number = app.screen.questions[0]['id']
+            self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(composer.text, 'yes')
+            self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
+            self.assertIsNone(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'])
+
+    async def test_confirmation_to_either_or_question_retains_draft(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        number = self.store.question('lead', 'Should exports be public or private?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [number])
+            await pilot.press('escape')
+            self.assertEqual(composer.text, 'yes')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+            self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
+            self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+            composer.load_text('private')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'private')
+
+    async def test_exact_database_option_with_unrelated_open_color_question(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        database = self.store.question('lead', 'Which database?', 'decision', options=['SQLite', 'Postgres'])
+        color = self.store.question('lead', 'Which color should the header use?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('SQLite')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (database,))['answer'], 'SQLite')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (color,))['closed'])
+
+    async def test_enter_sees_new_decision_and_preserves_ambiguous_database_reply(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        first = self.store.question('lead', 'Use SQLite or Postgres for reports?', 'decision', options=['SQLite', 'Postgres'])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            # Hold the last displayed snapshot while the ledger gains another decision.
+            with patch.object(app, 'refreshing', True):
+                second = self.store.question('lead', 'Which database should store events?', 'decision')
+                self.assertNotIn(second, [q['id'] for q in app.state['questions']])
+                composer = app.query_one(Composer)
+                for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
+                    composer.load_text(reply)
+                    composer.focus()
+                    await pilot.press('enter')
+                    self.assertEqual([q['id'] for q in app.screen.questions], [first, second])
+                    self.assertEqual(composer.text, reply)
+                    self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                    self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE closed IS NULL')['n'], 2)
+                    if reply != 'Use SQLite':
+                        await pilot.press('escape')
+                await pilot.press('down', 'enter')
+                await app.workers.wait_for_complete()
+                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'Use SQLite')
+                self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
+
+    async def test_use_option_clarifies_before_recording_selected_value(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        reports = self.store.question('lead', 'Use SQLite or Postgres for reports?', 'decision',
+                                      options=[{'label': 'SQLite', 'value': 'sqlite-reports'}])
+        events = self.store.question('lead', 'Which database should store events?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('Use SQLite')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [reports, events])
+            self.assertEqual(composer.text, 'Use SQLite')
+            self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE id IN (?,?) AND closed IS NULL',
+                                            (reports, events))['n'], 2)
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (reports,))['answer'], 'sqlite-reports')
+            self.assertIn('Selected answer: sqlite-reports', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (events,))['closed'])
+
+    async def test_number_can_answer_quantity_or_select_split_option(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        retries = self.store.question('lead', 'How many retries should we allow?', 'decision')
+        version = self.store.question('lead', 'Which API version should the worker target?', 'decision')
+        split = self.store.question('lead', 'Use separate feature PRs?', 'decision',
+                                    options=['Keep one feature PR', 'Approve this split'])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('2')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [retries, version, split])
+            self.assertEqual(composer.text, '2')
+            self.assertEqual(self.store.rows('SELECT id FROM inbox WHERE id IN (?,?,?) AND closed IS NULL ORDER BY id',
+                                             (retries, version, split)), [{'id': retries}, {'id': version}, {'id': split}])
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (retries,))['answer'], '2')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (split,))['closed'])
+
+    async def test_split_clarification_identifies_both_proposals(self):
+        from agent_orchestrator import commands
+        from textual.widgets import OptionList
+        for title in ('Dashboard search', 'Export reports'):
+            self.store.question('lead', 'Use separate feature PRs?\n- ' + title + ': acceptance criteria', 'decision',
+                                ['Approve this split'])
+        reply = 'yes, sepereate prs'
+        clarification = commands.execute(self.store, 'lead', reply)
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text(reply)
+            composer.focus()
+            await pilot.press('enter')
+            options = app.screen.query_one(OptionList)
+            for index, title in enumerate(('Dashboard search', 'Export reports')):
+                self.assertIn(title, str(options.get_option_at_index(index).prompt))
+                self.assertIn(title, clarification)
+            self.assertEqual(composer.text, reply)
+
+    async def test_status_inquiry_goes_to_lead_while_title_question_stays_open(self):
+        from agent_orchestrator.textual_ui import ReplyDestination
+        title = self.store.question('lead', 'What should the pull request title be?', 'decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('What is the progress?')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertNotIsInstance(app.screen, ReplyDestination)
+            self.assertEqual(self.store.one('SELECT prompt,kind FROM lead_queue'),
+                             {'prompt': 'What is the progress?', 'kind': 'autoplan'})
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            composer.load_text('Prevent duplicate worker dispatch')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [title])
+            self.assertEqual(composer.text, 'Prevent duplicate worker dispatch')
+            self.assertEqual(len(self.store.rows('SELECT id FROM lead_queue')), 1)
+
+    async def test_work_request_can_be_a_pull_request_title(self):
+        from textual.widgets import OptionList
+        title = self.store.question('lead', 'What should the pull request title be?', 'decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            draft = 'Prevent duplicate worker dispatch'
+            composer.load_text(draft)
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [title])
+            options = app.screen.query_one(OptionList)
+            self.assertEqual(str(options.get_option_at_index(1).prompt), 'New message to Lead')
+            self.assertEqual(composer.text, draft)
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            await pilot.press('escape')
+            self.assertEqual(composer.text, draft)
+            await pilot.press('enter', 'end', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], draft)
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (title,))['closed'])
+            composer.load_text(draft)
+            composer.focus()
+            await pilot.press('enter', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (title,))['answer'], draft)
+
+    async def test_ambiguous_enter_can_send_original_as_new_message(self):
+        self.store.question('lead', 'Should exports be public?', category='decision')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('yes')
+            composer.focus()
+            await pilot.press('enter', 'escape')
+            self.assertEqual(composer.text, 'yes')
+            await pilot.press('enter', 'end', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT prompt,kind FROM lead_queue'), {'prompt': 'yes', 'kind': 'autoplan'})
+            self.assertFalse(self.store.rows('SELECT id FROM inbox WHERE closed IS NOT NULL'))
+
+    async def test_ordinary_enter_records_option_value_in_project_chat(self):
+        number = self.store.question('lead', 'Which color?', category='decision',
+                                     options=[{'label': 'Blue', 'value': 'midnight blue'}])
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('blue')
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'midnight blue')
+            self.assertIn('Which color?', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+            self.assertTrue(any('Recorded answer: midnight blue' in m['text'] for m in self.store.transcript('lead')))
 
     async def test_clear_cutoff_updates_view_without_deleting_history(self):
         from agent_orchestrator.lead_chat import clear

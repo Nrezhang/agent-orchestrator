@@ -1,6 +1,8 @@
 """Widget-based terminal workspace. Provider work and ledger reads stay off the UI loop."""
 from __future__ import annotations
 
+from contextlib import closing
+
 import asyncio
 import sqlite3
 import sys
@@ -13,12 +15,14 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import OptionList
 from textual.strip import Strip
 from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import present
+from .inbox import present, question_preview, route_project_reply
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -43,6 +47,33 @@ def usage_text(usage: dict) -> str:
             quota += ' (stale)'
     return (f"All projects · In {usage.get('input_tokens', 0):,} · Cached {usage.get('cached_tokens', 0):,} · "
             f"Out {usage.get('output_tokens', 0):,} · {estimate} · {quota}")
+
+
+class ReplyDestination(ModalScreen):
+    """Keep the original draft in place until the user picks its destination."""
+
+    BINDINGS = [('escape', 'cancel', 'Keep editing')]
+    DEFAULT_CSS = """
+    ReplyDestination { align: center middle; }
+    ReplyDestination > Vertical { width: 80%; height: auto; max-height: 80%; background: $surface; border: round $accent; }
+    ReplyDestination OptionList { height: auto; max-height: 15; }
+    """
+
+    def __init__(self, questions):
+        super().__init__()
+        self.questions = questions
+
+    def compose(self):
+        with Vertical():
+            yield Label('Where should this reply go?')
+            yield OptionList(*(Text(f"#{q['id']} {question_preview(q)}") for q in self.questions),
+                             'New message to Lead')
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(self.questions[event.option_index]['id'] if event.option_index < len(self.questions) else 0)
+
+    def action_cancel(self):
+        self.dismiss(None)
 
 
 class ConversationLog(RichLog):
@@ -70,10 +101,20 @@ class ConversationLog(RichLog):
         return strip.apply_offsets(x, row)
 
 
-def read_state(root: Path, selected: str, revisions: dict) -> dict:
-    """Read a consistent snapshot on a worker thread, without migrations or verification."""
+def open_reader(root):
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
+    return db
+
+
+def read_reply_route(root, project, text):
+    with closing(open_reader(root)) as db:
+        return route_project_reply(db, project, text)
+
+
+def read_state(root: Path, selected: str, revisions: dict) -> dict:
+    """Read a consistent snapshot on a worker thread, without migrations or verification."""
+    db = open_reader(root)
     try:
         db.execute('BEGIN')
         rows = lambda sql, args=(): [dict(row) for row in db.execute(sql, args)]
@@ -258,7 +299,7 @@ class OverseerApp(App):
             with Vertical(id='main'):
                 yield Label('Chat with Lead', classes='section-title')
                 yield ConversationLog(id='chat', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
-                yield Select([('New message to Lead', 0)], allow_blank=False, id='decision-select')
+                yield Select([('Message Lead or answer a question', 0)], allow_blank=False, id='decision-select')
                 yield Static('', id='decision-question', markup=False)
                 yield Select([], prompt='Choose a suggested answer, or type your own', id='decision-option')
                 yield Composer(id='composer', soft_wrap=True, tab_behavior='focus')
@@ -299,7 +340,7 @@ class OverseerApp(App):
         self.set_class(self.size.width < 100, 'narrow')
 
     async def refresh_state(self):
-        if self.refreshing:
+        if self.refreshing or not self.screen_stack or isinstance(self.screen, ReplyDestination):
             return
         self.refreshing = True
         requested = self.selected
@@ -357,7 +398,7 @@ class OverseerApp(App):
         if self.decision_id and not any(q['id'] == self.decision_id for q in decisions):
             self.select_decision(0)
         selector = self.query_one('#decision-select', Select)
-        selector.set_options([('New message to Lead', 0)] + [(f"Reply to #{q['id']}: {clean(q['summary'])[:90]}", q['id']) for q in decisions])
+        selector.set_options([('Message Lead or answer a question', 0)] + [(f"Reply to #{q['id']}: {clean(q['summary'])[:90]}", q['id']) for q in decisions])
         selector.value = self.decision_id
         selector.display = bool(decisions)
         self.render_decision()
@@ -378,7 +419,8 @@ class OverseerApp(App):
         question.display = bool(decision)
         question.update(clean(decision['detail']) if decision else '')
         options = self.query_one('#decision-option', Select)
-        options.set_options([(clean(option['label']), option['value']) for option in decision['options']] if decision else [])
+        options.set_options([(f"{index}. {clean(option['label'])}", str(index))
+                             for index, option in enumerate(decision['options'], 1)] if decision else [])
         options.display = bool(decision and decision['options'])
 
     @on(Select.Changed, '#decision-select')
@@ -556,7 +598,7 @@ class OverseerApp(App):
 
     @on(Composer.Send)
     @on(Button.Pressed, '#send')
-    def send_message(self):
+    async def send_message(self):
         composer = self.query_one('#composer', Composer)
         text = composer.text.strip()
         if not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected:
@@ -567,12 +609,38 @@ class OverseerApp(App):
         if self.demo and text.split()[0] not in ('/help', '/tasks', '/inbox', '/usage', '/skills'):
             self.query_one('#notice', Static).update('Preview only. Open a project to send messages.')
             return
-        self.sending = True
         target = self.lead_id
         draft_key = self.draft_key()
-        original = text
-        if self.decision_id:
-            text = f'/answer {self.decision_id} {text}'
+        if self.decision_id or text.startswith('/'):
+            self.send_to(target, draft_key, text, self.decision_id)
+            return
+        self.sending = True
+        try:
+            number, matches = await asyncio.to_thread(read_reply_route, self.root, self.state['lead']['project'], text)
+        except sqlite3.Error as exc:
+            self.query_one('#notice', Static).update('Could not route reply: ' + str(exc))
+            return
+        finally:
+            self.sending = False
+        if self.draft_key() != draft_key or composer.text.strip() != text:
+            return
+        if matches:
+            def choose(number):
+                if number is not None and self.lead_id == target and self.draft_key() == draft_key:
+                    self.send_to(target, draft_key, text, number)
+            self.push_screen(ReplyDestination(matches), choose)
+            return
+        self.send_to(target, draft_key, text, number)
+
+    def send_to(self, target, draft_key, original, number):
+        composer = self.query_one('#composer', Composer)
+        if number:
+            text = f'/answer {number} {original}'
+        elif original.startswith('/'):
+            text = original
+        else:
+            text = '/run ' + original
+        self.sending = True
         composer.load_text('')
         self.drafts[draft_key] = ''
         self.query_one('#send', Button).disabled = True

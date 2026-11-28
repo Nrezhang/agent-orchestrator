@@ -1,4 +1,5 @@
 """Conversation controls and durable human input, without provider processes."""
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -54,6 +55,106 @@ class LeadChat(unittest.TestCase):
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
 
+    def test_color_answer_and_unrelated_request(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which color should the header use?', 'decision')
+        commands.execute(self.store, 'lead', 'Delete the obsolete migration')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Delete the obsolete migration')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Midnight blue')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'Midnight blue')
+
+    def test_use_requires_subject_evidence_and_unrelated_request_enters_queue(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which color should the header use?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Use PostgreSQL')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        request = 'Translate the onboarding guide into Spanish'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_database_choice_with_additional_instruction_requires_clarification(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which database should the worker use?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Use PostgreSQL to store events')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIn('New message to Lead', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_shared_topic_alone_cannot_close_a_decision(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Should exports be public?', 'decision')
+        requests = ['Document the exports API', 'Use the exports API to build a dashboard']
+        for request in requests:
+            commands.execute(self.store, 'lead', request)
+        self.assertEqual([row['prompt'] for row in self.store.rows('SELECT prompt FROM lead_queue ORDER BY id')], requests)
+        clarification = commands.execute(self.store, 'lead', 'The exports API')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_retention_request_is_queued_while_database_decision_stays_open(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Should we keep the current database?', 'decision')
+        request = 'Keep the database backups for 90 days'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Keep the current database')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
+                         'Keep the current database')
+
+    def test_run_instruction_leaves_avoid_question_open(self):
+        self.running('busy')
+        number = self.store.question('lead', 'What command should the worker avoid?', 'decision')
+        commands.execute(self.store, 'lead', 'Run pytest -q')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Run pytest -q')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_unfamiliar_short_answer_offers_destination(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which milestone should we target?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Aurora')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIn('New message to Lead', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
+    def test_shared_action_needs_a_matching_object(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which button should we remove?', 'decision')
+        request = 'Remove the obsolete migration'
+        commands.execute(self.store, 'lead', request)
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], request)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        commands.execute(self.store, 'lead', 'Remove the obsolete button')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'],
+                         'Remove the obsolete button')
+
+    def test_displayed_label_precedes_other_stored_values(self):
+        self.running('busy')
+        options = [{'label': 'Preview', 'value': 'staging'}, {'label': 'Staging', 'value': 'staging-cluster'}]
+        number = self.store.question('lead', 'Which deployment?', 'decision', options)
+        commands.execute(self.store, 'lead', 'Staging')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], 'staging-cluster')
+
+    def test_single_quantity_question_records_numeric_answer(self):
+        self.running('busy')
+        number = self.store.question('lead', 'How many retries should we allow?', 'decision')
+        commands.execute(self.store, 'lead', '3')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], '3')
+        self.assertIn('Selected answer: 3', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+
+    def test_choice_number_precedes_numeric_stored_value(self):
+        self.running('busy')
+        options = [{'label': 'Small', 'value': '2'}, {'label': 'Large', 'value': '20'}]
+        for explicit in (False, True):
+            number = self.store.question('lead', 'Which size?', 'decision', options=options)
+            commands.execute(self.store, 'lead', f'/answer {number} 2' if explicit else '2')
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'], '20')
+
     def test_numbered_choice_keeps_original_question_in_durable_answer(self):
         self.running('r-busy')
         decision = self.store.question('lead', 'Which feature should be checked?', category='decision')
@@ -64,6 +165,44 @@ class LeadChat(unittest.TestCase):
         self.assertIn('Which feature should be checked?', queued['prompt'])
         self.assertIn('Selected answer: feature-search', queued['prompt'])
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_new_message_ignores_other_projects_and_informational_items(self):
+        self.running('busy')
+        self.store.write("INSERT INTO projects VALUES('p-other','/example/other','Other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,status,created,updated)
+                            VALUES('lead-other','p-other','Lead','lead','find-skills','','/example/other','idle',0,0)""")
+        options = [{'label': 'Blue', 'value': 'midnight blue'}]
+        other = self.store.question('lead-other', 'Which color?', 'decision', options)
+        self.store.question('lead', 'Preview color', 'notice', options)
+        self.store.question('lead', 'Review required: color', 'notice', options)
+        commands.execute(self.store, 'lead', 'Blue')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Blue')
+        with self.assertRaisesRegex(ValueError, 'different project'):
+            commands.execute(self.store, 'lead', f'/answer {other} Blue')
+        self.assertFalse(self.store.rows('SELECT id FROM inbox WHERE closed IS NOT NULL'))
+
+    def test_asking_about_an_option_does_not_select_it(self):
+        self.running('busy')
+        decision = self.store.question('lead', 'Use separate feature PRs?', 'decision',
+                                       [{'label': 'Approve this split', 'value': 'Approve this split'}])
+        commands.execute(self.store, 'lead', 'Approve this split?')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Approve this split?')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_lead_answer_claim_and_queue_roll_back_together(self):
+        decision = self.store.question('lead', 'Which color?', 'decision', [{'label': 'Blue', 'value': 'midnight blue'}])
+        self.store.db.execute("""CREATE TRIGGER refuse_queue BEFORE INSERT ON lead_queue
+                                 BEGIN SELECT RAISE(ABORT,'queue unavailable'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'queue unavailable'):
+            commands.execute(self.store, 'lead', 'yes, blue')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        self.store.db.execute('DROP TRIGGER refuse_queue')
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'yes, blue')
+        with self.assertRaisesRegex(ValueError, 'no longer open'):
+            commands.execute(self.store, 'lead', f'/answer {decision} Blue')
+        self.assertEqual(len(self.store.rows('SELECT id FROM lead_queue')), 1)
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (decision,))['answer'], 'midnight blue')
 
     def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
         self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")
