@@ -116,8 +116,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.message("lead", "agent", json.dumps({
             "summary": "One decision", "question": "Which color?", "tasks": [],
             "options": [{"label": "Sky blue", "value": "blue"}, {"label": "Mint", "value": "green"}]}))
-        self.store.message("lead", "agent", json.dumps({"question": "Use the saved palette?", "features": [
-            {"title": "Color picker", "criteria": "Shows the chosen color", "depends_on": "Palette",
+        self.store.message("lead", "agent", json.dumps({"question": "Use the saved palette?", "review_skill": "palette-qa", "features": [
+            {"id": "f-color", "title": "Color picker", "criteria": "Shows the chosen color", "depends_on": "Palette",
              "tasks": [{"title": "Build picker", "prompt": "Export chosen colors",
                         "skill": "textual-tui", "definition_of_done": "Verify the CSV round trip"}]}]}))
         example = '{"question":"Color?", "response":"Blue", "examples":["sky"]}'
@@ -157,6 +157,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(geojson, worker)
                 for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
                                 "Use the saved palette?", "Shows the chosen color", "Depends on: Palette", "• Build picker",
+                                "Feature ID: f-color", "Skill: textual-tui", "Review skill: palette-qa",
                                 "Scope: Export chosen colors", "Definition of done: Verify the CSV round trip"):
                     self.assertIn(snippet, lead)
                 for snippet in (example, "Needs attention\n" + blank_error, "Changes needed\n• Missing default color",
@@ -166,6 +167,35 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(snippet, worker)
                 self.assertEqual("All checks finished" in worker, details)
             self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
+
+    async def test_queued_prompt_keeps_its_literal_body(self):
+        from agent_orchestrator.lead_chat import submit
+
+        prompt = '{\n  "example": "2 tasks added. Keep this text (c-note)"\n}'
+        self.store.write("UPDATE runs SET chat='lead' WHERE id='r-demo-active'")
+        with patch('agent_orchestrator.engine.start') as start:
+            submit(self.store, 'lead', prompt)
+            start.assert_not_called()
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            log = app.query_one('#chat', RichLog)
+            await wait_for_log_row(pilot, log, 'Message queued for Lead:')
+            for details in (False, True):
+                if details:
+                    await pilot.press('ctrl+r')
+                self.assertIn('Message queued for Lead:\n' + prompt, '\n'.join(line.text.rstrip() for line in log.lines))
+
+    def test_deep_json_records_fall_back_to_the_original_text(self):
+        from agent_orchestrator.tui import activity_text, agent_text, desk_text
+
+        nested = '[' * 1100 + '0' + ']' * 1100
+        self.assertEqual(desk_text(nested), nested)
+        self.assertEqual(agent_text(nested), nested)
+        question = json.dumps({'question': 'Choose?', 'options': nested})
+        self.assertEqual(agent_text(question), question)
+        for role, prefix in (('tool', 'Changes: '), ('check', 'exit 1: ')):
+            for details in (False, True):
+                self.assertEqual(activity_text(role, prefix + nested, details), prefix + nested)
 
     async def test_review_card_and_conversation_follow_recorded_findings(self):
         app = OverseerApp(self.store, 'lead', demo=True)

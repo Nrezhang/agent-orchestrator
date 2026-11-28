@@ -71,6 +71,8 @@ def wrap(text: str, columns: int) -> list[str]:
 def desk_text(text: str) -> str:
     """Present useful system feedback without runner IDs or skill paths."""
     heading, newline, body = text.partition("\n")
+    if heading == "Message queued for Lead:":
+        return text
     if newline and re.fullmatch(r".+ \([\w-]+\) finished\.", heading):
         heading = re.sub(r" \(c-[\w-]+\) finished\.$", " finished.", heading)
         return heading + newline + agent_text(body)
@@ -83,7 +85,7 @@ def desk_text(text: str) -> str:
     text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
     try:
         value = json.loads(text)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return text
     if isinstance(value, dict) and value and all(isinstance(path, str) and path.endswith("SKILL.md") for path in value.values()):
         return "Available skills: " + ", ".join(value)
@@ -99,7 +101,7 @@ def agent_text(text: str) -> str:
         value = value[4:-3]
     try:
         plan = json.loads(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return text
     if not isinstance(plan, dict):
         return text
@@ -110,7 +112,10 @@ def agent_text(text: str) -> str:
         if not set(plan) <= {"answer", "summary", "question", "options", "tasks", "features", "review_skill"}:
             return text
         sections.append(plan["question"])
-        options = choices(plan)
+        try:
+            options = choices(plan)
+        except RecursionError:
+            return text
         if options:
             sections.append("\n".join("• " + option["label"] for option in options))
         if not (plan.get("features") or plan.get("tasks")):
@@ -150,7 +155,12 @@ def agent_text(text: str) -> str:
         if not isinstance(group, dict):
             continue
         if group is not plan:
-            sections.extend(v for v in (group.get("title") or group.get("id"), group.get("criteria")) if isinstance(v, str))
+            if isinstance(group.get("title"), str):
+                sections.append(group["title"])
+            if isinstance(group.get("id"), str):
+                sections.append("Feature ID: " + group["id"])
+            if isinstance(group.get("criteria"), str):
+                sections.append(group["criteria"])
             dependency = group.get("depends_on")
             if isinstance(dependency, str) and dependency:
                 sections.append("Depends on: " + dependency)
@@ -161,12 +171,14 @@ def agent_text(text: str) -> str:
                 if not isinstance(task, dict) or not isinstance(task.get("title"), str):
                     continue
                 lines = ["• " + task["title"]]
-                for key, label in (("prompt", "Scope"), ("definition_of_done", "Definition of done")):
+                for key, label in (("skill", "Skill"), ("prompt", "Scope"), ("definition_of_done", "Definition of done")):
                     if isinstance(task.get(key), str) and task[key]:
                         lines.append(f"  {label}: {task[key]}")
                 entries.append("\n".join(lines))
             if entries:
                 sections.append("Proposed tasks:\n" + "\n".join(entries))
+    if isinstance(plan.get("review_skill"), str) and plan["review_skill"]:
+        sections.append("Review skill: " + plan["review_skill"])
     return "\n\n".join(sections) or text
 
 
@@ -178,7 +190,7 @@ def activity_text(role: str, text: str, details: bool) -> str:
         if match:
             try:
                 argv = json.loads(match[2])
-            except ValueError:
+            except (ValueError, RecursionError):
                 return text
             if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
                 passed = match[1] == "0"
@@ -188,7 +200,7 @@ def activity_text(role: str, text: str, details: bool) -> str:
     if role == "tool" and text.startswith("Changes: "):
         try:
             changes = json.loads(text[len("Changes: "):])
-        except ValueError:
+        except (ValueError, RecursionError):
             return text
         if isinstance(changes, list) and changes and all(isinstance(c, dict) and
                 isinstance(c.get("path"), str) and isinstance(c.get("kind"), str) for c in changes):
