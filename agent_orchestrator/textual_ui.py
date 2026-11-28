@@ -23,6 +23,13 @@ from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
 
+STATUS_STYLES = {
+    'running': 'bright_blue', 'finished': 'green', 'needs_review': 'orange1',
+    'verified (recorded)': 'light_sea_green', 'failed': 'red', 'blocked': 'red',
+    'interrupted': 'red', 'changes_needed': 'red',
+}
+
+
 def usage_text(usage: dict) -> str:
     cost = usage.get('estimated_cost')
     priced, runs = usage.get('priced_runs', 0), usage.get('runs', 0)
@@ -77,7 +84,10 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
     try:
         db.execute('BEGIN')
         rows = lambda sql, args=(): [dict(row) for row in db.execute(sql, args)]
-        chats = agent_tree(rows('SELECT c.*, p.name project_name FROM chats c JOIN projects p ON p.id=c.project ORDER BY p.name,c.created'))
+        chats = agent_tree(rows('''SELECT c.*, p.name project_name, r.verdict
+            FROM chats c JOIN projects p ON p.id=c.project
+            LEFT JOIN reviews r ON r.chat=c.id AND r.id IN (SELECT MAX(id) FROM reviews GROUP BY chat)
+            ORDER BY p.name,c.created'''))
         if not chats:
             return {'chats': []}
         chat = next((c for c in chats if c['id'] == selected), chats[0])
@@ -221,8 +231,6 @@ class OverseerApp(App):
     .agent-card { width: 1fr; height: auto; min-height: 6; border: round $panel; padding: 0 1; margin-bottom: 1; }
     .agent-card:hover { border: round $primary; }
     .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
-    .agent-card.attention { border: round $warning; }
-    .agent-card.attention:focus { border: heavy $accent; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
     #questions { height: 1fr; }
@@ -398,7 +406,6 @@ class OverseerApp(App):
         self.update_log('chat', self.lead_id, 'Lead')
         selected = next((c for c in self.state['chats'] if c['id'] == self.selected), None)
         if selected:
-            self.query_one('#agent-name', Static).update(selected['name'])
             self.update_log('agent-log', self.selected, selected['name'])
         log = self.query_one('#questions', RichLog)
         width = log.scrollable_content_region.width
@@ -434,23 +441,26 @@ class OverseerApp(App):
             card = self.cards[chat['id']]
             status = display_status(chat, task_for(self.state['tasks'], chat))
             activity = self.state['activity'].get(chat['id'], '')
-            failed_review = chat['role'] == 'reviewer' and agent_text(activity).startswith('Changes needed')
-            if failed_review and status not in ('running', 'failed', 'interrupted'):
-                status = 'changes_needed'
             parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
             relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
             summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
             content = (chat['name'], readable_status(status), relation, summary)
+            style = STATUS_STYLES.get(status, 'default')
             if card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
-                body.append(content[1] + '\n', style='yellow' if status in ('failed', 'blocked', 'changes_needed', 'interrupted') else 'cyan')
+                body.append(content[1] + '\n', style=style)
                 body.append(content[2] + '\n', style='dim')
                 body.append(content[3])
                 card.update(body)
                 card.last_content = content
             card.set_class(chat['id'] == self.selected, 'selected')
-            card.set_class(status in ('failed', 'blocked', 'changes_needed', 'interrupted'), 'attention')
+            if chat['id'] == self.selected:
+                heading = Text(chat['name'] + ' · ')
+                heading.append(content[1], style=style)
+                if status == 'finished':
+                    heading.append('\nThe agent has ended its current turn.')
+                self.query_one('#agent-name', Static).update(heading)
             card.border_title = 'Selected · Enter to open' if chat['id'] == self.selected else ''
 
     def update_log(self, widget_id, chat_id, name):

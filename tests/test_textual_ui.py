@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +35,57 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.store.close()
         self.temp.cleanup()
+
+    async def test_status_labels_and_colors_follow_the_ledger_and_selection(self):
+        from textual.style import Style
+
+        self.store.write("UPDATE chats SET status='finished' WHERE id='qa'")
+        with patch.dict(os.environ):
+            os.environ.pop('NO_COLOR', None)
+            app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 50)) as pilot:
+            async def check(chat, label, color):
+                card = app.cards[chat]
+                expected = Style.from_rich_style(app.console.get_style(color), app.ansi_theme)
+
+                def check_label(widget):
+                    rendered = widget.render()
+                    offset = rendered.plain.index(label)
+                    self.assertEqual(rendered.get_style_at_offset(offset), expected)
+                check_label(card)
+                await app.open_agent(AgentCard.Open(chat))
+                await pilot.pause()
+                heading = app.query_one('#agent-name')
+                check_label(heading)
+                self.assertEqual('The agent has ended its current turn.' in heading.render().plain,
+                                 label == 'Turn finished')
+                app.action_all_agents()
+                self.assertTrue(card.has_class('selected'))
+                await pilot.pause()
+                card.focus()
+                await pilot.pause()
+                self.assertIs(app.focused, card)
+                # The status occupies the second content line of the selected card.
+                x, y = card.content_region.offset
+                cells = app.screen._compositor.render_strips()[y + 1].crop(x, x + len(label))
+                self.assertEqual(cells.text, label)
+                for segment in cells:
+                    self.assertEqual(segment.style.color.get_truecolor(app.ansi_theme),
+                                     expected.rich_style.color.get_truecolor(app.ansi_theme))
+                    self.assertNotEqual(segment.style.color, segment.style.bgcolor)
+                    self.assertFalse(segment.style.conceal)
+
+            await check('lead', 'Ready', 'default')
+            await check('frontend', 'Working', 'bright_blue')
+            await check('design', 'Awaiting review', 'orange1')
+            await check('qa', 'Turn finished', 'green')
+            self.store.write("INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts) "
+                             "VALUES('t-design','qa','fail','rev','snapshot',1)")
+            await app.refresh_state()
+            await check('qa', 'Changes needed', 'red')
+            self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+            await app.refresh_state()
+            await check('design', 'Verified (recorded)', 'light_sea_green')
 
     async def test_usage_bar_refreshes_totals_and_marks_partial_cost(self):
         from agent_orchestrator.textual_ui import usage_text

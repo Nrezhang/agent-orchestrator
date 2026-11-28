@@ -72,7 +72,7 @@ class TerminalWorkspace(unittest.TestCase):
         self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
         with patch.object(self.store, 'snapshot', side_effect=AssertionError('UI must not hash worktrees')):
             frame = render(self.store, 40, 160, selected='design').frames[-1]
-        self.assertIn('Checks passed (recorded)', frame)
+        self.assertIn('Verified (recorded)', frame)
 
     def test_running_agents_stay_visible_above_history_in_the_right_pane(self):
         for n in range(12):
