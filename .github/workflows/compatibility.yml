@@ -8,16 +8,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   compatibility:
-    name: ${{ matrix.platform }}
+    name: ${{ github.event_name == 'pull_request' && 'PR checks' || matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: Linux
-            runner: ubuntu-24.04
-          - platform: macOS
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["Linux"]' || '["Linux", "macOS"]') }}
+    runs-on: ${{ matrix.platform == 'Linux' && 'ubuntu-24.04' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
