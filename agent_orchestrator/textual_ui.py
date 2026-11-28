@@ -114,6 +114,10 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         db.close()
 
 
+def skill_label(chat):
+    return f"Skill: {chat['skill']}" if chat['skill'] else 'No skill assigned'
+
+
 def branch_paths(chats):
     """Continuation rails follow the normalized parent tree, including review branches."""
     children = {}
@@ -186,8 +190,16 @@ class AgentCard(Static, can_focus=True):
             super().__init__()
             self.chat_id = chat_id
 
-    def __init__(self, chat_id):
+    def __init__(self, chat_id, role):
         super().__init__(classes='agent-card', markup=False)
+        roles = {
+            'lead': ('Planner', '#b794f6'),
+            'worker': ('Implementer', '#49dbe8'),
+            'reviewer': ('Reviewer', '#ffbf47'),
+        }
+        if role in roles:
+            self.border_subtitle, color = roles[role]
+            self.styles.border_left = ('heavy', color)
         self.chat_id = chat_id
         self.last_content = None
 
@@ -435,7 +447,7 @@ class OverseerApp(App):
             self.tree_signature = signature
             container = self.query_one('#cards', VerticalScroll)
             await container.remove_children()
-            self.cards = {id_: AgentCard(id_) for id_ in ids}
+            self.cards = {c['id']: AgentCard(c['id'], c['role']) for c in chats}
             await container.mount(*(Horizontal(BranchLines(paths[id_]), self.cards[id_], classes='agent-row') for id_ in ids))
         for chat in chats:
             card = self.cards[chat['id']]
@@ -444,19 +456,21 @@ class OverseerApp(App):
             parent = next((c for c in chats if c['id'] == chat.get('graph_parent')), None)
             relation = ('Reviewing: ' if chat['role'] == 'reviewer' else 'Assigned by: ') + parent['name'] if parent else 'Plans work and handles your questions' if chat['role'] == 'lead' else 'Working independently'
             summary = brief(activity, 65, 2)[0] if activity else 'Updates will appear here'
-            content = (chat['name'], readable_status(status), relation, summary)
+            skill = skill_label(chat)
+            content = (chat['name'], readable_status(status), relation, summary, skill)
             style = STATUS_STYLES.get(status, 'default')
             if card.last_content != content:
                 body = Text()
                 body.append(content[0] + '\n', style='bold')
                 body.append(content[1] + '\n', style=style)
+                body.append(skill + '\n')
                 body.append(content[2] + '\n', style='dim')
                 body.append(content[3])
                 card.update(body)
                 card.last_content = content
             card.set_class(chat['id'] == self.selected, 'selected')
             if chat['id'] == self.selected:
-                heading = Text(chat['name'] + ' · ')
+                heading = Text(f"{chat['name']} · {skill}\n")
                 heading.append(content[1], style=style)
                 if status == 'finished':
                     heading.append('\nThe agent has ended its current turn.')

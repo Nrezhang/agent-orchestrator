@@ -104,7 +104,7 @@ Overseer looks in the shared collection first (`.agents/skills` and `.codex/skil
 
 The terminal splits equally down the middle at 100 columns or wider. The left pane is always the Lead chat and a multiline message editor. Enter or Send submits your message; Shift-Enter adds a new line (where supported by the terminal), and pasted line breaks are preserved. Ctrl-L focuses the editor. Selection, deletion, paste, undo, and cursor movement use Textual's text editor.
 
-The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Cards show a status and a short progress summary.
+The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Each card labels its role and has a matching left border: violet for Planner, cyan for Implementer, and amber for Reviewer. Focused and selected cards have a heavy outline, and the selected card is labeled “Selected”. Cards show a status and a short progress summary.
 
 The same status appears in Activity. Ready uses the default text color, Working is blue, and Turn finished is green. Turn finished means the agent ended its current turn. A finished worker pending review shows Awaiting review in amber. Verified (recorded) in teal reflects verification evidence in the ledger. Failures and blockers appear in red, including Changes needed for a reviewer with a failed verdict. Selecting a card preserves its status text and color.
 
