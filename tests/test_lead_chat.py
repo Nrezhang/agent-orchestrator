@@ -66,8 +66,8 @@ class LeadChat(unittest.TestCase):
         image.unlink()
         self.running('r-busy')
         commands.execute(self.store, 'lead', f'/answer {decision} Corrected')
-        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (decision,))['answer'], 'Corrected')
-        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE retry_queue=?', (old,))['closed'])
+        replacement = self.store.one('SELECT * FROM lead_queue WHERE failure IS NULL')
+        self.assertEqual(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'], replacement['id'])
         self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
         with patch('agent_orchestrator.engine.start') as start:
             with self.assertRaisesRegex(ValueError, 'different reply'):
@@ -76,6 +76,9 @@ class LeadChat(unittest.TestCase):
             lead_chat.pump(self.store)
             self.assertEqual(start.call_count, 1)
             self.assertTrue(start.call_args.args[2].endswith('Selected answer: Corrected'))
+        with self.store.db:
+            lead_chat.close_decision(self.store, replacement)
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE retry_queue=?', (old,))['closed'])
 
     def test_numbered_choice_keeps_original_question_in_durable_answer(self):
         self.running('r-busy')
@@ -86,7 +89,7 @@ class LeadChat(unittest.TestCase):
         queued = self.store.one('SELECT * FROM lead_queue')
         self.assertIn('Which feature should be checked?', queued['prompt'])
         self.assertIn('Selected answer: feature-search', queued['prompt'])
-        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
 
     def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
         self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")
@@ -194,7 +197,7 @@ class LeadChat(unittest.TestCase):
         with patch.object(engine, 'start', return_value='r-retry') as start:
             commands.execute(self.store, 'lead', f'/retry {queued}')
             start.assert_called_once_with(self.store, 'lead', 'First design', 'chat', queued_id=queued)
-        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (decision,))['answer'], 'First design')
+        self.assertEqual(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'], queued)
 
     def test_run_reservation_consumes_queue_once_and_rolls_back_when_busy(self):
         from agent_orchestrator import engine

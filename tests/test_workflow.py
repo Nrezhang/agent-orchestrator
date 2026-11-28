@@ -514,10 +514,9 @@ class Workflow(unittest.TestCase):
                 run = engine.start(self.store, self.lead['id'], 'Build', kind)
             self.store.write("UPDATE runs SET status='finished' WHERE id=?", (run,))
             self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)", ('r-old-mediation-' + kind, self.lead['id'], 'Earlier answer', 'mediate:q-done', 'finished', time.time()))
-            self.store.question(self.lead['id'], 'Choose scope')
-            item = self.store.one('SELECT id FROM inbox WHERE closed IS NULL')
+            decision = self.store.question(self.lead['id'], 'Choose scope')
             with patch.object(engine, 'start', side_effect=reserve) as start:
-                commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Small scope")
+                commands.execute(self.store, self.lead['id'], f"/answer {decision} Small scope")
                 self.assertEqual(start.call_args.args[-1], kind)
 
     def test_automatic_review_waits_for_finished_worker(self):
@@ -583,6 +582,64 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
 
+    def test_image_only_worker_decision_retries_original_recipient_after_missing_codex(self):
+        import base64
+        import shutil
+
+        self.question_stub(user_decision=True)
+        _, worker = self.worker()
+        question = self.wait_question('awaiting_user')
+        image = self.root / 'answer.gif'
+        data = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
+        image.write_bytes(data)
+        isolated = self.root / 'git-only'
+        isolated.mkdir()
+        (isolated / 'git').symlink_to(shutil.which('git'))
+        with patch.dict(os.environ, {'PATH': str(isolated)}):
+            commands.execute(self.store, self.lead['id'], f"/answer {question['inbox_id']}", [image])
+            run = self.store.one('SELECT id FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (worker,))
+            self.assertEqual(self.wait(run['id'])['status'], 'failed')
+        image.unlink()
+        failed = self.store.one('SELECT * FROM lead_queue WHERE question_id=?', (question['id'],))
+        self.assertEqual(failed['chat'], worker)
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (question['inbox_id'],))['closed'])
+        notice = self.store.one('SELECT id,chat FROM inbox WHERE retry_queue=?', (failed['id'],))
+        self.assertEqual(notice['chat'], self.lead['id'])
+        with self.assertRaisesRegex(ValueError, 'original recipient'):
+            commands.execute(self.store, self.lead['id'], f"/answer {notice['id']} retry")
+        with self.assertRaisesRegex(ValueError, 'in this chat'):
+            commands.execute(self.store, worker, f"/retry {failed['id']}")
+        commands.execute(self.store, self.lead['id'], f"/retry {failed['id']}")
+        answered = self.wait_question('answered')
+        self.assertEqual(answered['id'], question['id'])
+        self.assertEqual(self.wait(answered['response_run'])['chat'], worker)
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertEqual(trace['images'], [data.hex()])
+        self.assertIn('User decision for:', trace['prompt'])
+
+    def test_closed_codex_stdin_retains_the_submission_for_retry(self):
+        import base64
+
+        chat = self.lead['id']
+        prompt = 'Check the attached image. ' * 48000
+        image = self.root / 'screenshot.gif'
+        data = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
+        image.write_bytes(data)
+        codex = self.root / 'bin/codex'
+        codex.write_text('#!/usr/bin/env python3\nimport os\nos.close(0)\n')
+        run = commands.execute(self.store, chat, '/plan ' + prompt, [image]).split()[-1]
+        self.assertEqual(self.wait(run)['status'], 'failed')
+        image.unlink()
+        failed = self.store.one('SELECT * FROM lead_queue')
+        self.assertIn('pipe', failed['failure'].lower())
+        codex.write_text(STUB)
+        commands.execute(self.store, chat, f"/retry {failed['id']}")
+        retried = self.store.one("SELECT id FROM runs WHERE chat=? AND id!=?", (chat, run))
+        self.assertEqual(self.wait(retried['id'])['status'], 'finished')
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertEqual(trace['images'], [data.hex()])
+        self.assertTrue(trace['prompt'].endswith(prompt))
+
     def test_question_recursion_budget_escalates_instead_of_looping(self):
         task, worker = self.worker()
         for i in range(engine.MAX_QUESTION_ROUNDS):
@@ -628,7 +685,7 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
             commands.execute(self.store, self.lead['id'], f"/dismiss {item['inbox_id']}")
         commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Keep current scope")
-        self.assertEqual(self.store.one('SELECT status FROM lead_questions WHERE id=?', (item['id'],))['status'], 'answered')
+        self.assertEqual(self.wait_question('answered')['id'], item['id'])
 
     def test_recover_question_claims_before_and_after_response_start(self):
         task, worker = self.worker()
@@ -678,7 +735,9 @@ class Workflow(unittest.TestCase):
             popen.return_value.pid = 999999
             engine.answer_worker_decision(self.store, item['id'], 'Use the local approach')
         response = self.store.one('SELECT response_run,status FROM lead_questions')
-        self.assertEqual(response['status'], 'answered')
+        self.assertEqual(response['status'], 'answering')
+        engine.recover_questions(self.store)
+        self.assertEqual(self.store.one('SELECT status FROM lead_questions')['status'], 'answering')
         self.store.write("UPDATE runs SET status='finished' WHERE id=?", (response['response_run'],))
 
     def test_failed_lead_reply_can_be_retried_from_main_chat(self):
@@ -694,8 +753,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.chat(worker)['status'], 'failed')
         commands.execute(self.store, self.lead['id'], f"/answer {recovered['inbox_id']} Use the current approach")
         recovered = self.store.one("SELECT * FROM lead_questions WHERE id='q-spawn'")
-        self.assertEqual(recovered['status'], 'answered')
         self.assertEqual(self.wait(recovered['response_run'])['status'], 'finished')
+        self.assertEqual(self.wait_question('answered')['id'], recovered['id'])
 
     def test_stale_inbox_can_be_dismissed_without_bypassing_verification(self):
         number = self.store.question(self.lead['id'], 'Old missing-skill notice')
@@ -731,9 +790,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual(item['category'], 'decision')
         with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
             commands.execute(self.store, self.lead['id'], f"/dismiss {item['id']}")
-        with patch.object(engine, 'start', return_value='r-answer') as start:
-            commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Keep them")
-            self.assertIn('Selected answer: Keep them', start.call_args.args[2])
+        result = commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Keep them")
+        run = self.wait(result.split()[-1])
+        self.assertIn('Selected answer: Keep them', run['prompt'])
         self.assertIsNotNone(self.store.one('SELECT * FROM inbox')['closed'])
 
     def test_start_has_no_global_concurrency_cap(self):

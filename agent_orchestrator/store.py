@@ -91,7 +91,8 @@ class Store:
         columns = {
             "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "pending_submission": "TEXT"},
             "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT",
-                           "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT"},
+                           "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT", "question_id": "TEXT REFERENCES lead_questions(id)",
+                           "origin_chat": "TEXT REFERENCES chats(id)"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",

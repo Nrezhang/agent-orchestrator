@@ -31,7 +31,11 @@ def present(items, chats, tasks, questions):
         summary = text
         action = 'Inspect the details with the Lead. Dismiss this notice only if it is resolved or outdated.'
         command = f"/dismiss {item['id']}"
-        if decision or item.get('category') == 'decision':
+        if item.get('answer_queue') is not None and item.get('closed') is None:
+            title = 'Reply pending delivery'
+            action = 'The saved reply is waiting for Codex.'
+            command = ''
+        elif decision or item.get('category') == 'decision':
             kind, title = 'decision', 'Your decision is needed'
             action = 'Reply in the Lead chat to resume the waiting agent.'
             command = f"/answer {item['id']} YOUR RESPONSE"

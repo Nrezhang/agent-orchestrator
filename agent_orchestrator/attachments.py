@@ -14,7 +14,11 @@ from urllib.parse import unquote, urlsplit
 from .store import dumps
 
 
+MAX_BYTES = 32 * 1024 * 1024
+MAX_PIXELS = 64_000_000
+MAX_FRAMES = 256
 FORMATS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG', '.gif': 'GIF', '.webp': 'WEBP'}
+SIGNATURES = {'PNG': b'\x89PNG\r\n\x1a\n', 'JPEG': b'\xff\xd8\xff', 'GIF': (b'GIF87a', b'GIF89a'), 'WEBP': b'RIFF'}
 
 
 def drop_paths(text):
@@ -64,28 +68,44 @@ def stage(store, paths):
     folder.mkdir(mode=0o700, exist_ok=True)
     batch = Path(tempfile.mkdtemp(dir=folder))
     refs = []
+    bytes_left, pixels_left, frames_left = MAX_BYTES, MAX_PIXELS, MAX_FRAMES
     try:
         for index, path in enumerate(paths):
             path = Path(path)
             # Nonblocking open lets us reject a FIFO without waiting for a writer.
             with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
-                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                info = os.fstat(src.fileno())
+                if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f'Expected a regular image file: {path.name}')
                 suffix = path.suffix.lower()
                 if suffix not in FORMATS:
                     raise ValueError(f'Unrecognized image format: {path.name}')
+                if info.st_size > bytes_left:
+                    raise ValueError('Images exceed the submission byte limit')
+                header = src.read(12)
+                if not header.startswith(SIGNATURES[FORMATS[suffix]]) or (suffix == '.webp' and header[8:] != b'WEBP'):
+                    raise ValueError(f'Invalid or incomplete image: {path.name}')
+                src.seek(0)
                 dest = batch / (str(index) + suffix)
                 with dest.open('xb') as out:
-                    shutil.copyfileobj(src, out)
+                    while chunk := src.read(min(65536, bytes_left + 1)):
+                        if len(chunk) > bytes_left:
+                            raise ValueError('Images exceed the submission byte limit')
+                        out.write(chunk)
+                        bytes_left -= len(chunk)
                 try:
                     with Image.open(dest, formats=[FORMATS[suffix]]) as image:
                         image.verify()
                     # verify() checks container integrity; load() also checks pixel data.
                     with Image.open(dest, formats=[FORMATS[suffix]]) as image:
                         for frame in ImageSequence.Iterator(image):
+                            pixels_left -= frame.width * frame.height
+                            frames_left -= 1
+                            if pixels_left < 0 or frames_left < 0:
+                                raise ValueError('Images exceed the submission pixel or frame limit')
                             frame.load()
                 except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
-                    raise ValueError(f'Invalid or incomplete image: {path.name}') from exc
+                    raise ValueError(f'Invalid or incomplete image: {path.name} ({exc})') from exc
                 refs.append({'name': path.name, 'path': str(dest.relative_to(root))})
     except Exception:
         shutil.rmtree(batch)

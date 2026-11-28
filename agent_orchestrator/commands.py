@@ -146,7 +146,7 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
         if not tail.strip().isdigit():
             raise ValueError("Usage: /dismiss INBOX_NUMBER")
         item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
-        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
+        if item.get("answer_queue") is not None or item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
             raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
         store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
         return "Inbox item dismissed."
@@ -157,6 +157,8 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
         item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
         if store.chat(item["chat"])["project"] != chat["project"]:
             raise ValueError("That inbox item belongs to a different project")
+        if item.get('retry_queue') is not None:
+            raise ValueError(f"Did you mean /retry {item['retry_queue']} to resend the saved reply to its original recipient?")
         if item["question"].startswith("Review required:"):
             raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
         options = choices(item)
@@ -170,8 +172,10 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
             if images:
                 raise ValueError("Remove the images before choosing a feature split")
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
+        decisions = store.rows("SELECT id,status,lead FROM lead_questions WHERE inbox_id=?", (item["id"],))
         if decisions:
+            if decisions[0]['status'] != 'awaiting_user' or decisions[0]['lead'] != chat_id:
+                raise ValueError('Check the original decision in the Lead chat before replying.')
             with attachments.stage(store, images) as refs:
                 return engine.answer_worker_decision(store, decisions[0]["id"], answer, refs)
         target = store.chat(item["chat"])
@@ -182,9 +186,7 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
             result = lead_chat.submit(store, item['chat'], prompt, kind, images, item['id'], answer)
             return 'Answer delivered: ' + result
-        with attachments.stage(store, images) as refs:
-            result = engine.start(store, item["chat"], answer, kind, attachments=refs)
-        store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
+        result = lead_chat.submit(store, item["chat"], answer, kind, images, item["id"], answer, origin_chat=chat_id)
         return "Answer delivered: " + result
     if cmd == "/usage":
         return dumps(store.snapshot()["usage"])

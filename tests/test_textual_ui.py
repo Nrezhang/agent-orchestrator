@@ -298,6 +298,34 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.pending_images(), [replacement])
 
+    async def test_cumulative_attachment_limits_preserve_draft(self):
+        from PIL import Image
+        from textual.events import Paste
+        from agent_orchestrator import attachments
+
+        still = Path(self.temp.name) / 'still.png'
+        animation = Path(self.temp.name) / 'animation.gif'
+        first = Image.new('RGB', (2, 2), 'blue')
+        first.save(still)
+        first.save(animation, save_all=True, append_images=[Image.new('RGB', (2, 2), 'red')])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('Compare both images')
+            composer.post_message(Paste(still.as_uri() + ' ' + animation.as_uri()))
+            await pilot.pause()
+            for limit, budget, error in [('MAX_BYTES', still.stat().st_size + animation.stat().st_size - 1, 'byte limit'),
+                                         ('MAX_FRAMES', 2, 'frame limit'), ('MAX_PIXELS', 11, 'pixel')]:
+                with self.subTest(limit=limit), patch.object(attachments, limit, budget):
+                    await pilot.press('enter')
+                    await app.workers.wait_for_complete()
+                    self.assertIn(error, str(app.query_one('#notice').render()))
+                    self.assertEqual(composer.text, 'Compare both images')
+                    self.assertEqual(app.pending_images(), [still, animation])
+                    self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+                    self.assertEqual(list((self.store.root / 'attachments').iterdir()), [])
+
     async def test_truncated_image_preserves_draft(self):
         from textual.events import Paste
 
