@@ -246,6 +246,49 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Launchpad answer')
 
+    async def test_send_activated_during_switch_preserves_both_drafts(self):
+        import threading
+        from agent_orchestrator.textual_ui import read_state
+
+        self.store.write("INSERT INTO projects VALUES('other','/example/other','other')")
+        self.store.write("""INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated)
+                            VALUES('other-lead','other','Lead','lead','find-skills','','/example/other',1,1)""")
+        reading, release = threading.Event(), threading.Event()
+
+        def delayed_read(root, selected, revisions, project):
+            if project == 'other':
+                reading.set()
+                release.wait(5)
+            return read_state(root, selected, revisions, project)
+
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 45)) as pilot:
+            project = app.query_one('#project-select', Select)
+            composer = app.query_one(Composer)
+            project.value = 'other'
+            await pilot.pause()
+            composer.load_text('Destination draft')
+            project.value = 'p-demo'
+            await pilot.pause()
+            composer.load_text('Source draft')
+            with patch('agent_orchestrator.textual_ui.background') as send:
+                with patch('agent_orchestrator.textual_ui.read_state', side_effect=delayed_read):
+                    project.value = 'other'
+                    try:
+                        self.assertTrue(await asyncio.to_thread(reading.wait, 3))
+                        self.assertEqual(composer.text, 'Source draft')
+                        composer.action_send()
+                        app.query_one('#send').press()
+                    finally:
+                        release.set()
+                    await pilot.pause()
+                await app.workers.wait_for_complete()
+                send.assert_not_called()
+                self.assertEqual(composer.text, 'Destination draft')
+                project.value = 'p-demo'
+                await pilot.pause()
+                self.assertEqual(composer.text, 'Source draft')
+
     async def test_pending_read_and_failed_send_stay_with_their_project(self):
         import threading
         from agent_orchestrator.textual_ui import read_state
@@ -274,7 +317,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             project = app.query_one('#project-select', Select)
             with patch('agent_orchestrator.textual_ui.background', side_effect=failed_send) as send:
                 composer.load_text('Launchpad message')
-                app.send_message()
+                composer.action_send()
                 self.assertTrue(await asyncio.to_thread(sending.wait, 3))
                 composer.load_text('Launchpad follow-up')
                 with patch('agent_orchestrator.textual_ui.read_state', side_effect=slow_read):
@@ -297,7 +340,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Other draft')
                 self.assertNotIn('Old project send failed', str(app.query_one('#notice').render()))
                 project.value = 'p-demo'
-                app.send_message()  # The selector changed before its snapshot was loaded.
+                composer.action_send()  # The selector changed before its snapshot was loaded.
                 await pilot.pause()
                 send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
                 self.assertEqual(composer.text, 'Launchpad follow-up')
