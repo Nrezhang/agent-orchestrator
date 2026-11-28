@@ -55,6 +55,19 @@ class LeadChat(unittest.TestCase):
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
 
+    def test_exact_option_includes_open_ended_topic_matches(self):
+        from agent_orchestrator.inbox import route_reply
+        reports = {'id': 1, 'question': 'Which database should reports use?',
+                   'options': ['SQLite', 'Postgres']}
+        for question in ('Choose a database for events.', 'Name a database for events.',
+                         'Specify a database for events.', 'Describe the database for events.'):
+            events = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
+                    self.assertEqual(route_reply([reports], reply), (1, []))
+                    self.assertEqual(route_reply([events], reply), (2, []))
+                    self.assertEqual(route_reply([reports, events], reply), (None, [reports, events]))
+
     def test_color_answer_and_unrelated_request(self):
         self.running('busy')
         number = self.store.question('lead', 'Which color should the header use?', 'decision')

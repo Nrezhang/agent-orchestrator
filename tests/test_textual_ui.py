@@ -266,6 +266,33 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'Use SQLite')
                 self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
 
+    async def test_exact_option_waits_for_worker_question_destination(self):
+        worker = self.store.one("SELECT inbox_id FROM lead_questions WHERE id='q-demo'")['inbox_id']
+        self.store.write('UPDATE inbox SET closed=1 WHERE id!=?', (worker,))
+        self.store.write('UPDATE inbox SET question=? WHERE id=?', ('Choose a database for events.', worker))
+        reports = self.store.question('lead', 'Which database should reports use?', 'decision',
+                                      options=[{'label': 'SQLite', 'value': 'sqlite-reports'}, 'Postgres'])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('SQLite')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [worker, reports])
+            self.assertEqual(composer.text, 'SQLite')
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE closed IS NULL')['n'], 2)
+            await pilot.press('escape')
+            self.assertEqual(composer.text, 'SQLite')
+            await pilot.press('enter', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (worker,))['answer'], 'SQLite')
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (reports,))['closed'])
+            queued = self.store.one('SELECT chat,prompt FROM lead_queue')
+            self.assertEqual(queued['chat'], 'frontend')
+            self.assertTrue(queued['prompt'].endswith('\nSQLite'))
+
     async def test_use_option_clarifies_before_recording_selected_value(self):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
         reports = self.store.question('lead', 'Use SQLite or Postgres for reports?', 'decision',
