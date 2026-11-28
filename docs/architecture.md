@@ -77,7 +77,7 @@ a targeted reply from the decision selector or the numbered answer command. Revi
 failures and legacy prose remain notices with full evidence available. The terminal
 groups missing-check notices by project. New task-specific blockers record their
 task ID, and QA notices retain the original findings array. Older QA notices
-use matching reviewer output when available and otherwise display the original
+look up matching reviewer output when opened and otherwise display the original
 notice. Inbox actions reread the ledger and use the existing command handlers. Counts use
 the selected project; task verification status is separate from agent execution.
 

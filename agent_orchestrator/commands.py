@@ -42,7 +42,7 @@ Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. 
 """
 
 
-def execute(store: Store, chat_id: str, line: str, *, configuration_ids=None, inbox_id=None) -> str:
+def execute(store: Store, chat_id: str, line: str, *, configuration_ids=None, inbox_id=None, inbox_revision=None) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
@@ -117,13 +117,13 @@ def execute(store: Store, chat_id: str, line: str, *, configuration_ids=None, in
             raise ValueError("Usage: /review TASK_ID [QA_SKILL]")
         owned_task(store, chat, args[0])
         skill = args[1] if len(args) == 2 else lead_actions.review_skill(store, args[0])
-        return "Review started: " + engine.review(store, args[0], skill, inbox_id=inbox_id)
+        return "Review started: " + engine.review(store, args[0], skill, inbox_id=inbox_id, inbox_revision=inbox_revision)
     if cmd == "/verify":
         args = shlex.split(tail)
         if len(args) < 2:
             raise ValueError("Usage: /verify TASK_ID COMMAND [ARGS]")
         owned_task(store, chat, args[0])
-        rc = engine.operator_verify(store, args[0], args[1:], inbox_id=inbox_id)
+        rc = engine.operator_verify(store, args[0], args[1:], inbox_id=inbox_id, inbox_revision=inbox_revision)
         engine.pump(store)
         return f"Check recorded: exit {rc}. /review TASK_ID adds independent review."
     if cmd == "/link":

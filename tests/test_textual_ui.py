@@ -1,5 +1,7 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import json
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -475,6 +477,78 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.query_one('#team-tabs').active, 'activity')
                 self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
                 command.assert_not_called()
+
+    async def test_open_qa_dialog_cannot_review_after_worker_finishes_repair(self):
+        number = self.store.question('qa', 'QA found issues: repair needed')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            listing = app.query_one('#questions', OptionList)
+            listing.highlighted = listing.get_option_index(str(number))
+            listing.focus()
+            await pilot.press('enter')
+            self.store.write("UPDATE chats SET status='running' WHERE id='design'")
+            self.store.write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                                VALUES('repair','design','Repair','chat','running',2)""")
+            await app.refresh_state()
+            self.store.write("UPDATE runs SET status='finished', ended=3 WHERE id='repair'")
+            self.store.write("UPDATE chats SET status='finished' WHERE id='design'")
+            with patch('agent_orchestrator.textual_ui.background') as command:
+                await pilot.click('#inbox-review')
+                await app.workers.wait_for_complete()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                command.assert_not_called()
+
+            # A fresh dialog may request review, unless another verdict arrives before reservation.
+            await pilot.press('escape')
+            listing.focus()
+            await pilot.press('enter')
+            start = engine.start
+
+            def record_verdict_then_start(store, *args, **kwargs):
+                store.write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                               VALUES('t-design','qa','fail','head','source',4)""")
+                return start(store, *args, **kwargs)
+
+            with patch.object(engine, 'start', side_effect=record_verdict_then_start) as reserve, \
+                    patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                    patch.object(engine.subprocess, 'Popen') as launch:
+                await pilot.click('#inbox-review')
+                await app.workers.wait_for_complete()
+                reserve.assert_called_once()
+                self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                launch.assert_not_called()
+                self.assertEqual(len(self.store.chats()), 4)
+
+    async def test_legacy_findings_are_loaded_only_for_the_open_notice(self):
+        findings = [dict(severity='high', detail='Last legacy finding')]
+        self.store.message('qa', 'agent', json.dumps(dict(verdict='fail', findings=findings)))
+        question = 'QA found issues: ' + str(findings[0]) + '. Resume the worker with corrections.'
+        self.store.question('qa', question)
+        number = self.store.question('qa', question)
+        lookups = []
+        connect = sqlite3.connect
+
+        def trace_connect(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(lambda sql: lookups.append(sql) if "AND role='agent' AND ts<=" in sql else None)
+            return db
+
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.sqlite3.connect', side_effect=trace_connect):
+            async with app.run_test(size=(100, 40)) as pilot:
+                await app.refresh_state()
+                await pilot.click('#--content-tab-questions-pane')
+                await app.refresh_state()
+                self.assertEqual(lookups, [])
+                listing = app.query_one('#questions', OptionList)
+                listing.highlighted = listing.get_option_index(str(number))
+                listing.focus()
+                await pilot.press('enter')
+                self.assertIn('Finding 1\nseverity: high\ndetail: Last legacy finding',
+                              str(app.screen.query_one('#inbox-detail Static').render()))
+                await app.refresh_state()
+                self.assertEqual(len(lookups), 1)
 
     async def test_closed_verification_notice_cannot_run_a_check(self):
         number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']

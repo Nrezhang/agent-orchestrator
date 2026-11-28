@@ -136,7 +136,16 @@ def terminal_items(notices, tasks, chats, project, configured, settings_error=No
     return sorted(items, key=lambda item: rank.get(item['kind'], 4))
 
 
-def require_task_action(store, number, task_id, action):
+def task_revision(db, task_id):
+    """Identify the worker completion and review that an Inbox action applies to."""
+    row = db.execute("""SELECT t.chat,
+        (SELECT id FROM runs WHERE chat=t.chat ORDER BY rowid DESC LIMIT 1),
+        (SELECT MAX(id) FROM reviews WHERE task=t.id)
+        FROM tasks t WHERE t.id=?""", (task_id,)).fetchone()
+    return tuple(row) if row else None
+
+
+def require_task_action(store, number, task_id, action, expected_revision=None):
     """Recheck the same action offered by the terminal using the caller's ledger transaction."""
     task = store.task(task_id)
     chats = store.chats(task['project'])
@@ -145,7 +154,9 @@ def require_task_action(store, number, task_id, action):
     notices = present(items, chats, [task], questions)
     for item in terminal_items(notices, [task], chats, task['project'], configured=False):
         if item['task'] == task_id and action in item['actions']:
-            return
+            current = task_revision(store.db, task_id)
+            if expected_revision is None or expected_revision == current:
+                return current
     raise ValueError('This item changed. Return to Inbox for current actions.')
 
 

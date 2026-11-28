@@ -23,7 +23,7 @@ from textual.widgets import Button, Footer, Input, Label, OptionList, RichLog, S
 
 from .graph import agent_tree
 from .features import CheckSettingsFileError, ProjectCheckConfigurationError, read_project_check
-from .inbox import present, terminal_items
+from .inbox import present, task_revision, terminal_items
 from .engine import account_limits, parse_json
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -75,7 +75,7 @@ class ConversationLog(RichLog):
         return strip.apply_offsets(x, row)
 
 
-def read_state(root: Path, selected: str, revisions: dict) -> dict:
+def read_state(root: Path, selected: str, revisions: dict, detail_id=None) -> dict:
     """Read a consistent snapshot on a worker thread, without migrations or verification."""
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
@@ -101,7 +101,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
         questions = present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created,id'),
                             chats, tasks, rows('SELECT * FROM lead_questions'))
         for q in questions:
-            if q['project'] == lead['project'] and q['kind'] == 'review' and q.get('findings') is None:
+            if q['id'] == detail_id and q['project'] == lead['project'] and q['kind'] == 'review' and q.get('findings') is None:
                 latest = rows("SELECT text FROM messages WHERE chat=? AND role='agent' AND ts<=? ORDER BY id DESC LIMIT 1",
                               (q['chat'], q['created']))
                 if latest:
@@ -119,10 +119,14 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
             settings_error = str(exc)
         except ProjectCheckConfigurationError:
             configured = False
+        items = terminal_items(questions, tasks, chats, lead['project'], configured, settings_error)
+        for item in items:
+            if item['id'] == detail_id and 'check' in item['actions']:
+                item['revision'] = task_revision(db, item['task'])
         return {'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage, 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue GROUP BY chat'),
                 'tasks': tasks, 'activity': {m['chat']: m['text'] for m in activity},
-                'questions': questions, 'inbox': terminal_items(questions, tasks, chats, lead['project'], configured, settings_error)}
+                'questions': questions, 'inbox': items}
     finally:
         db.close()
 
@@ -265,7 +269,7 @@ class InboxDetail(ModalScreen):
             self.call_after_refresh(status.scroll_visible, animate=False)
 
         try:
-            state = await asyncio.to_thread(read_state, self.app.root, self.lead, {})
+            state = await asyncio.to_thread(read_state, self.app.root, self.lead, {}, self.item['id'])
             if self.app.lead_id != self.lead or self.item not in state.get('inbox', []) or action not in self.item['actions']:
                 show_status('This item changed. Return to Inbox for current actions.')
                 return
@@ -289,7 +293,8 @@ class InboxDetail(ModalScreen):
             show_status('Working…')
             await asyncio.to_thread(background, self.app.root, self.lead, command,
                                     configuration_ids=self.item.get('members'),
-                                    inbox_id=self.item['id'] if action in ('check', 'review') else None)
+                                    inbox_id=self.item['id'] if action in ('check', 'review') else None,
+                                    inbox_revision=self.item.get('revision'))
             self.dismiss()
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             show_status(clean(str(exc)))
@@ -526,10 +531,17 @@ class OverseerApp(App):
             listing.add_option(Option('No decisions or notices waiting.', disabled=True))
 
     @on(OptionList.OptionSelected, '#questions')
-    def inspect_inbox(self, event):
-        item = next((i for i in self.state['inbox'] if str(i['id']) == event.option.id), None)
-        if item:
-            self.push_screen(InboxDetail(item, self.lead_id), self.inbox_closed)
+    async def inspect_inbox(self, event):
+        lead = self.lead_id
+        number = int(event.option.id)
+        try:
+            state = await asyncio.to_thread(read_state, self.root, lead, {}, number)
+        except (sqlite3.Error, OSError) as exc:
+            self.notify(clean(str(exc)), severity='error')
+            return
+        item = next((i for i in state.get('inbox', []) if i['id'] == number), None)
+        if lead == self.lead_id and item and item['project'] == self.state['lead']['project']:
+            self.push_screen(InboxDetail(item, lead), self.inbox_closed)
 
     async def inbox_closed(self, result):
         if result:
