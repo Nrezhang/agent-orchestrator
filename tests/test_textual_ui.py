@@ -220,7 +220,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 second = self.store.question('lead', 'Which database should store events?', 'decision')
                 self.assertNotIn(second, [q['id'] for q in app.state['questions']])
                 composer = app.query_one(Composer)
-                for reply in ('SQLite', 'Yes, SQLite'):
+                for reply in ('SQLite', 'Yes, SQLite', 'Use SQLite'):
                     composer.load_text(reply)
                     composer.focus()
                     await pilot.press('enter')
@@ -228,12 +228,35 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(composer.text, reply)
                     self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
                     self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE closed IS NULL')['n'], 2)
-                    if reply == 'SQLite':
+                    if reply != 'Use SQLite':
                         await pilot.press('escape')
                 await pilot.press('down', 'enter')
                 await app.workers.wait_for_complete()
-                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'Yes, SQLite')
+                self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (second,))['answer'], 'Use SQLite')
                 self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (first,))['closed'])
+
+    async def test_use_option_clarifies_before_recording_selected_value(self):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        reports = self.store.question('lead', 'Use SQLite or Postgres for reports?', 'decision',
+                                      options=[{'label': 'SQLite', 'value': 'sqlite-reports'}])
+        events = self.store.question('lead', 'Which database should store events?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('Use SQLite')
+            composer.focus()
+            await pilot.press('enter')
+            self.assertEqual([q['id'] for q in app.screen.questions], [reports, events])
+            self.assertEqual(composer.text, 'Use SQLite')
+            self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE id IN (?,?) AND closed IS NULL',
+                                            (reports, events))['n'], 2)
+            self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (reports,))['answer'], 'sqlite-reports')
+            self.assertIn('Selected answer: sqlite-reports', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (events,))['closed'])
 
     async def test_number_can_answer_quantity_or_select_split_option(self):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")

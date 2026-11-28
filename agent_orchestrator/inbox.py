@@ -66,6 +66,10 @@ def choice_wording(text):
     return re.sub(r'^(?:yes|yeah|yep|please),? ', '', reply.rstrip('.!')).removesuffix(' please')
 
 
+def preference_value(wording):
+    return re.sub(r"^(?:use|i prefer|i choose|let['’]s go with) ", '', wording)
+
+
 def option_value(item, text):
     """Resolve a whole response, never approve from a keyword inside a request."""
     options = choices(item)
@@ -74,7 +78,7 @@ def option_value(item, text):
         if str(index) == reply.lstrip('0'):
             return option['value']
     wording = choice_wording(text)
-    for label in (text.strip().casefold(), wording):
+    for label in (text.strip().casefold(), wording, preference_value(wording)):
         for option in options:
             if label == option['label'].casefold():
                 return option['value']
@@ -139,7 +143,7 @@ def route_reply(items, text):
             candidates = [item for item in items if item in numeric or item in open_ended
                           and question_subject(item) not in ('color', 'colour', 'database')]
             return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
-    wording = choice_wording(text)
+    wording = preference_value(choice_wording(text))
     if wording and not reply.isdecimal() and not confirmation:
         phrase = re.escape(wording)
         mentioned = [item for item in items if re.search(rf'(?<!\w){phrase}(?!\w)', item['question'], re.I)]
