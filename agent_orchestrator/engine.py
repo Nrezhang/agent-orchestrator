@@ -136,6 +136,10 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
+class QueuedLaunchError(OSError):
+    """The failed launch and its retry action are already recorded."""
+
+
 def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=()) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
@@ -150,11 +154,11 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
             if queued_id is not None:
-                queued = store.db.execute("SELECT attachments FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=? AND failure IS NULL",
+                queued = store.db.execute("SELECT * FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=? AND failure IS NULL",
                                           (queued_id, chat_id, prompt, requested_kind)).fetchone()
                 if queued is None:
                     raise ValueError("Queued message already consumed")
-                attachments = json.loads(queued[0])
+                attachments = json.loads(queued["attachments"])
                 store.db.execute("DELETE FROM lead_queue WHERE id=?", (queued_id,))
             if not prompt.strip() and not attachments:
                 raise ValueError("A message is required")
@@ -189,24 +193,32 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
                   "Considering a worker question…" if kind.startswith("mediate:") else transcript(prompt, attachments))
     logs = store.root / "logs"
-    logs.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["AGENT_ORCHESTRATOR_HOME"] = str(store.root.resolve())
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     try:
+        logs.mkdir(exist_ok=True)
         with (logs / f"{run}.log").open("w") as log:
             proc = subprocess.Popen([sys.executable, "-m", "agent_orchestrator", "_run", run],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                     start_new_session=True, env=env)
-        store.write("UPDATE runs SET pid=? WHERE id=?", (proc.pid, run))
-        threading.Thread(target=proc.wait, daemon=True).start()
-    except OSError:
-        store.write("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
-        store.write("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
-        store.write("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+    except OSError as exc:
+        with store.db:
+            store.db.execute("UPDATE runs SET status='failed',ended=? WHERE id=?", (time.time(), run))
+            store.db.execute("UPDATE chats SET status='failed' WHERE id=?", (chat_id,))
+            store.db.execute("UPDATE tasks SET status='blocked' WHERE chat=?", (chat_id,))
+            if queued_id is not None:
+                from .lead_chat import record_failure
+                store.db.execute("""INSERT INTO lead_queue(id,chat,prompt,kind,attachments,decision_id,decision_answer)
+                    VALUES(:id,:chat,:prompt,:kind,:attachments,:decision_id,:decision_answer)""", dict(queued))
+                record_failure(store, queued, exc)
         if question_id:
             recover_questions(store)
+        if queued_id is not None:
+            raise QueuedLaunchError(str(exc)) from exc
         raise
+    store.write("UPDATE runs SET pid=? WHERE id=?", (proc.pid, run))
+    threading.Thread(target=proc.wait, daemon=True).start()
     return run
 
 

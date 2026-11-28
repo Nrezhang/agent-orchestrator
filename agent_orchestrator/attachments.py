@@ -5,8 +5,11 @@ import shlex
 import shutil
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from .store import dumps
 
 
 FORMATS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG', '.gif': 'GIF', '.webp': 'WEBP'}
@@ -37,11 +40,14 @@ def drop_paths(text):
     return paths
 
 
-def stage(root, paths):
+@contextmanager
+def stage(store, paths):
     if not paths:
-        return []
+        yield []
+        return
     from PIL import Image, ImageSequence
 
+    root = store.root
     folder = root / 'attachments'
     folder.mkdir(mode=0o700, exist_ok=True)
     batch = Path(tempfile.mkdtemp(dir=folder))
@@ -72,7 +78,15 @@ def stage(root, paths):
     except Exception:
         shutil.rmtree(batch)
         raise
-    return refs
+    try:
+        yield refs
+    except Exception:
+        # A failed launch can still have a durable run or queue entry owning the batch.
+        encoded = dumps(refs)
+        if not store.rows('SELECT 1 FROM runs WHERE attachments=? UNION ALL SELECT 1 FROM lead_queue WHERE attachments=? LIMIT 1',
+                          (encoded, encoded)):
+            shutil.rmtree(batch)
+        raise
 
 
 def transcript(text, refs):

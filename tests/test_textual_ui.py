@@ -245,6 +245,20 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.pending_images(), [missing])
             self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
 
+    async def test_inbox_shows_retry_for_failed_image_delivery(self):
+        from agent_orchestrator import lead_chat
+
+        queued = self.store.write("INSERT INTO lead_queue(chat,prompt,kind) VALUES('lead','Original request','plan')")
+        with patch('agent_orchestrator.engine.start', side_effect=ValueError('reservation failed')):
+            lead_chat.pump(self.store)
+        notice = self.store.one('SELECT id FROM inbox WHERE retry_queue=?', (queued,))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            log = app.query_one('#questions', RichLog)
+            await wait_for_log_row(pilot, log, f'/retry {queued}')
+            self.assertNotIn(f"/answer {notice['id']} ", '\n'.join(line.text for line in log.lines))
+
     async def test_truncated_image_preserves_draft(self):
         from textual.events import Paste
 

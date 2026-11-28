@@ -147,6 +147,14 @@ class Workflow(unittest.TestCase):
         subprocess.run(['git', 'init', str(folder)], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(folder), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                         'commit', '--allow-empty', '-m', 'Initial'], check=True, capture_output=True)
+        with patch.object(engine, 'has_commit', return_value=True), patch.object(subprocess, 'Popen', side_effect=OSError('spawn failed')):
+            with self.assertRaisesRegex(OSError, 'spawn failed'):
+                commands.execute(self.store, chat, retry)
+        restored = self.store.one('SELECT * FROM lead_queue')
+        self.assertEqual(restored['id'], queued['id'])
+        self.assertEqual(restored['attachments'], queued['attachments'])
+        self.assertEqual(restored['failure'], 'spawn failed')
+        self.assertEqual(self.store.one("SELECT attachments FROM runs WHERE status='failed'")['attachments'], queued['attachments'])
         run = commands.execute(self.store, chat, retry).split()[-1]
         self.assertEqual(self.wait(run)['attachments'], queued['attachments'])
         trace = json.loads((self.root / 'trace.json').read_text())
@@ -157,7 +165,13 @@ class Workflow(unittest.TestCase):
         self.assertIn('Image: two.gif', next(m['text'] for m in self.store.transcript(chat) if m['role'] == 'you'))
         images[1].write_bytes(data[1])
         decision = self.store.question(chat, 'Which screenshot?', category='decision')
-        result = commands.execute(self.store, chat, f'/answer {decision}', images[1:])
+        with patch.object(engine, 'has_commit', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'repository with a commit'):
+                commands.execute(self.store, chat, f'/answer {decision}', images[1:])
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        failed_reply = self.store.one('SELECT * FROM lead_queue WHERE decision_id=?', (decision,))
+        images[1].unlink()
+        result = commands.execute(self.store, chat, f"/retry {failed_reply['id']}")
         self.assertEqual(self.wait(result.split()[-1])['status'], 'finished')
         trace = json.loads((self.root / 'trace.json').read_text())
         self.assertEqual(trace['argv'][trace['argv'].index('resume') + 1], 'thread-stub')
@@ -166,6 +180,20 @@ class Workflow(unittest.TestCase):
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.rows('SELECT id FROM runs WHERE chat!=?', (chat,)), [])
         self.assertFalse(any('two.gif' in m['text'] for m in self.store.transcript(self.lead['id'])))
+
+    def test_busy_worker_releases_unowned_images(self):
+        import base64
+        _, worker = self.worker()
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
+                         ('busy', worker, 'Other turn', 'chat', 'running', time.time()))
+        try:
+            image = self.root / 'busy.gif'
+            image.write_bytes(base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='))
+            with self.assertRaisesRegex(ValueError, 'already has a running turn'):
+                commands.execute(self.store, worker, 'Inspect', [image])
+            self.assertEqual(list((self.store.root / 'attachments').iterdir()), [])
+        finally:
+            self.store.write("UPDATE runs SET status='finished' WHERE id='busy'")
 
     def test_workspace_without_skills_and_transition_to_repository(self):
         os.environ["AGENT_ORCHESTRATOR_SKILLS_ROOT"] = str(self.root / "empty collection")

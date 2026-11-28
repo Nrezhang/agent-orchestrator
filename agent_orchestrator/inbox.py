@@ -50,7 +50,10 @@ def present(items, chats, tasks, questions):
             summary = text.splitlines()[0]
             action = 'Inspect the error details and resolve the cause before retrying. This is a run notice, not a product decision.'
             command = f"/answer {item['id']} RETRY INSTRUCTIONS"
-            if text.startswith('Automatic review could not start:'):
+            if item.get('retry_queue') is not None:
+                action = 'Resolve the error, then resend the saved message and attachments in the original Lead chat.'
+                command = f"/retry {item['retry_queue']}"
+            elif text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),

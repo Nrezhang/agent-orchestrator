@@ -172,16 +172,18 @@ def execute(store: Store, chat_id: str, line: str, images=()) -> str:
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
         decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
         if decisions:
-            return engine.answer_worker_decision(store, decisions[0]["id"], answer, attachments.stage(store.root, images))
+            with attachments.stage(store, images) as refs:
+                return engine.answer_worker_decision(store, decisions[0]["id"], answer, refs)
         target = store.chat(item["chat"])
         kind = "chat"
         if target["role"] == "lead":
             previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
             kind = previous[0]["kind"] if previous else "autoplan"
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind, images)
-        else:
-            result = engine.start(store, item["chat"], answer, kind, attachments=attachments.stage(store.root, images))
+            result = lead_chat.submit(store, item['chat'], prompt, kind, images, item['id'], answer)
+            return 'Answer delivered: ' + result
+        with attachments.stage(store, images) as refs:
+            result = engine.start(store, item["chat"], answer, kind, attachments=refs)
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":

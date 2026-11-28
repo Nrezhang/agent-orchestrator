@@ -90,12 +90,13 @@ class Store:
 
         columns = {
             "runs": {"attachments": "TEXT NOT NULL DEFAULT '[]'"},
-            "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT"},
+            "lead_queue": {"attachments": "TEXT NOT NULL DEFAULT '[]'", "failure": "TEXT",
+                           "decision_id": "INTEGER REFERENCES inbox(id)", "decision_answer": "TEXT"},
             "lead_questions": {"response_run": "TEXT"},
             "chats": {"display_after": "INTEGER NOT NULL DEFAULT 0", "context_after": "INTEGER NOT NULL DEFAULT 0"},
             "tasks": {"definition_of_done": "TEXT NOT NULL DEFAULT ''", "feature": "TEXT REFERENCES features(id)",
                       "repair_attempts": "INTEGER NOT NULL DEFAULT 0"},
-            "inbox": {"category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
+            "inbox": {"retry_queue": "INTEGER", "category": "TEXT NOT NULL DEFAULT 'notice'", "options": "TEXT NOT NULL DEFAULT '[]'"},
         }
         for table, definitions in columns.items():
             existing = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}

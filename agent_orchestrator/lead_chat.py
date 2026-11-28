@@ -6,13 +6,14 @@ from . import attachments, engine
 from .store import dumps
 
 
-def submit(store, chat_id, prompt, kind='autoplan', images=()):
+def submit(store, chat_id, prompt, kind='autoplan', images=(), decision_id=None, decision_answer=None):
     if not prompt.strip() and not images:
         raise ValueError('A message is required')
-    refs = attachments.stage(store.root, images)
-    if store.chat(chat_id)['role'] != 'lead':
-        return 'Started ' + engine.start(store, chat_id, prompt, kind, attachments=refs)
-    queued = store.write('INSERT INTO lead_queue(chat,prompt,kind,attachments) VALUES(?,?,?,?)', (chat_id, prompt, kind, dumps(refs)))
+    with attachments.stage(store, images) as refs:
+        if store.chat(chat_id)['role'] != 'lead':
+            return 'Started ' + engine.start(store, chat_id, prompt, kind, attachments=refs)
+        queued = store.write('INSERT INTO lead_queue(chat,prompt,kind,attachments,decision_id,decision_answer) VALUES(?,?,?,?,?,?)',
+                             (chat_id, prompt, kind, dumps(refs), decision_id, decision_answer))
     store.message(chat_id, 'desk', 'Message queued for Lead:\n' + attachments.transcript(prompt, refs))
     return deliver(store, queued)
 
@@ -23,6 +24,7 @@ def retry(store, chat_id, queued):
                                    (queued, chat_id)).rowcount
         if not changed:
             raise ValueError('No failed queued message with that number in this chat')
+        store.db.execute('UPDATE inbox SET closed=? WHERE retry_queue=? AND closed IS NULL', (time.time(), queued))
     return deliver(store, queued)
 
 
@@ -30,12 +32,19 @@ def deliver(store, queued):
     started = pump(store, submitting=queued)
     if queued in started:
         return 'Started ' + started[queued]
-    remaining = store.rows('SELECT failure FROM lead_queue WHERE id=?', (queued,))
+    remaining = store.rows('SELECT failure,decision_id,decision_answer FROM lead_queue WHERE id=?', (queued,))
     if remaining:
-        if remaining[0]['failure']:
+        if remaining[0]['failure'] is not None:
             raise ValueError(remaining[0]['failure'])
+        close_decision(store, remaining[0])
         return 'Message saved. Lead will read it after the current turn.'
     return 'Message recorded. See Lead updates or the inbox for its status.'
+
+
+def close_decision(store, item):
+    if item['decision_id'] is not None:
+        store.write('UPDATE inbox SET answer=?,closed=? WHERE id=? AND closed IS NULL',
+                    (item['decision_answer'], time.time(), item['decision_id']))
 
 
 def pump(store, submitting=None):
@@ -52,24 +61,28 @@ def pump(store, submitting=None):
             except (ValueError, OSError) as exc:
                 if 'already has a running turn' in str(exc) or 'already consumed' in str(exc):
                     continue
-                with store.db:
-                    retained = store.db.execute('UPDATE lead_queue SET failure=? WHERE id=? AND failure IS NULL',
-                                                (str(exc), item['id'])).rowcount
-                    notice = 'Run failed: queued message could not start: ' + str(exc) + '\nMessage: ' + item['prompt']
-                    if retained:
-                        notice += f"\nRetry this submission with /retry {item['id']}."
-                    elif store.db.execute('SELECT 1 FROM lead_queue WHERE id=?', (item['id'],)).fetchone():
-                        continue
-                    store.db.execute('INSERT INTO inbox(chat,question,created) VALUES(?,?,?)',
-                                     (item['chat'], notice, time.time()))
+                if not isinstance(exc, engine.QueuedLaunchError):
+                    with store.db:
+                        record_failure(store, item, exc)
                 if submitting == item['id']:
                     submission_error = exc
                 failed = True
+            else:
+                close_decision(store, item)
         if not failed:
             break
     if submission_error:
         raise submission_error
     return started
+
+
+def record_failure(store, item, exc):
+    """Mark the submission and issue its retry action in the caller's transaction."""
+    if store.db.execute('UPDATE lead_queue SET failure=? WHERE id=? AND failure IS NULL',
+                        (str(exc), item['id'])).rowcount:
+        notice = f"Run failed: queued message could not start: {exc}\nMessage: {item['prompt']}\nRetry with /retry {item['id']}."
+        store.db.execute('INSERT INTO inbox(chat,question,created,retry_queue) VALUES(?,?,?,?)',
+                         (item['chat'], notice, time.time(), item['id']))
 
 
 def clear(store, chat_id, reset=False):
