@@ -1,9 +1,10 @@
+from contextlib import closing
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from agent_orchestrator import engine, planning
+from agent_orchestrator import commands, engine, planning
 from agent_orchestrator.store import Store
 
 
@@ -44,6 +45,55 @@ class FeaturePlans(unittest.TestCase):
             planning.record(self.store, self.lead, {'features': groups}, '', automatic=True)
         for table in ('features', 'tasks', 'automatic_reviews'):
             self.assertFalse(self.store.rows('SELECT * FROM ' + table))
+
+    def test_plan_split_approval_remembers_plan_only_mode_and_rolls_back_on_error(self):
+        groups = [self.group('Search'), self.group('Export')]
+        request = 'Do not build Search and Export as separate features'
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('r-plan',?,?,'plan','finished',1)",
+                         (self.lead['id'], request))
+        run = self.store.one("SELECT * FROM runs WHERE id='r-plan'")
+        planning.prepare(self.store, self.lead, {'features': groups, 'review_skill': 'testing'}, run)
+        number = self.store.one("SELECT inbox_id FROM feature_split_decisions")['inbox_id']
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('r-later',?,'other','autoplan','finished',2)",
+                         (self.lead['id'],))
+        skill = self.root / '.agents/skills/testing/SKILL.md'
+        skill.unlink()
+        with self.assertRaises(ValueError):
+            commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
+        self.assertIsNone(self.store.one("SELECT closed FROM inbox WHERE id=?", (number,))['closed'])
+        self.assertFalse(self.store.tasks())
+        skill.write_text('Test skill')
+        commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
+        self.assertEqual([t['status'] for t in self.store.tasks()], ['planned', 'planned'])
+
+    def test_invalid_proposal_cannot_leave_an_unusable_decision(self):
+        groups = [self.group('Search'), dict(self.group('Export'), tasks=[])]
+        run = {'kind': 'autoplan', 'prompt': 'Add search'}
+        with self.assertRaisesRegex(ValueError, 'implementation tasks'):
+            planning.prepare(self.store, self.lead, {'features': groups}, run)
+        for table in ('features', 'tasks', 'inbox', 'automatic_reviews'):
+            self.assertFalse(self.store.rows('SELECT * FROM ' + table))
+
+    def test_keep_one_cannot_request_the_same_split_again(self):
+        run = {'kind': 'autoplan', 'prompt': 'Add search\n' + planning.ONE_FEATURE}
+        with self.assertRaisesRegex(ValueError, 'revised plan still splits'):
+            planning.prepare(self.store, self.lead, {'features': [self.group('API'), self.group('UI')]}, run)
+        self.assertFalse(self.store.tasks())
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+
+    def test_followup_split_uses_stored_criteria_and_can_be_cancelled_after_restart(self):
+        planning.record(self.store, self.lead, {'features': [self.group('Search')]}, '')
+        existing = self.store.one('SELECT id FROM features')
+        groups = [dict(id=existing['id'], tasks=self.group('Expand search')['tasks']), self.group('Export')]
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('r',?,'Improve search','plan','finished',1)",
+                         (self.lead['id'],))
+        planning.prepare(self.store, self.lead, {'features': groups}, self.store.one('SELECT * FROM runs'))
+        with closing(Store(self.store.root)) as reopened:
+            item = reopened.one("SELECT * FROM inbox WHERE closed IS NULL")
+            self.assertIn('Search: Works as requested', item['question'])
+            commands.execute(reopened, self.lead['id'], f"/answer {item['id']} 3")
+        self.assertEqual(len(self.store.tasks()), 1)
+        self.assertEqual(self.store.rows("SELECT id FROM features"), [existing])
 
     def test_commit_handoff_rejects_extra_index_contents(self):
         def git(*args):

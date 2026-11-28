@@ -28,6 +28,9 @@ if 'You are the engineering lead' in prompt:
         groups = [{'title':name.title(), 'criteria':name + ' works independently',
             'tasks':[{'title':'Implement '+name,'skill':'implementation',
                       'prompt':'FILE:'+name+'.txt CONTENT:'+name+'-v1'}]} for name in ('alpha','beta')]
+    if 'Add a search box to the dashboard' in prompt or 'Keep this request in one feature PR.' in prompt:
+        groups = [{'title':'Dashboard search','criteria':'Search works end to end',
+                   'tasks':[task for group in groups for task in group['tasks']]}]
     final = json.dumps({'features':groups,'review_skill':'qa'})
 elif 'independent reviewer' in prompt:
     assert not subprocess.check_output(['git','status','--porcelain']).strip()
@@ -146,12 +149,12 @@ class Delivery(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.check_output([self.real_git, *args], cwd=cwd or self.repo, stderr=subprocess.DEVNULL).decode().strip()
 
-    def wait_delivery(self, count):
+    def wait_delivery(self, count, feature_count=2):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             features = self.store.rows('SELECT * FROM features ORDER BY title')
             members = self.store.rows('SELECT id FROM tasks WHERE feature IS NOT NULL')
-            if len(features)==2 and len(members)==count and all(item['status']=='pr_open' for item in features) and not self.live_runners():
+            if len(features)==feature_count and len(members)==count and all(item['status']=='pr_open' for item in features) and not self.live_runners():
                 return features
             time.sleep(.03)
         self.fail('Delivery stalled: ' + json.dumps({'features': self.store.rows('SELECT * FROM features'),
@@ -180,6 +183,49 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.store.rows("SELECT * FROM tasks WHERE status!='verified'"), [])
         self.assertEqual(len(self.store.rows('SELECT * FROM checks')), 6)
         self.assertEqual(len(self.store.rows('SELECT * FROM reviews')), 6)
+
+    def proposed_split(self):
+        commands.execute(self.store, self.lead['id'], 'Add search to my dashboard')
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            decisions = self.store.rows("SELECT * FROM inbox WHERE category='decision' AND closed IS NULL")
+            if decisions:
+                break
+            time.sleep(.03)
+        self.assertEqual(len(decisions), 1)
+        self.assertIn('Alpha', decisions[0]['question'])
+        self.assertIn('Beta', decisions[0]['question'])
+        self.assertEqual(self.store.tasks(), [])
+        self.assertEqual(self.store.rows("SELECT * FROM features"), [])
+        return decisions[0]['id']
+
+    def test_proposed_split_waits_and_approval_publishes_the_shown_features(self):
+        number = self.proposed_split()
+        commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
+        self.assertEqual([item['title'] for item in self.wait_delivery(2)], ['Alpha', 'Beta'])
+        with self.assertRaises(ValueError):
+            commands.execute(self.store, self.lead['id'], f'/answer {number} 2')
+        self.assertEqual(len(self.store.rows("SELECT * FROM features")), 2)
+
+    def test_keeping_one_feature_replans_and_delivers_one_pr(self):
+        number = self.proposed_split()
+        commands.execute(self.store, self.lead['id'], f'/answer {number} 1')
+        feature, = self.wait_delivery(2, feature_count=1)
+        self.assertEqual(feature['title'], 'Dashboard search')
+        self.assertEqual(len(json.loads((self.root / 'prs.json').read_text())), 1)
+
+    def test_one_outcome_can_start_both_workers_without_a_decision(self):
+        commands.execute(self.store, self.lead['id'], 'Add a search box to the dashboard')
+        feature, = self.wait_delivery(2, feature_count=1)
+        planner = self.store.one("SELECT started FROM runs WHERE chat=? AND kind='autoplan'", (self.lead['id'],))
+        self.assertLessEqual(planner['started'], feature['created'])
+        workers = self.store.rows("SELECT t.created,r.started FROM tasks t JOIN runs r ON r.chat=t.chat WHERE t.feature=?",
+                                  (feature['id'],))
+        self.assertEqual(len(workers), 2)
+        for worker in workers:
+            self.assertLessEqual(feature['created'], worker['created'])
+            self.assertLessEqual(worker['created'], worker['started'])
+        self.assertEqual(self.store.rows("SELECT * FROM feature_split_decisions"), [])
 
     def test_failed_combined_review_repairs_then_publishes_without_manual_commands(self):
         os.environ['DELIVERY_FAIL_COMBINED'] = '1'

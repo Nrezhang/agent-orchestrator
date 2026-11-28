@@ -75,6 +75,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS inbox (
                 id INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id),
                 question TEXT NOT NULL, answer TEXT, created REAL NOT NULL, closed REAL);
+            CREATE TABLE IF NOT EXISTS feature_split_decisions (
+                inbox_id INTEGER PRIMARY KEY REFERENCES inbox(id), run TEXT NOT NULL REFERENCES runs(id),
+                plan TEXT NOT NULL, target_branch TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS checks (
                 id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
                 command TEXT NOT NULL, exit_code INTEGER NOT NULL, output TEXT NOT NULL,

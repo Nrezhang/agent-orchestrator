@@ -5,6 +5,18 @@ tasks belong to one feature; independent QA reviews supply evidence rather than
 additional PRs. Each implementation task keeps its own branch and worktree. A
 separate integration worktree combines the feature and produces one GitHub PR.
 
+## Choosing the feature boundary
+
+A main-chat request such as “Add dashboard search” goes to the Lead planner. The Lead inspects the project and defines the outcome, tasks, and skills. Once the feature and its tasks are recorded, workers can start automatically on the API and UI.
+When the Lead proposes multiple independently mergeable features, the inbox shows the proposed PRs
+and their acceptance criteria. Choose **Keep one feature PR** to have the Lead replan the original
+request, **Approve this split** to use the displayed plan, or **Cancel this request** to stop it.
+Until you answer, the proposal creates no features or worker tasks. The decision survives a restart.
+Approving a proposal from `/plan` creates planned tasks for manual dispatch.
+
+An explicit instruction such as “Build Search and Export as separate features” can start directly
+when the plan matches those names. Other wording can prompt you to confirm how the work is grouped.
+
 ## Configure checks
 
 In the Lead composer, configure a real project check once:

@@ -1,4 +1,6 @@
 """Persist a complete plan before any of its workers can start."""
+import json
+import re
 import time
 from pathlib import Path
 
@@ -6,7 +8,92 @@ from . import skills
 from .store import dumps, uid
 
 
-def record(store, lead, plan, default_title, automatic=False):
+ONE_FEATURE = "Keep this request in one feature PR. Preserve its scope and any referenced feature IDs."
+
+
+def requested_split(request, titles):
+    """Recognize an explicit instruction naming exactly the proposed features."""
+    names = [re.escape(title) for title in titles]
+    listing = r"(?:,\s*(?:and\s+)?|\s+and\s+)".join(names)
+    unit = r"(?:features|PRs|pull requests)"
+    instruction = rf"(?:{listing}\s+as\s+separate\s+{unit}|separate\s+{unit}\s+for\s+{listing})"
+    return bool(re.fullmatch(rf"(?:please\s+)?(?:build|create|implement|deliver|open)\s+{instruction}[.!]?",
+                             request.strip(), flags=re.IGNORECASE))
+
+
+def prepare(store, lead, plan, run):
+    from . import engine
+
+    groups = plan.get("features")
+    if isinstance(groups, list) and len(groups) > 1:
+        if run["prompt"].endswith(ONE_FEATURE):
+            raise ValueError("The revised plan still splits the feature. No workers started. Ask the Lead to revise it.")
+        titles, details = [], []
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError("Each proposed feature needs a title and criteria")
+            title, criteria = group.get("title"), group.get("criteria")
+            if group.get("id"):
+                existing = store.one("SELECT title,prompt FROM features WHERE id=? AND project=?",
+                                     (group["id"], lead["project"]))
+                title = existing["title"]
+                criteria = group.get("criteria") or existing["prompt"]
+            if not all(isinstance(value, str) and value.strip() for value in (title, criteria)):
+                raise ValueError("Each proposed feature needs a title and criteria")
+            titles.append(title)
+            details.append(f"- {title}: {criteria}")
+        if not requested_split(run["prompt"], titles):
+            record(store, lead, plan, run["prompt"][:200], run["kind"] == "autoplan", validate_only=True)
+            question = "Use separate feature PRs?\n" + "\n".join(details) + "\n\nOriginal request: " + run["prompt"]
+            options = [{"label": label, "value": label} for label in
+                       ("Keep one feature PR", "Approve this split", "Cancel this request")]
+            branch = engine.git(lead["cwd"], "branch", "--show-current")
+            with store.db:
+                number = store.db.execute("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,'decision',?)",
+                                          (lead["id"], question, time.time(), dumps(options))).lastrowid
+                store.db.execute("INSERT INTO feature_split_decisions(inbox_id,run,plan,target_branch) VALUES(?,?,?,?)",
+                                 (number, run["id"], dumps(plan), branch))
+            store.message(lead["id"], "desk", f"{question}\nSelect decision #{number} to choose.")
+            return 0
+    return record(store, lead, plan, run["prompt"][:200], run["kind"] == "autoplan")
+
+
+def answer_split(store, lead, proposal, answer):
+    from . import engine, lead_chat
+
+    number = proposal["inbox_id"]
+    mode = proposal["kind"]
+    choice = answer.strip().casefold()
+    if choice in ("approve this split", "yes"):
+        if engine.git(lead["cwd"], "branch", "--show-current") != proposal["target_branch"]:
+            raise ValueError("Switch back to the proposed target branch before approving the split")
+        plan = json.loads(proposal["plan"])
+        if mode == "autoplan" or plan.get("review_skill"):
+            skills.resolve(Path(lead["cwd"]), plan.get("review_skill") or "verification-before-completion")
+        count = record(store, lead, plan, proposal["prompt"][:200], mode == "autoplan", decision=(number, answer))
+        if mode == "autoplan":
+            engine.pump(store)
+        return f"Split approved. Added {count} tasks."
+    if choice not in ("keep one feature pr", "cancel this request"):
+        raise ValueError("Choose Keep one feature PR, Approve this split, or Cancel this request.")
+    with store.db:
+        close_split(store, number, answer)
+        if choice == "keep one feature pr":
+            prompt = proposal["prompt"] + "\n\nPreviously proposed plan:\n" + proposal["plan"] + "\n\n" + ONE_FEATURE
+            store.db.execute("INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)", (lead["id"], prompt, mode))
+    if choice == "keep one feature pr":
+        lead_chat.pump(store)
+        return "The Lead will plan one feature PR."
+    return "Feature request cancelled."
+
+
+def close_split(store, number, answer):
+    if not store.db.execute("UPDATE inbox SET answer=?,closed=? WHERE id=? AND closed IS NULL",
+                            (answer, time.time(), number)).rowcount:
+        raise ValueError("This split decision has already been answered")
+
+
+def record(store, lead, plan, default_title, automatic=False, *, decision=None, validate_only=False):
     from . import engine, features
 
     groups = plan.get("features")
@@ -40,6 +127,8 @@ def record(store, lead, plan, default_title, automatic=False):
             check = []
     store.db.execute("BEGIN IMMEDIATE")
     with store.db:
+        if decision:
+            close_split(store, *decision)
         for group in groups:
             if not isinstance(group, dict) or not isinstance(group.get("tasks"), list) or not group["tasks"]:
                 raise ValueError("Each feature needs implementation tasks")
@@ -96,6 +185,9 @@ def record(store, lead, plan, default_title, automatic=False):
         if isinstance(plan.get("question"), str) and plan["question"].strip():
             store.db.execute("INSERT INTO inbox(chat,question,created,category,options) VALUES(?,?,?,'decision',?)",
                              (lead["id"], plan["question"], now, dumps(options)))
+        if validate_only:
+            # Exercise the same skill, dependency and task checks without making any work dispatchable.
+            store.db.rollback()
     return task_count
 
 

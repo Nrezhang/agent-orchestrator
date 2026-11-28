@@ -39,7 +39,8 @@ At most 4 searches or installs per round. At most 6 rounds total. Never invent s
 For builds, include an installed independent QA review_skill. Use searches to find one.
 Ask a concrete question only if genuinely blocked: {"summary":"...", "question":"...", "tasks":[]}.
 A missing skill alone is not a reason to ask the user to do setup.
-For builds use {"features":[{"title":"user-facing feature name","criteria":"observable end-to-end acceptance criteria","tasks":[...]}],"review_skill":"installed QA skill"}. Task objects use the fields above. One feature per requested PR. For a follow-up include the exact existing feature "id" in its group. Optional "depends_on" references an existing feature ID or an earlier feature title in this plan. If the target is ambiguous return a question and options [{"label":"feature name","value":"feature ID"}] plus tasks:[] and retain the original request in the question.
+For builds use {"features":[{"title":"user-facing feature name","criteria":"observable end-to-end acceptance criteria","tasks":[...]}],"review_skill":"installed QA skill"}. Task objects use the fields above. Default to one feature per user-facing outcome. A dashboard search UI and its API are tasks in one feature PR. Plan those tasks first; Overseer dispatches them after recording the plan.
+If you recommend independently mergeable features for one request, return the proposed feature groups with titles and concrete criteria. Overseer will show the split to the user before recording or dispatching it. Use the user's own names for explicitly requested separate features. For a follow-up include the exact existing feature "id" in its group. Optional "depends_on" references an existing feature ID or an earlier feature title in this plan. If the target is ambiguous return a question and options [{"label":"feature name","value":"feature ID"}] plus tasks:[] and retain the original request in the question.
 For status, repair, check, review or retry of existing work return {"operation":{"action":"status|repair|check|review|retry","feature":"existing ID","task":"optional existing ID","instructions":"optional repair direction"}}. Omit optional fields when not applicable. Never invent IDs or shell commands. /plan only prepares work.
 Installed skills (name -> SKILL.md path):
 """
@@ -517,7 +518,7 @@ def run(store: Store, run_id: str) -> None:
                     raise ValueError("Operations require a separate Lead request")
                 store.message(chat["id"], "desk", lead_actions.execute(store, chat, obj["operation"]))
             else:
-                count = planning.record(store, chat, obj, job["prompt"][:200], job["kind"] == "autoplan")
+                count = planning.prepare(store, chat, obj, job)
                 if count:
                     store.message(chat["id"], "desk", f"{count} tasks added. Use /features to see their progress.")
                     if job["kind"] == "autoplan":

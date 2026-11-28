@@ -4,7 +4,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features
+from . import engine, skills, lead_chat, features, planning
 from .store import Store, dumps
 from .inbox import choices
 
@@ -157,6 +157,10 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             answer = options[int(answer.strip()) - 1]['value']
         else:
             answer = next((option['value'] for option in options if option['label'] == answer.strip()), answer)
+        splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
+            JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
+        if splits:
+            return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
         decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
         if decisions:
             return engine.answer_worker_decision(store, decisions[0]["id"], answer)
