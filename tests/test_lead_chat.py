@@ -24,6 +24,28 @@ class LeadChat(unittest.TestCase):
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
                          (name, 'lead', name, 'chat', 'running', time.time()))
 
+    def test_plain_option_label_does_not_remap_numeric_stored_value(self):
+        options = [{'label': 'Small', 'value': '2'}, {'label': 'Large', 'value': '20'}]
+        number = self.store.question('lead', 'Which size?', 'decision', options=options)
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'Small')
+        self.assertEqual(self.store.one('SELECT decision_answer FROM lead_queue WHERE decision_id=?', (number,))['decision_answer'], '2')
+
+    def test_plain_reply_uses_the_existing_durable_answer_path(self):
+        number = self.store.question('lead', 'Which database?', 'decision', options=['SQLite', 'Postgres'])
+        self.running('busy')
+        commands.execute(self.store, 'lead', 'Use SQLite')
+        self.assertEqual(self.store.one('SELECT decision_answer FROM lead_queue WHERE decision_id=?', (number,))['decision_answer'], 'SQLite')
+        self.assertIn('Selected answer: SQLite', self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+
+    def test_ambiguous_reply_keeps_decisions_open_and_does_not_queue(self):
+        first = self.store.question('lead', 'Which size should the report use?', 'decision', options=['Small', 'Large'])
+        second = self.store.question('lead', 'Choose a size for the preview.', 'decision')
+        with self.assertRaisesRegex(ValueError, 'Choose the question'):
+            commands.execute(self.store, 'lead', 'Small')
+        self.assertEqual(self.store.rows('SELECT * FROM lead_queue'), [])
+        self.assertEqual(len(self.store.rows('SELECT * FROM inbox WHERE closed IS NULL AND id IN (?,?)', (first, second))), 2)
+
     def test_busy_lead_keeps_messages_in_fifo_across_reopen(self):
         self.running('r-busy')
         with patch('agent_orchestrator.engine.start') as start:

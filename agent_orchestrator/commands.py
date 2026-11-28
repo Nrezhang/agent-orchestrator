@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import attachments, engine, skills, lead_chat, features, planning, lead_actions
 from .store import Store, dumps, pr_url
-from .inbox import choices, route_project_reply, question_preview
+from .inbox import choices, route_project_reply, question_preview, option_value
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -50,12 +50,26 @@ def execute(store: Store, chat_id: str, line: str, images=(), *, configuration_i
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
+        if chat['role'] in ('worker', 'reviewer'):
+            waiting = store.rows("SELECT inbox_id,lead FROM lead_questions WHERE worker=? AND status='awaiting_user'", (chat_id,))
+            if len(waiting) == 1 and waiting[0]['inbox_id'] is not None:
+                return execute(store, waiting[0]['lead'], f"/answer {waiting[0]['inbox_id']} {line}", images)
+            if waiting:
+                raise ValueError('Choose the pending decision in the Lead decision selector before replying.')
+            if chat['role'] == 'reviewer':
+                task = store.one('SELECT id FROM tasks WHERE chat=?', (chat['parent'],))
+                return lead_chat.submit(store, chat_id, line, 'review:' + task['id'], images)
         if chat['role'] == 'lead' and line.strip() and not images:
             number, candidates = route_project_reply(store.db, project['id'], line)
             if number is not None:
+                item = store.one('SELECT * FROM inbox WHERE id=? AND closed IS NULL', (number,))
+                answer = option_value(item, line)
+                if answer is not None:
+                    index = next(i for i, option in enumerate(choices(item), 1) if option['value'] == answer)
+                    return execute(store, chat_id, f'/answer {number} {index}')
                 return execute(store, chat_id, f'/answer {number} {line}')
             if candidates:
-                destinations = '\n'.join(f"/answer {item['id']} {line} — {question_preview(item)}" for item in candidates)
+                destinations = '\n'.join(f"{question_preview(item)}\n/answer {item['id']} {line}" for item in candidates)
                 raise ValueError('Choose the question to answer with the decision selector or one of these commands.\n' + destinations)
         return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat", images)
     cmd, _, tail = line.partition(" ")

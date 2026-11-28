@@ -223,7 +223,7 @@ def question_preview(item):
 def route_project_reply(db, project, text):
     rows = db.execute("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
         LEFT JOIN lead_questions q ON q.inbox_id=i.id
-        WHERE c.project=? AND i.closed IS NULL AND i.question NOT LIKE 'Review required:%'
+        WHERE c.project=? AND i.closed IS NULL AND i.answer_queue IS NULL AND i.question NOT LIKE 'Review required:%'
         AND (q.status='awaiting_user' OR (q.id IS NULL AND i.category='decision'))
         ORDER BY i.id""", (project,))
     return route_reply([dict(row) for row in rows], text)

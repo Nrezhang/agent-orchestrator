@@ -317,6 +317,28 @@ class Composer(TextArea):
             self.insert('\n')
 
 
+class ActivityComposer(TextArea):
+    BINDINGS = Composer.BINDINGS
+
+    async def _on_key(self, event):
+        if event.key in ('enter', 'ctrl+enter'):
+            event.stop()
+            event.prevent_default()
+            self.action_send()
+        elif event.key == 'shift+enter':
+            event.stop()
+            event.prevent_default()
+            self.action_new_line()
+        else:
+            await super()._on_key(event)
+
+    def action_send(self):
+        self.app.send_activity()
+
+    def action_new_line(self):
+        self.insert('\n')
+
+
 class SendButton(Button):
     def press(self):
         if self.display and not self.disabled:
@@ -472,6 +494,7 @@ class OverseerApp(App):
     .agent-card { width: 1fr; height: auto; min-height: 6; border: round $panel; padding: 0 1; margin-bottom: 1; }
     .agent-card:hover { border: round $primary; }
     .agent-card:focus, .agent-card.selected { border: heavy $accent; background: $boost; }
+    #activity-composer { height: 4; border: round $primary; }
     #agent-name { height: auto; padding: 1; text-style: bold; }
     #back { width: 100%; }
     InboxDetail { align: center middle; }
@@ -498,6 +521,8 @@ class OverseerApp(App):
         self.state = {}
         self.revisions, self.messages, self.rendered = {}, {}, {}
         self.cards, self.drafts = {}, {}
+        self.activity_drafts = {}
+        self.activity_recipient = None
         self.image_drafts = {}
         self.failed_messages = {}
         self.tree_signature = None
@@ -541,6 +566,9 @@ class OverseerApp(App):
                         yield Button('← All agents', id='back')
                         yield Static('Select an agent', id='agent-name', markup=False)
                         yield ConversationLog(id='agent-log', wrap=True, min_width=1, markup=False, highlight=False, max_lines=5000)
+                        yield ActivityComposer(id='activity-composer', soft_wrap=True, tab_behavior='focus')
+                        yield Button('Send to selected agent', id='activity-send')
+                        yield Static('', id='activity-notice', markup=False)
                     with TabPane('Inbox', id='questions-pane'):
                         yield Label('Project decisions and blockers first. Open an item for details and actions.')
                         yield OptionList(id='questions')
@@ -778,6 +806,13 @@ class OverseerApp(App):
 
     async def update_cards(self):
         chats = self.state['chats']
+        composer = self.query_one('#activity-composer', ActivityComposer)
+        if self.activity_recipient != self.selected:
+            if self.activity_recipient:
+                self.activity_drafts[self.activity_recipient] = composer.text
+            self.activity_recipient = self.selected
+            composer.load_text(self.activity_drafts.get(self.selected, ''))
+            self.query_one('#activity-notice', Static).update('')
         rows = review_rows(chats, self.expanded_reviews)
         paths = branch_paths(rows)
         signature = [(r['id'], paths[r['id']], len(r.get('earlier', []))) for r in rows]
@@ -980,6 +1015,34 @@ class OverseerApp(App):
             self.update_log('chat', self.lead_id, 'Lead')
             chat = next(c for c in self.state['chats'] if c['id'] == self.selected)
             self.update_log('agent-log', self.selected, chat['name'])
+
+    @on(Button.Pressed, '#activity-send')
+    def send_activity(self):
+        composer = self.query_one('#activity-composer', ActivityComposer)
+        target = self.activity_recipient
+        text = composer.text
+        if self.demo or not text.strip() or self.pending_project is not None:
+            return
+        if target != self.selected or self.state.get('selected') != target:
+            return
+        composer.load_text('')
+        self.activity_drafts[target] = ''
+        self.run_worker(self.deliver_activity(target, text), exit_on_error=False)
+
+    async def deliver_activity(self, target, text):
+        try:
+            await asyncio.to_thread(background, self.root, target, text, [])
+        except Exception as exc:
+            active = self.activity_recipient == target
+            composer = self.query_one('#activity-composer', ActivityComposer)
+            newer = composer.text if active else self.activity_drafts.get(target, '')
+            restored = '\n'.join(part for part in (text, newer) if part)
+            self.activity_drafts[target] = restored
+            if active:
+                composer.load_text(restored)
+                self.query_one('#activity-notice', Static).update(clean(str(exc)))
+        else:
+            await self.refresh_state()
 
     def send_message(self, *, retry=False):
         composer = self.query_one('#composer', Composer)

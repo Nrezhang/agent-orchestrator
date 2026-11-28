@@ -254,3 +254,5 @@ Run `overseer web` to monitor your real registered projects at http://127.0.0.1:
 `overseer web --demo --port 4781` runs the same interface with an isolated sample team. It makes no Codex calls and removes its temporary ledger on normal shutdown. `overseer demo` previews the terminal. Demo activity is synthetic, not running agents.
 
 Ordinary Lead replies are matched to pending decisions in the current project. Ambiguous replies keep the draft and offer the decision selector and numbered reply commands. New work requests continue to the Lead.
+
+Activity has a separate message editor for the selected agent. Enter sends and Shift-Enter adds a line. Agent drafts survive navigation. A reply to a waiting decision resumes its original recipient. Failed sends restore the draft.
