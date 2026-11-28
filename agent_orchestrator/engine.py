@@ -396,7 +396,13 @@ def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None) 
 def event_text(item: dict) -> str:
     kind = item.get("type", "event")
     if kind == "command_execution":
-        return f"$ {item.get('command', '')}\n{item.get('aggregated_output', '')}"[-16000:]
+        text = f"$ {item.get('command', '')}\n{item.get('aggregated_output', '')}"[-16000:]
+        code = item.get("exit_code")
+        if code is not None:
+            text += f"\n{'Passed' if code == 0 else 'Failed'} (exit {code})"
+        if item.get("status"):
+            text += f"\nStatus: {item['status']}"
+        return text
     if kind == "file_change":
         return "Changes: " + dumps(item.get("changes", []))
     return str(item.get("text") or item.get("message") or kind)[:1_000_000]

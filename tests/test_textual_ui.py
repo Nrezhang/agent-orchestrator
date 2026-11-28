@@ -138,6 +138,13 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.message("frontend", "agent", review)
         self.store.message("frontend", "tool", event_text({
             "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
+        for code in (0, 1):
+            self.store.message("frontend", "tool", event_text({
+                "type": "command_execution", "command": "test -f missing",
+                "aggregated_output": "", "exit_code": code,
+                "status": "completed" if code == 0 else "failed"}))
+        self.store.message("frontend", "tool", event_text({
+            "type": "command_execution", "command": "interrupted command", "status": "failed"}))
         self.store.message("frontend", "tool", event_text({
             "type": "file_change", "changes": [{"kind": "update", "path": "settings.py"}]}))
         assignment = "Using frontend-design | main"
@@ -171,6 +178,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(snippet, lead)
                 for snippet in (example, "Failure\n" + blank_error, "Changes needed\n• Missing default color",
                                 "$ cat settings\nNo such file",
+                                "$ test -f missing\n\nPassed (exit 0)\nStatus: completed",
+                                "$ test -f missing\n\nFailed (exit 1)\nStatus: failed",
+                                "$ interrupted command\n\nStatus: failed",
                                 "Update: settings.py", "Passed: python check.py", "Failed (exit 1): python check.py",
                                 "Expected blue, got green", "Failure\nConnection lost"):
                     self.assertIn(snippet, worker)
@@ -641,7 +651,14 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
                 command.assert_not_called()
                 await pilot.press('escape')
+                await app.refresh_state()
+                prompt = str(listing.get_option_at_index(listing.get_option_index(str(number))).prompt)
+                self.assertIn('Repair in progress', prompt)
+                self.assertIn('Design the workspace (design)', prompt)
                 await open_review()
+                content = str(app.screen.query_one('#inbox-detail', VerticalScroll).query_one(Static).render())
+                self.assertIn('Repair in progress by Design the workspace (design).', content)
+                self.assertIn('Final keyboard finding', content)
                 self.assertFalse(app.screen.query('#inbox-review'))
                 self.assertFalse(app.screen.query('#inbox-check'))
                 self.store.message('design', 'tool', '$ inspect fixture')

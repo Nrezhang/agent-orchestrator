@@ -118,9 +118,14 @@ def terminal_items(notices, tasks, chats, project, configured, settings_error=No
                 detail = '\n\n'.join(f'Finding {i}\n' + (
                     '\n'.join(f'{key}: {value}' for key, value in f.items()) if isinstance(f, dict)
                     else str(f)) for i, f in enumerate(values, 1))
+        context = task.get('title') or q['context']
+        if kind == 'review' and worker.get('status') == 'running':
+            context = f"{worker['name']} ({worker['id']})"
+            title = 'Repair in progress'
+            detail = f"Repair in progress by {worker['name']} ({worker['id']}).\n\n" + detail
         items.append(dict(id=q['id'], project=project, chat=q['chat'], task=task.get('id'),
                           activity_chat=activity_chat, kind=kind, title=title,
-                          context=task.get('title') or q['context'], detail=detail, actions=actions))
+                          context=context, detail=detail, actions=actions))
     if missing:
         affected = dict.fromkeys(f'{title} ({tid})' if tid else title for _, tid, title in missing)
         kind, title, actions = ('notice', 'Project check configured', ['dismiss']) if configured else (

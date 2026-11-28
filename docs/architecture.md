@@ -78,7 +78,7 @@ failures and legacy prose remain notices with full evidence available. The termi
 groups missing-check notices by project. New task-specific blockers record their
 task ID, and QA notices retain the original findings array. Older QA notices
 look up matching reviewer output when opened and otherwise display the original
-notice. Inbox actions reread the ledger and use the existing command handlers. Counts use
+notice. QA notices identify a running repair and its worker in the Inbox list and details. Inbox actions reread the ledger and use the existing command handlers. Counts use
 the selected project; task verification status is separate from agent execution.
 
 Usage bars aggregate recorded tokens and priced-run coverage across projects.
@@ -95,7 +95,7 @@ The localhost snapshot additionally supplies a `graph` array with `graph_parent`
 
 ## Terminal summary presentation
 
-Textual formats ordered ledger messages at display time. Both conversations show full replies and literal user text. Structured plans, questions and review verdicts become readable text. Ctrl-R expands activity details, including successful check output. Transcript caches include the output mode. Cards omit skill identifiers and repeated project names, preserve recorded parent relationships, and use brief agent summaries instead of raw tool output. Review failures remain visible as “Changes needed.”
+Command events retain available exit codes and provider status in the ledger, including commands with empty output. Textual formats ordered ledger messages at display time. Both conversations show full replies and literal user text. Structured plans, questions and review verdicts become readable text. Ctrl-R expands activity details, including successful check output. Transcript caches include the output mode. Cards omit skill identifiers and repeated project names, preserve recorded parent relationships, and use brief agent summaries instead of raw tool output. Review failures remain visible as “Changes needed.”
 
 Activity logs render only after their tab is visible and has a usable content width. Transcript cache keys include that width, so reopening tabs and resizing rewraps the original messages instead of retaining zero-width wrapping. Tree gutters show sibling continuation and final-child branches based on normalized parent relationships; gutter heights follow the cards, including their spacing. Deep paths display their last four branch levels while each card retains its explicit parent label. ANSI escape sequences are removed before control-character filtering so installer colors do not leak into chat as escape-code fragments.
 
