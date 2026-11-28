@@ -2,29 +2,33 @@
 
 **Run `overseer` in any project folder. Describe the work. Follow every agent's conversation in your terminal.**
 
-Agent Orchestrator is a local control center for a lead and a team of Codex coding agents. It keeps projects, chats, tasks, skill assignments, branches, checks, reviews, questions and usage in one persistent ledger. The terminal UI takes its cues from Codex CLI: a conversation, a composer, visible tool activity and keyboard navigation, with a sidebar for the whole team.
+Agent Orchestrator is a local control center for a lead and a team of Codex coding agents. It keeps projects, chats, tasks, skill assignments, branches, checks, reviews, questions and usage in one persistent ledger. The terminal UI takes its cues from Codex CLI: a conversation, a composer, visible tool activity and keyboard navigation, with the Lead conversation beside a colored agent workspace.
 
 ```text
- Agent Orchestrator / launchpad                         2 running   1 need you
- ────────────────────────────────────────────────────────────────────────────
- Conversations                │ Lead                              idle
-                              │ lead / find-skills / read-only
- launchpad                    │
-   ● Lead                     │ › You
-     find-skills              │ Build the workspace with keyboard navigation.
-   └ ○ Design the workspace   │
-       frontend-design        │ ● Lead
-   └ ● Build navigation       │ I've assigned independent tasks to specialists.
-       react-best-practices   │ Each has an installed skill and its own branch.
-   └ ○ Review keyboard access │
-       verification-before-…  │ ◇ Orchestrator
-                              │ Design is ready for checks and QA review.
-                              │
-                              │ ────────────────────────────────────────────
-                              │ › /inbox
-                              │ ────────────────────────────────────────────
-                              │ Enter send   /tasks   /skills   Ctrl-Q exit
+ OVERSEER / launchpad
+ Chat with Lead                 │ Your team / 2 working
+ Tell Lead what you want        │ Click an agent to open
+                                │ ┌ Selected · Enter to open ─────┐
+ Lead                           │ │ Build the navigation         │
+ I've assigned the design       │ │ Working                      │
+ and navigation work.           │ │ Assigned by: Lead            │
+                                │ │ Checking keyboard access     │
+ You                            │ └──────────────────────────────┘
+ Keep it easy to use.           │
+                                │ ┌──────────────────────────────┐
+ Message Lead:                  │ │ Review the design            │
+ What would you like to do?     │ │ Changes needed               │
+ Enter to send · Tab to agents  │ └──────────────────────────────┘
+ Ctrl-R full output / summary · Ctrl-L message Lead · Ctrl-Q exit
 ```
+
+The terminal uses [Textual](https://textual.textualize.io/) for its multiline editor, clickable tabs, scrollbars, focus, and agent cards. It starts with short, readable updates. Agent cards show the task, status,
+assignment and latest summary without skill names or raw JSON. Click a card or press
+Enter to read its conversation; Escape returns to the team. **Ctrl-R** switches both
+conversations between summaries and full original output, including code, logs and
+long messages. Messages stay intact in local history. Your messages appear in blue-backed bordered panels labeled “You → Lead”; agent replies have their own speaker heading. Worker task prompts are labeled “Instructions” to avoid attributing delegated work to you. The message box always talks
+to Lead; typing there does not send messages directly to workers.
+
 
 ## Install once, use from any folder
 
@@ -36,41 +40,32 @@ Clone this repository, then run its installer:
 ./scripts/install
 ```
 
-The installer links `overseer` into `~/.local/bin`. If that directory is not already on PATH, add this to your shell configuration and open a new terminal:
+The installer creates a private `.venv`, installs Textual and Overseer there, and links `overseer` into `~/.local/bin`. If that directory is not already on PATH, add this to your shell configuration and open a new terminal:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Alternatively, install the Python package with `pipx install .`, or use `python3 -m agent_orchestrator` directly from this checkout. The `agent-orchestrator` package entry point is an alias for `overseer`.
+Alternatively, install the Python package with `pipx install .`, or activate the checkout environment with `source .venv/bin/activate` and use `python3 -m agent_orchestrator`. The `agent-orchestrator` package entry point is an alias for `overseer`.
 
 ```sh
 cd /path/to/a/project
 overseer
 ```
 
-Projects must be Git repositories with at least one commit. Before dispatch, commit or stash changes: workers branch from committed HEAD. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
+You can open any existing folder. The Lead only inspects, plans, delegates, and handles questions. It never edits project files. Before the first Git commit it can discuss the work, but worker dispatch requires an initialized repository with a commit.
+
+Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Before dispatch, commit or stash changes: workers branch from committed HEAD. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
 
 ## First project
 
-Install the overseer's discovery skill with the requested Skills CLI workflow:
+Run `overseer` and describe what you want. The lead answers inspection questions directly. For implementation requests it inspects the project, establishes shared architecture and interface contracts, finds and installs appropriate skills, creates specialist tasks, and starts workers in separate worktrees. You can select each worker conversation in the agent workspace to follow its tools and progress. Independent QA reviewers appear after workers finish.
 
-```sh
-overseer skills bootstrap
-# npx --yes skills add https://github.com/vercel-labs/skills \
-#   --skill find-skills --agent codex --yes
-```
+Skill discovery and installation happen automatically when needed. Downloads go into Overseer's state directory, outside the project, so they do not dirty your checkout. Node.js/npm and network access are needed for missing skills. The lead evaluates sources before selecting them; installations and source paths remain in the local ledger. `/setup` still installs the optional example presets, and `/skills` lists available skills.
 
-Install the example design, frontend and QA presets:
+Use `/plan REQUEST` to prepare a plan without dispatching workers, or `/report` for a progress assessment. `/plan` may discover and install skills. Independent work runs concurrently; implementation steps that need each other's changes are grouped in one task with shared contracts specified by the lead.
 
-```sh
-overseer skills setup
-overseer
-```
-
-Describe the project in the lead chat. The lead inspects it, creates independent tasks with explicit installed skill assignments, and dispatches up to three workers at once. Remaining tasks queue and start as workers finish. A plain message in a lead chat runs this plan-and-dispatch flow. Use `/plan REQUEST` to inspect a plan before dispatch, or `/report` for a conversational progress assessment.
-
-Each worker gets a separate `orchestrator/t-…` branch and worktree. Closing the console leaves running agents and their task queue alive. Reopen `overseer` from any registered project to see the same global conversation sidebar.
+Each worker gets a separate `orchestrator/t-…` branch and worktree. Closing the console leaves running agents and their task queue alive. Reopen `overseer` from any registered project to see the same global team overview.
 
 Try the UI without installing skills, calling a model or changing a project:
 
@@ -101,25 +96,16 @@ Discover and install additional specialties for your actual project:
 /task SKILL_NAME Specific task and acceptance criteria
 ```
 
-Skills are loaded from project `.agents/skills` and `.codex/skills`, plus user `~/.agents/skills` and `$CODEX_HOME/skills` (default `~/.codex/skills`). Project skills win. Installation uses `npx skills`; the application does not invent missing skills. Search results need a source/quality review before installation, following `find-skills` guidance. Skill installation is an explicit operator command; the lead can report a missing skill instead of silently installing third-party content.
+Skills are loaded from project `.agents/skills` and `.codex/skills`, the per-project managed skill directory under Overseer state, plus user `~/.agents/skills` and `$CODEX_HOME/skills` (default `~/.codex/skills`). Project skills win. Installation uses `npx skills`; the application does not invent missing skills. Search results need a source/quality review before installation, following `find-skills` guidance. The lead can request bounded skill searches and installations, which Overseer executes through `npx skills`. Automatic sources must be HTTPS GitHub repositories and include a selection rationale. Search/install failure becomes a concrete inbox blocker.
 
 ## Terminal controls and commands
 
-Tab switches between chat navigation and the composer. Ctrl-N/P selects conversations; Page Up/Down scrolls; Enter sends; Ctrl-Q or `/quit` exits. The sidebar folds away on narrow terminals; Ctrl-N/P still switches chats. Minimum size: 66 × 16.
+The terminal splits equally down the middle at 100 columns or wider. The left pane is always the Lead chat and a multiline message editor. Enter or Send submits your message; Shift-Enter adds a new line (where supported by the terminal), and pasted line breaks are preserved. Ctrl-L focuses the editor. Selection, deletion, paste, undo, and cursor movement use Textual's text editor.
 
-| Command | Behavior |
-| --- | --- |
-| `/bootstrap`, `/setup` | Install discovery or discovery plus example role skills |
-| `/find QUERY`, `/install SOURCE NAME`, `/skills` | Discover, install and inspect skills |
-| `/plan REQUEST` | Lead creates a plan without dispatching |
-| `/run REQUEST` or a plain lead message | Plan and dispatch independent tasks |
-| `/task SKILL DESCRIPTION` | Create one explicitly assigned task |
-| `/tasks`, `/dispatch TASK_ID`, `/dispatch all` | Inspect or dispatch the task ledger |
-| `/verify TASK_ID COMMAND [ARGS]` | Run a check in the worker's worktree and record its exit/output |
-| `/review TASK_ID [QA_SKILL]` | Start a separate read-only reviewer |
-| `/link TASK_ID https://…/pull/NUMBER` | Attach a PR link |
-| `/inbox`, `/answer NUMBER TEXT` | Read decisions and resume an agent with your answer |
-| `/report`, `/usage`, `/recover`, `/help` | Progress, usage, crash recovery and command reference |
+The right side has Agents, Activity, and Inbox tabs. Agent cards form a connected tree: branching lines connect the Lead to workers and each worker to its reviewers. Cards show readable status and a short progress summary. Click a card or focus it with Tab and press Enter to open Activity. Escape or All agents returns to the cards. Tab and Shift-Tab move keyboard focus; mouse wheels and scrollbars navigate long panels. Ctrl-R switches between summaries and original output. Drag across text in either conversation to highlight it, then press Ctrl-C to copy (including native clipboard support on macOS). New messages wait to display while that conversation has a selection; click to clear the selection and resume updates. Recent conversations show up to 150 messages, with a 5,000-line display buffer; full history remains in the ledger. Questions include their reply command for the main Lead chat.
+
+Below 100 columns the panes stack vertically. Ctrl-Q closes the UI while detached agents continue. Ledger polling and command execution run off the UI thread. Unchanged conversation widgets are not rebuilt during typing or polling. Use /help for commands and /tasks to recheck verification evidence.
+
 
 Commands can also run from another terminal or project folder:
 
@@ -139,15 +125,47 @@ overseer inbox --answer 3 'Keep archived projects hidden by default.'
 
 ## Verification and human decisions
 
+Automatic requests queue one independent QA review per completed worker. Review findings go to the inbox; a failed review does not trigger unlimited repair attempts. Explicit check evidence is still required to certify a task.
+
 A worker's “done” or “tests passed” statement always remains **needs_review**. A successful Codex turn and exit code do not certify a task. The inbox conservatively flags every worker completion for evidence review, including unsupported success prose. It is not a natural-language claim classifier.
 
 A task becomes **verified** only when an explicit check exits zero and an independent reviewer reports a valid pass with no findings. Both records must match HEAD and a fingerprint of the current tracked diff and untracked file contents. Later edits invalidate the evidence when status is read. Checks that change source files fail certification; rerun after generated output is stable. Ignored files and external state are outside the fingerprint, so verification still depends on meaningful checks and reviewer judgment.
 
-Workers may return `{"question":"…"}` for human decisions. Failed runs and pending reviews also enter the inbox. `/answer` resumes the corresponding conversation; it cannot override a pending verification requirement.
+Workers and reviewers may return `{"question":"…"}`. The lead handles these first, using the original user vision, prior decisions and task scope. Ordinary engineering questions are answered automatically. Decisions requiring user preference or authorization appear in the Lead chat. Reply there to resume the waiting agent; if several decisions are pending, use `/answer NUMBER TEXT`. After three answered questions from the same agent, further questions escalate to the user to prevent an autonomous question loop. Failed mediation also surfaces in the Lead chat.
 
-Workers use Codex `workspace-write`; leads and reviewers use `read-only`. Noninteractive runs use approval policy `never`, so actions that require approval fail and surface as blockers. Check commands are explicit human commands run locally in the worker worktree with a five-minute timeout; shell operators are not interpreted. Use an existing test script for complex checks. No automatic merge, push or PR creation occurs.
+The header's inbox count includes errors and pending reviews, not only decisions. `/inbox` lists them; `/dismiss NUMBER` clears stale informational items. Active decisions and required verification cannot be dismissed. `/answer` cannot override verification requirements.
+
+Workers and the general workspace assistant use Codex `workspace-write`; repository leads and reviewers use `read-only`. Noninteractive runs use approval policy `never`, so actions that require approval fail and surface as blockers. Check commands are explicit human commands run locally in the worker worktree with a five-minute timeout; shell operators are not interpreted. Use an existing test script for complex checks. No automatic merge, push or PR creation occurs.
 
 Review and merge worker branches yourself after verification. Branches and worktrees are retained for inspection; this version does not automatically integrate dependent tasks or clean up branches.
+
+## Execution limits
+
+### Models and reasoning
+
+The Lead is the planner and coordinator; there is no additional hidden planner
+agent. The Lead defaults to `high` reasoning. Workers and reviewers default to
+`medium`. All roles inherit Codex's model unless overridden.
+To select models by role, create `models.json` in the Overseer state directory:
+
+```json
+{
+  "lead": {"model": "YOUR_PLANNING_MODEL", "reasoning_effort": "high"},
+  "worker": {"model": "YOUR_EXECUTION_MODEL", "reasoning_effort": "medium"},
+  "reviewer": {"reasoning_effort": "medium"}
+}
+```
+
+Replace the placeholder model IDs with models available to your Codex account.
+Omit a `model` field to inherit Codex configuration. Policies reload on the next
+new or resumed run; they do not change an already running process. The requested
+policy appears in the transcript. Invalid settings or unsupported model/effort
+combinations surface as blockers. Overseer does not guess model availability or
+automatically trade quality for price.
+
+Overseer imposes no worker/reviewer concurrency cap, total-agent cap, task-count cap, or model-run time deadline. All ready independent tasks can dispatch. To prevent endless autonomous preparation, the lead gets at most six model turns for planning and skill discovery, with at most four skill actions per round. Individual Skills CLI commands retain their two-minute timeout; explicit verification commands retain their five-minute timeout.
+
+Codex native multi-agent spawning is disabled for every run, and prompts prohibit spawning additional agents. These are limits on Overseer-managed runs and native Codex subagents, not an OS-wide process quota. Failed runs and reviews stop with inbox evidence; there is no automatic infinite retry or repair loop. Resume deliberately after inspecting the blocker.
 
 ## Browser and local monitoring
 
@@ -170,7 +188,38 @@ Usage reports input, cached-input and output tokens from Codex events, cumulativ
 {"input": 0.0, "cached_input": 0.0, "output": 0.0}
 ```
 
-Replace those example zeros with your actual rates. Rates apply to future runs, and the ledger reports how many runs were priced. It is not a billing estimate for subscriptions or mixed models.
+Replace those example zeros with your actual rates. Rates apply to future runs, and the ledger reports how many runs were priced. It is not a subscription bill; flat rates cannot accurately price mixed models.
+
+For explicitly configured models, provide matching rate entries instead of using
+one price for different models:
+
+```json
+{"models": {"YOUR_MODEL_ID": {"input": 1.0, "cached_input": 0.1, "output": 2.0}}}
+```
+
+These numbers illustrate the format, not actual prices. Explicit models without
+a matching entry remain unpriced. Flat rates remain supported for the inherited
+Codex model. Pricing changes do not retroactively price old runs.
+
+The terminal bottom bar and browser footer show global recorded token usage and
+estimated cost, including partial pricing coverage. Account capacity is distinct
+from those local totals; unavailable provider limits must not be interpreted as
+unlimited capacity or a zero remaining balance.
+
+Account limits come from Codex's read-only `account/rateLimits/read` app-server
+method, using its existing authentication without starting a model turn. Both
+interfaces refresh a background cache at most once a minute and show reported
+remaining percentages; the browser also shows reset times. These are account-wide windows, not this
+project's budget. Unsupported accounts/CLI versions and network failures show
+unavailable limits; previously fetched values are marked stale on refresh failure.
+
+Inbox notices are not all human decisions: verification reminders, QA findings,
+and run failures can remain after an agent stops. Agent counts describe running
+conversations; task review status describes whether work is acceptable.
+
+See the [feature workflow proposal](docs/feature-workflow.md) for one-PR-per-feature
+integration and natural-language operational controls. These remain proposed;
+the current version does not automatically open feature PRs.
 
 ## Development
 
@@ -189,3 +238,13 @@ MIT licensed. This is an independent implementation, not an official OpenAI or V
 After committing your changes and signing in with `gh auth login`, run `./scripts/publish` to create a new public `agent-orchestrator` repository on your GitHub account and push it. Use `./scripts/publish --private` for a private repository. The script refuses to replace an existing origin remote or publish uncommitted files.
 
 If your repository was already created with only an initial README, run `./scripts/publish --existing`. It preserves that initial commit, merges the complete local implementation with the local README taking precedence, and pushes `main`. It refuses this automatic merge if the remote contains anything beyond that single initial README commit.
+
+## Agent graph and local browser
+
+Overseer uses Agent Desk as a visual and architectural reference: connected cards represent recorded Lead → worker → reviewer relationships. The implementation uses Overseer's Codex engine and SQLite ledger; it does not run Agent Desk's Claude dispatcher.
+
+Run `overseer` for the terminal Lead chat and agent workspace. The two halves stay equal on wide terminals. Cards are grouped by parent with connector rails, active siblings first, visible status, skill and latest activity. Click or press Enter to open activity, and Esc to return. The Lead only coordinates; workers implement.
+
+Run `overseer web` to monitor your real registered projects at http://127.0.0.1:4780. The browser has a project selector, Lead conversation, connected Graph, status Board, categorized Inbox, agent search and live conversation detail. Arrow keys select cards; Enter opens and Esc returns. It remains read-only: send requests and answers through the terminal Lead chat.
+
+`overseer web --demo --port 4781` runs the same interface with an isolated sample team. It makes no Codex calls and removes its temporary ledger on normal shutdown. `overseer demo` previews the terminal. Demo activity is synthetic, not running agents.

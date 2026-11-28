@@ -2,7 +2,7 @@
 
 This is Agent Orchestrator. Its canonical command is `overseer`, its Python package is `agent_orchestrator`, and its repository/package name is `agent-orchestrator`.
 
-- Python 3.9+, standard library only at runtime. Preserve macOS and Linux terminal behavior.
+- Python 3.9+. Textual is the terminal UI dependency; keep the engine standard-library-only. Preserve macOS and Linux terminal behavior.
 - Read `README.md` and the architecture contract before changing execution or persistence.
 - Keep provider calls behind `engine.py`; never run a live provider in tests.
 - Task dispatch requires a real installed skill. Role labels are not skill assignments.

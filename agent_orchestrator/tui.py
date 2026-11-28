@@ -1,20 +1,25 @@
-"""Codex-inspired, keyboard-first terminal conversations with a global sidebar."""
+"""Lead conversation beside a live, keyboard-driven agent workspace."""
 
 from __future__ import annotations
 
 import concurrent.futures
 import curses
+from functools import lru_cache
+import json
 import locale
 import re
+import sys
 import time
 import unicodedata
 
 from . import commands
+from .graph import agent_tree
 from .store import Store
 
 
 def clean(text: str) -> str:
     """Keep agent/tool output from injecting terminal escape sequences."""
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]", "", str(text))
     return "".join(c if c == "\n" or not unicodedata.category(c).startswith("C") else " " for c in str(text))
 
 
@@ -23,34 +28,219 @@ def width(text: str) -> int:
 
 
 def clip(text: str, columns: int) -> str:
-    result = ""
+    result, used = [], 0
     for char in clean(text).replace("\n", " "):
-        if width(result + char) > max(0, columns):
+        size = width(char)
+        if used + size > max(0, columns):
             break
-        result += char
-    return result
+        result.append(char)
+        used += size
+    return "".join(result)
 
 
+@lru_cache(maxsize=256)
 def wrap(text: str, columns: int) -> list[str]:
     lines = []
     columns = max(1, columns)
     for paragraph in clean(text).split("\n"):
-        current = ""
+        current, used = "", 0
         for word in re.findall(r"\S+|\s+", paragraph):
+            size = width(word)
             if word.isspace():
-                if current and width(current + word) <= columns:
+                if current and used + size <= columns:
                     current += word
+                    used += size
                 continue
-            if current and width(current + word) > columns:
+            if current and used + size > columns:
                 lines.append(current.rstrip())
-                current = ""
+                current, used = "", 0
             for char in word:
-                if current and width(current + char) > columns:
+                size = width(char)
+                if current and used + size > columns:
                     lines.append(current)
-                    current = ""
+                    current, used = "", 0
                 current += char
+                used += size
         lines.append(current)
     return lines
+
+
+def desk_text(text: str) -> str:
+    """Present useful system feedback without runner IDs or skill paths."""
+    if text.startswith("0 tasks added."):
+        return ""
+    if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text.startswith("Using ") or text == "Workspace assistant | current folder":
+        return ""
+    text = re.sub(r" \(c-[\w-]+\)", "", text)
+    text = re.sub(r"(\d+) tasks added\..*", r"\1 tasks added to the team.", text)
+    text = text.replace("Nothing deployed, merged, or pushed.", "Your changes are still local; nothing has been published.")
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    if isinstance(value, dict) and value and all(isinstance(path, str) and path.endswith("SKILL.md") for path in value.values()):
+        return "Available skills: " + ", ".join(value)
+    return text
+
+
+def agent_text(text: str) -> str:
+    """Render structured plan responses as conversation, retaining raw ledger data."""
+    value = text.strip()
+    if value.startswith("```json\n") and value.endswith("```"):
+        value = value[8:-3]
+    elif value.startswith("```\n") and value.endswith("```"):
+        value = value[4:-3]
+    try:
+        plan = json.loads(value)
+    except (ValueError, TypeError):
+        return text
+    if isinstance(plan, dict) and set(plan).issubset({"answer", "question"}):
+        value = plan.get("answer") or plan.get("question")
+        if isinstance(value, str):
+            return value
+    if isinstance(plan, dict) and "verdict" in plan:
+        heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed" if plan["verdict"] == "pass" else "Review update"
+        findings = plan.get("findings", [])
+        return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if isinstance(findings, list) and findings else "")
+    if not isinstance(plan, dict) or not isinstance(plan.get("summary"), str) or not any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
+        return text
+    titles = [task["title"] for task in plan.get("tasks", []) if isinstance(task, dict) and isinstance(task.get("title"), str)]
+    return plan["summary"] + ("\n\nProposed tasks:\n" + "\n".join(f"• {title}" for title in titles) if titles else "")
+
+
+def conversation_label(entry: dict) -> str:
+    return entry["name"]
+
+
+def lead_for(chats: list[dict], selected: dict) -> dict:
+    return next((chat for chat in chats if chat.get("role") == "lead" and chat.get("project") == selected.get("project")), selected)
+
+
+def task_for(tasks: list[dict], chat: dict) -> dict | None:
+    source = chat["parent"] if chat["role"] == "reviewer" else chat["id"]
+    return next((task for task in tasks if task["chat"] == source), None)
+
+
+def display_status(chat: dict, task: dict | None) -> str:
+    if chat["status"] in ("running", "failed", "interrupted"):
+        return chat["status"]
+    if task and chat["role"] == "worker":
+        return "verified (recorded)" if task["status"] == "verified" else task["status"]
+    return chat["status"]
+
+
+def status_color(status: str) -> int:
+    return 4 if status in ("failed", "blocked", "interrupted", "changes_needed") else 3 if status in ("needs_review", "queued", "preparing") else 2 if status in ("verified", "verified (recorded)") else 1 if status == "running" else 5
+
+
+def detail_sections(chat: dict, task: dict | None, messages: list[dict], evidence: str) -> list[tuple[str, str]]:
+    progress = next((agent_text(msg["text"]) for msg in reversed(messages) if msg["role"] == "agent"), "No progress update yet.")
+    activity = next((msg["text"] for msg in reversed(messages) if msg["role"] in ("tool", "check", "error")), "No tool activity yet.")
+    return [
+        ("TASK", task["title"] if task else "Coordinate the project and resolve team questions."),
+        ("SKILL", chat["skill"] or "General workspace assistant"),
+        ("DEFINITION OF DONE", task.get("definition_of_done") or "Not recorded separately; see the task brief below." if task else "Assign scoped work, resolve decisions, and collect checks and independent reviews."),
+        ("APPROACH & PROGRESS", progress),
+        ("LATEST ACTIVITY", activity),
+        ("CHECKS & REVIEW", evidence),
+        ("TASK BRIEF", task["prompt"] if task else "Describe the outcome you want in the Lead chat."),
+        ("WORKTREE", chat["cwd"] if task else "Project workspace"),
+    ]
+
+
+def readable_status(status):
+    return {"idle": "Ready", "running": "Working", "finished": "Finished",
+            "needs_review": "Awaiting review", "queued": "Waiting", "preparing": "Getting ready",
+            "blocked": "Needs attention", "failed": "Needs attention", "interrupted": "Stopped",
+            "verified (recorded)": "Checks passed (recorded)"}.get(status, status.replace("_", " ").capitalize())
+
+
+def brief(text, columns, limit=6):
+    """Keep the overview readable; full original output remains one key away."""
+    text = agent_text(text)
+    text = re.sub(r"```[^\n]*\n.*?(?:```|$)", "[Code available in full output]", text, flags=re.S)
+    if text.lstrip().startswith(("#!/", "set -e", "{", "[")):
+        text = "Technical output available. Press Ctrl-R to read it."
+    lines = wrap(text, columns)
+    if len(lines) > limit:
+        return lines[:limit - 1] + ["… Ctrl-R to read the full message"]
+    return lines
+
+
+def transcript_lines(messages, name, columns, style, raw=False):
+    lines = []
+    tools_hidden = False
+    for msg in messages:
+        role = msg["role"]
+        if role == "tool" and not raw:
+            if not tools_hidden:
+                lines.extend([("Activity details hidden · Ctrl-R to show", curses.A_DIM), ("", 0)])
+            tools_hidden = True
+            continue
+        tools_hidden = False
+        body = msg["text"] if raw else desk_text(msg["text"]) if role == "desk" else agent_text(msg["text"]) if role == "agent" else msg["text"]
+        if not body:
+            continue
+        label = {"you": "You", "agent": name, "tool": "Activity", "check": "Checks", "error": "Needs attention", "desk": "Update"}.get(role, "Update")
+        pair = 4 if role == "error" else 2 if role == "agent" else 1
+        lines.append((label, style(pair, True)))
+        content = wrap(body, columns) if raw else brief(body, columns, 8)
+        lines.extend((line, curses.A_DIM if role in ("tool", "desk") else 0) for line in content)
+        lines.append(("", 0))
+    return lines
+
+
+class InputBuffer:
+    """Keep terminal paste delimiters and pasted newlines out of command handling."""
+
+    def __init__(self):
+        self.sequence = ""
+        self.pasting = False
+        self.paste = []
+
+    def feed(self, keys):
+        events = []
+        for key in keys:
+            if not isinstance(key, str):
+                if not self.pasting:
+                    events.append(key)
+                continue
+            self.sequence += key
+            marker = "\x1b[201~" if self.pasting else "\x1b[200~"
+            while self.sequence and not marker.startswith(self.sequence):
+                char, self.sequence = self.sequence[0], self.sequence[1:]
+                if self.pasting:
+                    if len(self.paste) < 16000:
+                        self.paste.append(char)
+                else:
+                    events.append(char)
+            if self.sequence == marker:
+                self.sequence = ""
+                if self.pasting:
+                    events.append(("paste", clean("".join(self.paste).replace("\r\n", "\n").replace("\r", "\n"))))
+                    self.paste = []
+                self.pasting = not self.pasting
+        return events
+
+
+def read_input(win, buffer):
+    try:
+        keys = [win.get_wch()]
+    except curses.error:
+        if buffer.sequence == "\x1b" and not buffer.pasting:
+            buffer.sequence = ""
+            return ["\x1b"]
+        return []
+    win.timeout(0)
+    try:
+        for _ in range(65535):
+            try:
+                keys.append(win.get_wch())
+            except curses.error:
+                break
+    finally:
+        win.timeout(20)
+    return buffer.feed(keys)
 
 
 def background(root: object, chat: str, text: str) -> str:
@@ -67,15 +257,21 @@ def background(root: object, chat: str, text: str) -> str:
 
 
 def launch(store: Store, selected: str, demo: bool = False) -> None:
-    locale.setlocale(locale.LC_ALL, "")
-    curses.wrapper(screen, store, selected, demo)
+    from .textual_ui import launch as launch_widgets
+    launch_widgets(store, selected, demo)
 
 
 def screen(win: object, store: Store, selected: str, demo: bool) -> None:
     curses.raw()
     curses.curs_set(0)
     win.keypad(True)
-    win.timeout(100)
+    win.timeout(20)
+    try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        curses.mouseinterval(0)
+        curses.set_escdelay(25)
+    except curses.error:
+        pass
     color = curses.has_colors()
     if color:
         curses.start_color()
@@ -98,131 +294,247 @@ def screen(win: object, store: Store, selected: str, demo: bool) -> None:
     text, caret, scroll, focus, toast = "", 0, 0, "compose", ""
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     pending = []
+    input_buffer = InputBuffer()
+    inspect_scroll, inspector_mode = 0, "overview"
+    raw_output = False
+    snapshot, refreshed = {}, 0.0
+    drafts = {}
+    transcript_cache = {}
+    chats_cache, chats_refreshed = [], 0.0
+    activity_cache = {}
+
+    def transcript(chat_id, name, columns):
+        key = (chat_id, columns, raw_output)
+        cached = transcript_cache.get(key)
+        now = time.monotonic()
+        if cached is None or now - cached[0] >= 0.5:
+            messages = store.transcript(chat_id)
+            lines = cached[2] if cached and cached[1] == messages else transcript_lines(messages, name, columns, style, raw_output)
+            if len(transcript_cache) >= 8:
+                transcript_cache.clear()
+            transcript_cache[key] = (now, messages, lines)
+        return transcript_cache[key][2]
+
     try:
         while True:
             pending = [job for job in pending if not job.done()]
-            chats = store.chats()
+            if not chats_cache or time.monotonic() - chats_refreshed >= 0.5:
+                chats_cache = agent_tree(store.chats())
+                chats_refreshed = time.monotonic()
+                activity_cache.clear()
+            chats = chats_cache
             if not chats:
                 return
             index = next((i for i, c in enumerate(chats) if c["id"] == selected), 0)
             chat = chats[index]
             selected = chat["id"]
+            lead = lead_for(chats, chat)
+            lead_id = lead["id"]
             h, w = win.getmaxyx()
             win.erase()
+            card_hits = []
             if w < 66 or h < 16:
-                put(0, 0, "Agent Orchestrator: resize to at least 66 columns x 16 rows")
+                put(0, 0, "Overseer: resize to at least 66 columns x 16 rows")
                 put(2, 0, "Ctrl-Q to exit; agents keep running")
             else:
-                sidebar = min(34, max(23, w // 4)) if w >= 88 else 0
-                left = sidebar + 2 if sidebar else 2
-                content_w = w - left - 3
-                put(0, 2, "Agent Orchestrator", style(1, True))
-                put(0, 22, " / " + ("interactive demo" if demo else chat["project_name"]), curses.A_DIM, max(0, w - 54))
-                active = store.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]
-                inbox = store.one("SELECT COUNT(*) n FROM inbox WHERE closed IS NULL")["n"]
-                put(0, max(32, w - 30), f"{active} running   {inbox} need you", style(3) if inbox else curses.A_DIM)
-                put(1, 1, "─" * (w - 2), curses.A_DIM)
-                if sidebar:
-                    put(3, 2, "Conversations", style(1, True))
-                    start = max(0, index - max(1, (h - 9) // 3))
-                    y, last_project = 5, None
-                    for i, entry in enumerate(chats[start:], start):
-                        if y >= h - 6:
-                            break
-                        if entry["project"] != last_project:
-                            put(y, 2, entry["project_name"], curses.A_DIM, sidebar - 3)
-                            y += 1
-                            last_project = entry["project"]
-                        attr = curses.A_REVERSE if i == index else 0
-                        icon = "●" if entry["status"] == "running" else "!" if entry["status"] in ("failed", "interrupted") else "○"
-                        prefix = "  " if entry["role"] == "lead" else "  └ "
-                        put(y, 1, prefix + icon + " " + entry["name"], attr, sidebar - 1)
-                        y += 1
-                        put(y, 5, entry["skill"], style(5), sidebar - 6)
-                        y += 2
-                    for y in range(2, h - 2):
-                        put(y, sidebar, "│", curses.A_DIM)
-                    put(h - 3, 2, "Tab  navigate chats", curses.A_DIM, sidebar - 3)
-                put(3, left, chat["name"], style(1, True), content_w - 16)
-                put(3, w - 17, chat["status"], style(2) if chat["status"] in ("idle", "finished") else style(3))
-                put(4, left, f"{chat['role']}  /  {chat['skill']}  /  {chat['branch'] or 'read-only lead'}", curses.A_DIM, content_w)
-                lines = []
-                for msg in store.transcript(selected):
-                    label = {"you": "› You", "agent": "● " + chat["name"], "tool": "↳ Tool", "check": "✓ Check", "error": "! Error"}.get(msg["role"], "◇ Orchestrator")
-                    attr = style(1, True) if msg["role"] == "you" else style(4) if msg["role"] == "error" else style(2) if msg["role"] == "agent" else curses.A_DIM
-                    lines.append((label, attr))
-                    lines.extend((line, 0 if msg["role"] != "tool" else curses.A_DIM) for line in wrap(msg["text"], content_w))
-                    lines.append(("", 0))
-                available = h - 13
-                scroll = max(0, min(scroll, max(0, len(lines) - available)))
-                end = len(lines) - scroll
-                for y, (line, attr) in enumerate(lines[max(0, end - available):end], 6):
-                    put(y, left, line, attr, content_w)
-                put(h - 7, left, "─" * content_w, style(1) if focus == "compose" else curses.A_DIM)
-                visible = clip(text[max(0, caret - content_w + 4):], content_w - 3)
-                put(h - 6, left, "› " + (visible or "Describe work or type /help"), 0 if text else curses.A_DIM)
-                put(h - 5, left, "─" * content_w, style(1) if focus == "compose" else curses.A_DIM)
-                hint = "Demo: browse chats; /tasks /inbox /usage /help" if demo else "Enter send   /plan   /tasks   /inbox   /skills"
-                put(h - 4, left, hint, curses.A_DIM, content_w)
-                put(h - 3, left, (f"{len(pending)} command(s) working…  " if pending else "") + toast, style(3), content_w)
-                put(h - 1, 2, "Ctrl-N/P chats   PgUp/PgDn scroll   Ctrl-Q exit   background agents survive exit", curses.A_DIM)
+                if time.monotonic() - refreshed >= 0.5 or not snapshot:
+                    snapshot = {"tasks": store.tasks(), "inbox": store.rows("SELECT id FROM inbox WHERE closed IS NULL")}
+                    refreshed = time.monotonic()
+                tasks = snapshot["tasks"]
+                active = sum(entry["status"] == "running" for entry in chats)
+                inbox = len(snapshot["inbox"])
+                put(0, 2, "OVERSEER", style(1, True))
+                put(0, 12, " / " + ("demo" if demo else chat["project_name"]), curses.A_DIM, w - 47)
+                put(0, w - 29, f"{active} working  /  {inbox} questions", style(3) if inbox else style(2))
+                put(1, 1, "─" * (w - 2), style(1))
+                wide = w >= 110
+                divider = w // 2 if wide else w
+                main_x, main_w = 2, divider - 4
+                team_x, team_w = (divider + 2, w - divider - 4) if wide else (2, w - 4)
+                show_main, show_team = wide or focus == "compose", wide or focus == "sidebar"
+                if wide:
+                    for y in range(2, h - 1):
+                        put(y, divider, "│", style(1))
+                if show_main:
+                    put(3, main_x, "Chat with Lead  /  " + readable_status(lead["status"]), style(1, True), main_w)
+                    put(4, main_x, "Full output · Ctrl-R for summary" if raw_output else "Tell Lead what you want to build or change", curses.A_DIM, main_w)
+                    lines = transcript(lead_id, "Lead", min(main_w, 78))
+                    available = max(1, h - 14)
+                    scroll = max(0, min(scroll, max(0, len(lines) - available)))
+                    end = len(lines) - scroll
+                    for y, (line, attr) in enumerate(lines[max(0, end - available):end], 6):
+                        put(y, main_x, line, attr, main_w)
+                if show_team:
+                    put(3, team_x, f"Your team  /  {active} working", style(5, True), team_w)
+                    if inspector_mode == "overview":
+                        put(4, team_x, "Click an agent to open · ↑/↓ choose · Enter open", curses.A_DIM, team_w)
+                        slots = max(1, (h - 9) // 7)
+                        start = max(0, min(index - slots // 2, len(chats) - slots))
+                        for row, entry in enumerate(chats[start:start + slots]):
+                            y = 6 + row * 7
+                            indent = min(entry.get("graph_depth", 0), 4) * 2
+                            box_x, box_w = team_x + indent, team_w - indent
+                            if indent:
+                                for rail_y in range(y - 1, y + 3):
+                                    put(rail_y, box_x - 2, "│", style(5), 1)
+                                put(y + 2, box_x - 2, "├─", style(5), 2)
+                            if entry["id"] not in activity_cache:
+                                activity_cache[entry["id"]] = store.rows("SELECT text FROM messages WHERE chat=? AND role='agent' ORDER BY id DESC LIMIT 1", (entry["id"],))
+                            recent = activity_cache[entry["id"]]
+                            state = display_status(entry, task_for(tasks, entry))
+                            review_failed = entry["role"] == "reviewer" and recent and agent_text(recent[0]["text"]).startswith("Changes needed")
+                            if review_failed and state not in ("running", "failed", "interrupted"):
+                                state = "changes_needed"
+                            chosen = entry["id"] == selected
+                            attr = style(status_color(state), chosen)
+                            for offset in range(6):
+                                put(y + offset, box_x, " " * box_w, attr, box_w)
+                            put(y, box_x, "┌" + ((" Selected · Enter to open ".ljust(box_w - 2, "─")) if chosen else "─" * (box_w - 2)) + "┐", attr, box_w)
+                            for offset in (1, 2, 3, 4):
+                                put(y + offset, box_x, "│", attr, 1)
+                                put(y + offset, box_x + box_w - 1, "│", attr, 1)
+                            label = ("› " if chosen else "  ") + conversation_label(entry)
+                            if width(label) > box_w - 4:
+                                label = clip(label, box_w - 5) + "…"
+                            put(y + 1, box_x + 2, label, attr, box_w - 4)
+                            put(y + 2, box_x + 2, readable_status(state), attr, box_w - 4)
+                            parent = next((c for c in chats if c["id"] == entry.get("parent")), None)
+                            relation = (("Reviewing: " if entry["role"] == "reviewer" else "Assigned by: ") + parent["name"] if parent else "Plans work and handles your questions" if entry["role"] == "lead" else "Working independently")
+                            put(y + 3, box_x + 2, relation, attr, box_w - 4)
+                            activity = " ".join(brief(recent[0]["text"], box_w - 4, 2)[:1]) if recent else "Updates will appear here"
+                            put(y + 4, box_x + 2, activity, attr, box_w - 4)
+                            put(y + 5, box_x, "└" + "─" * (box_w - 2) + "┘", attr, box_w)
+                            card_hits.append((y, y + 5, box_x, box_x + box_w, entry["id"]))
+                        put(h - 3, team_x, f"{index + 1}/{len(chats)} agents · ↑/↓ browse", curses.A_DIM, team_w)
+                    else:
+                        put(4, team_x, "‹ All agents · Esc or click to go back", style(5, True), team_w)
+                        put(6, team_x, "Activity / " + chat["name"], style(5, True), team_w)
+                        detail = transcript(selected, chat["name"], min(team_w, 78))
+                        available = max(1, h - 12)
+                        inspect_scroll = max(0, min(inspect_scroll, max(0, len(detail) - available)))
+                        end = len(detail) - inspect_scroll
+                        for y, (line, attr) in enumerate(detail[max(0, end - available):end], 8):
+                            put(y, team_x, line, attr, team_w)
+                        put(h - 3, team_x, "Ctrl-R full output / summary · PgUp/PgDn scroll", curses.A_DIM, team_w)
+                compose_w = main_w if wide else w - 4
+                if show_main:
+                    put(h - 7, 2, "─" * compose_w, style(1))
+                    put(h - 6, 2, "Message Lead: " + (clip(text[max(0, caret - compose_w + 16):], compose_w - 15) or "What would you like to do?"), 0 if text else curses.A_DIM, compose_w)
+                    put(h - 5, 2, "─" * compose_w, style(1))
+                    put(h - 4, 2, "Enter to send · Tab to " + ("agents" if focus == "compose" else "main chat"), curses.A_DIM, compose_w)
+                    put(h - 3, 2, ("Working… " if pending else "") + toast, style(3), compose_w)
+                elif not wide:
+                    put(h - 2, 2, "Tab returns to the Lead chat · Enter to compose", style(1), w - 4)
+                put(h - 1, 2, "Ctrl-R full output / summary · Ctrl-O open agent · Ctrl-Q exit", curses.A_DIM, w - 4)
                 try:
                     curses.curs_set(1 if focus == "compose" else 0)
                     if focus == "compose":
-                        offset = max(0, caret - content_w + 4)
-                        win.move(h - 6, min(w - 3, left + 2 + width(text[offset:caret])))
+                        offset = max(0, caret - compose_w + 16)
+                        win.move(h - 6, min(2 + compose_w - 1, 16 + width(text[offset:caret])))
                 except curses.error:
                     pass
             win.refresh()
-            try:
-                key = win.get_wch()
-            except curses.error:
-                continue
-            if key == "\x11" or key == "\x03":
-                return
-            if key == "\t":
-                focus = "sidebar" if focus == "compose" else "compose"
-            elif key == "\x0e" or (focus == "sidebar" and key == curses.KEY_DOWN):
-                selected, scroll = chats[(index + 1) % len(chats)]["id"], 0
-            elif key == "\x10" or (focus == "sidebar" and key == curses.KEY_UP):
-                selected, scroll = chats[(index - 1) % len(chats)]["id"], 0
-            elif key == curses.KEY_PPAGE:
-                scroll += max(1, h // 2)
-            elif key == curses.KEY_NPAGE:
-                scroll = max(0, scroll - max(1, h // 2))
-            elif key == "\n" or key == curses.KEY_ENTER:
-                if focus == "sidebar":
+            for key in read_input(win, input_buffer):
+                if isinstance(key, tuple) and key[0] == "paste":
                     focus = "compose"
-                elif text.strip():
-                    if text.strip() == "/quit":
-                        return
-                    if demo and text.split(" ")[0] not in ("/help", "/tasks", "/inbox", "/usage", "/skills"):
-                        toast = "Preview only. Open a project to run agents."
-                    elif len(pending) >= 2:
-                        toast = "Wait for the current commands to finish"
+                    pasted = key[1][:max(0, 16000 - len(text))]
+                    text = text[:caret] + pasted + text[caret:]
+                    caret += len(pasted)
+                    continue
+                if key == "\x11" or key == "\x03":
+                    return
+                if key == curses.KEY_MOUSE:
+                    try:
+                        _, mx, my, _, buttons = curses.getmouse()
+                    except curses.error:
+                        continue
+                    if not buttons & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
+                        continue
+                    if w >= 110 and mx < w // 2:
+                        focus = "compose"
+                    elif inspector_mode == "conversation" and my == 4:
+                        inspector_mode, focus = "overview", "sidebar"
                     else:
-                        pending.append(pool.submit(background, store.root, selected, text))
-                        toast = ""
-                    text, caret, scroll = "", 0, 0
-            elif focus == "compose":
-                if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                    if caret:
-                        text = text[:caret - 1] + text[caret:]
-                        caret -= 1
-                elif key == curses.KEY_DC:
-                    text = text[:caret] + text[caret + 1:]
-                elif key == curses.KEY_LEFT:
-                    caret = max(0, caret - 1)
-                elif key == curses.KEY_RIGHT:
-                    caret = min(len(text), caret + 1)
-                elif key in (curses.KEY_HOME, "\x01"):
-                    caret = 0
-                elif key in (curses.KEY_END, "\x05"):
-                    caret = len(text)
-                elif key == "\x15":
-                    text, caret = text[caret:], 0
-                elif isinstance(key, str) and key.isprintable() and len(text) < 16000:
-                    text = text[:caret] + key + text[caret:]
-                    caret += 1
+                        for top, bottom, left, right, target in card_hits:
+                            if top <= my <= bottom and left <= mx < right:
+                                selected, inspect_scroll = target, 0
+                                next_lead = lead_for(chats, next(c for c in chats if c["id"] == target))["id"]
+                                if next_lead != lead_id:
+                                    drafts[lead_id] = (text, caret)
+                                    text, caret = drafts.get(next_lead, ("", 0))
+                                    lead_id, scroll = next_lead, 0
+                                inspector_mode, focus = "conversation", "sidebar"
+                                break
+                elif key == "\x1b":
+                    inspector_mode, inspect_scroll = "overview", 0
+                elif key == "\t":
+                    focus = "sidebar" if focus == "compose" else "compose"
+                elif key == "\x0e" or (focus == "sidebar" and key == curses.KEY_DOWN):
+                    index = (index + 1) % len(chats)
+                    selected, inspect_scroll = chats[index]["id"], 0
+                    next_lead = lead_for(chats, chats[index])["id"]
+                    if next_lead != lead_id:
+                        drafts[lead_id] = (text, caret)
+                        text, caret = drafts.get(next_lead, ("", 0))
+                        lead_id, scroll = next_lead, 0
+                elif key == "\x10" or (focus == "sidebar" and key == curses.KEY_UP):
+                    index = (index - 1) % len(chats)
+                    selected, inspect_scroll = chats[index]["id"], 0
+                    next_lead = lead_for(chats, chats[index])["id"]
+                    if next_lead != lead_id:
+                        drafts[lead_id] = (text, caret)
+                        text, caret = drafts.get(next_lead, ("", 0))
+                        lead_id, scroll = next_lead, 0
+                elif key == "\x12":
+                    raw_output = not raw_output
+                    scroll, inspect_scroll = 0, 0
+                elif key == "\x0f":
+                    inspector_mode = "conversation" if inspector_mode == "overview" else "overview"
+                    inspect_scroll, focus = 0, "sidebar"
+                elif key == curses.KEY_PPAGE:
+                    if focus == "sidebar":
+                        inspect_scroll = max(0, inspect_scroll + (1 if inspector_mode == "conversation" else -1) * max(1, h // 2))
+                    else:
+                        scroll += max(1, h // 2)
+                elif key == curses.KEY_NPAGE:
+                    if focus == "sidebar":
+                        inspect_scroll = max(0, inspect_scroll + (-1 if inspector_mode == "conversation" else 1) * max(1, h // 2))
+                    else:
+                        scroll = max(0, scroll - max(1, h // 2))
+                elif key == "\n" or key == curses.KEY_ENTER:
+                    if focus == "sidebar":
+                        inspector_mode, inspect_scroll = "conversation", 0
+                    elif text.strip():
+                        if text.strip() == "/quit":
+                            return
+                        if demo and text.split(" ")[0] not in ("/help", "/tasks", "/inbox", "/usage", "/skills"):
+                            toast = "Preview only. Open a project to run agents."
+                        elif len(pending) >= 2:
+                            toast = "Wait for the current commands to finish"
+                        else:
+                            pending.append(pool.submit(background, store.root, lead_id, text))
+                            toast = ""
+                        text, caret, scroll = "", 0, 0
+                elif focus == "compose" or (isinstance(key, str) and key.isprintable()):
+                    focus = "compose"
+                    if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                        if caret:
+                            text = text[:caret - 1] + text[caret:]
+                            caret -= 1
+                    elif key == curses.KEY_DC:
+                        text = text[:caret] + text[caret + 1:]
+                    elif key == curses.KEY_LEFT:
+                        caret = max(0, caret - 1)
+                    elif key == curses.KEY_RIGHT:
+                        caret = min(len(text), caret + 1)
+                    elif key in (curses.KEY_HOME, "\x01"):
+                        caret = 0
+                    elif key in (curses.KEY_END, "\x05"):
+                        caret = len(text)
+                    elif key == "\x15":
+                        text, caret = text[caret:], 0
+                    elif isinstance(key, str) and key.isprintable() and len(text) < 16000:
+                        text = text[:caret] + key + text[caret:]
+                        caret += 1
     finally:
         pool.shutdown(wait=False, cancel_futures=True)

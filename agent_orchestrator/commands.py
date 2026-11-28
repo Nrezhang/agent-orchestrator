@@ -18,20 +18,21 @@ HELP = """Describe work in the lead chat, or use:
 /task SKILL DESCRIPTION    add a task with an explicit skill
 /tasks                     show the persistent task ledger
 /dispatch TASK_ID          start a worker in a separate Git worktree
-/dispatch all              queue planned tasks, with at most three workers
+/dispatch all              dispatch all planned independent tasks
 /review TASK_ID [SKILL]     independent QA review (default verification-before-completion)
 /verify TASK_ID COMMAND    run an explicit check in the worker's worktree
 /link TASK_ID PR_URL       attach a pull request to a task
 /inbox                     show questions, failed runs and pending reviews
 /answer NUMBER TEXT        answer a question and resume its agent
+/dismiss NUMBER            dismiss a stale informational inbox item
 /report                    ask the lead to assess ledger progress and blockers
 /usage                     tokens, estimated cost, runtime and inbox waiting
 /recover                   mark dead runners as interrupted
 /help                      show this guide
 /quit                      close the console; background runs continue
 
-Tab switches chat navigation / composer. Ctrl-N/P selects chats.
-Page Up/Down scrolls. Enter sends. Ctrl-Q exits. /quit also exits.
+Tab switches Lead chat / agents. Ctrl-N/P selects agents. Ctrl-O toggles overview/chat.
+Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. Ctrl-Q exits. /quit also exits.
 """
 
 
@@ -41,6 +42,15 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
+        if chat["role"] == "lead":
+            decisions = store.rows("""SELECT i.id FROM inbox i WHERE i.closed IS NULL AND
+                ((i.chat=? AND i.category='decision') OR i.id IN
+                 (SELECT inbox_id FROM lead_questions WHERE lead=? AND status='awaiting_user'))
+                ORDER BY i.created""", (chat_id, chat_id))
+            if len(decisions) == 1:
+                return execute(store, chat_id, f"/answer {decisions[0]['id']} {line}")
+            if len(decisions) > 1:
+                raise ValueError("Several decisions are pending. Use /inbox, then /answer NUMBER YOUR DECISION.")
         return "Started " + engine.start(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
     cmd, _, tail = line.partition(" ")
     if cmd == "/help":
@@ -109,6 +119,14 @@ def execute(store: Store, chat_id: str, line: str) -> str:
     if cmd == "/inbox":
         return dumps(store.rows("""SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat
             WHERE i.closed IS NULL AND c.project=? ORDER BY i.created""", (project["id"],)))
+    if cmd == "/dismiss":
+        if not tail.strip().isdigit():
+            raise ValueError("Usage: /dismiss INBOX_NUMBER")
+        item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
+        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
+            raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
+        store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
+        return "Inbox item dismissed."
     if cmd == "/answer":
         number, _, answer = tail.partition(" ")
         if not number.isdigit() or not answer.strip():
@@ -118,7 +136,15 @@ def execute(store: Store, chat_id: str, line: str) -> str:
             raise ValueError("That inbox item belongs to a different project")
         if item["question"].startswith("Review required:"):
             raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
-        result = engine.start(store, item["chat"], answer)
+        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
+        if decisions:
+            return engine.answer_worker_decision(store, decisions[0]["id"], answer)
+        target = store.chat(item["chat"])
+        kind = "chat"
+        if target["role"] == "lead":
+            previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
+            kind = previous[0]["kind"] if previous else "autoplan"
+        result = engine.start(store, item["chat"], answer, kind)
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":

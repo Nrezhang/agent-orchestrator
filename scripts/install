@@ -9,6 +9,9 @@ if [ "${1:-}" = "--help" ]; then
 fi
 if [ "$#" -gt 0 ]; then echo "Unknown argument: $1" >&2; exit 2; fi
 python3 -c 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"'
+python3 -m venv "$repo/.venv"
+"$repo/.venv/bin/python" -m pip install --upgrade pip
+"$repo/.venv/bin/python" -m pip install -e "$repo"
 mkdir -p "$bindir"
 target="$bindir/overseer"
 if [ -e "$target" ] || [ -L "$target" ]; then

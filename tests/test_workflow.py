@@ -22,6 +22,8 @@ Path(os.environ["STUB_TRACE"]).write_text(json.dumps({"argv":sys.argv[1:],"cwd":
 print(json.dumps({"type":"thread.started","thread_id":"thread-stub"}),flush=True)
 if "break the request into" in prompt:
     final = json.dumps({"summary":"One independent task", "tasks":[{"title":"Implement result", "prompt":"Write result.txt", "skill":"implementation"}]})
+elif "coordination-only lead" in prompt:
+    final = "Prepare a Git repository with an initial commit for worker dispatch."
 elif "independent reviewer" in prompt:
     final = json.dumps({"verdict":"pass","findings":[]})
 else:
@@ -54,6 +56,8 @@ class Workflow(unittest.TestCase):
         bindir.mkdir()
         (bindir / "codex").write_text(STUB)
         (bindir / "codex").chmod(0o755)
+        (bindir / "npx").write_text("#!/bin/sh\necho 'Unexpected skills CLI call in fixture' >&2\nexit 1\n")
+        (bindir / "npx").chmod(0o755)
         self.env = patch.dict(os.environ, {"AGENT_ORCHESTRATOR_HOME": str(self.root / "state"),
             "CODEX_HOME": str(self.root / "codex-home"), "HOME": str(self.root / "home"),
             "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
@@ -64,9 +68,12 @@ class Workflow(unittest.TestCase):
         self.lead = self.store.one("SELECT * FROM chats WHERE role='lead'")
 
     def tearDown(self):
-        running = self.store.rows("SELECT * FROM runs WHERE status='running'")
-        for job in running:
-            self.wait(job["id"])
+        while True:
+            running = self.store.rows("SELECT * FROM runs WHERE status='running'")
+            if not running:
+                break
+            for job in running:
+                self.wait(job["id"])
         self.store.close()
         self.env.stop()
         self.tmp.cleanup()
@@ -89,6 +96,37 @@ class Workflow(unittest.TestCase):
         run = self.store.one("SELECT id FROM runs WHERE chat=?", (chat,))["id"]
         self.assertEqual(self.wait(run)["status"], "finished")
         return task, chat
+
+    def test_workspace_without_skills_and_transition_to_repository(self):
+        folder = self.root / "ordinary folder"
+        folder.mkdir()
+        project = engine.project(self.store, folder)
+        lead = self.store.one("SELECT * FROM chats WHERE project=?", (project["id"],))
+        for initialized in (False, True):
+            if initialized:
+                subprocess.run(["git", "init", str(folder)], check=True, capture_output=True)
+            result = commands.execute(self.store, lead["id"], "Create a project")
+            self.assertEqual(self.wait(result.split()[-1])["status"], "finished")
+            trace = json.loads((self.root / "trace.json").read_text())
+            self.assertIn('--skip-git-repo-check', trace['argv'])
+            self.assertIn('sandbox_mode="read-only"', trace['argv'])
+            self.assertIn('model_reasoning_effort="high"', trace['argv'])
+            self.assertIn('Never write or edit code', trace['prompt'])
+            self.assertFalse((folder / 'result.txt').exists())
+            self.assertEqual(self.store.tasks(project['id']), [])
+            self.assertEqual(engine.project(self.store, folder)['id'], project['id'])
+        with self.assertRaisesRegex(ValueError, 'Feature planning requires'):
+            engine.start(self.store, lead['id'], 'Plan features', 'plan')
+        subprocess.run(['git', '-C', str(folder), '-c', 'user.name=Test', '-c',
+                        'user.email=test@example.invalid', 'commit', '--allow-empty',
+                        '-m', 'Initial'], check=True, capture_output=True)
+        self.assertTrue(engine.has_commit(folder))
+        self.assertEqual(engine.project(self.store, folder)['id'], project['id'])
+        # The lead can reserve a turn before discovery skills are installed.
+        with patch('agent_orchestrator.engine.subprocess.Popen') as popen, patch.object(engine, 'has_commit', return_value=True):
+            popen.return_value.pid = 999999
+            run = engine.start(self.store, lead['id'], 'Build features', 'autoplan')
+        self.store.write("UPDATE runs SET status='finished' WHERE id=?", (run,))
 
     def test_detached_plan_worker_check_review_and_invalidation(self):
         run = engine.start(self.store, self.lead["id"], "Implement one result", "plan")
@@ -121,6 +159,21 @@ class Workflow(unittest.TestCase):
             engine.dispatch(self.store, task)
         self.assertFalse((self.store.root / "worktrees" / task).exists())
 
+    def test_definition_of_done_reaches_worker_and_independent_reviewer(self):
+        done = 'result.txt contains implemented and the acceptance check passes'
+        engine.import_plan(self.store, self.lead, dumps({'tasks': [{'title': 'Result', 'prompt': 'Write result.txt', 'skill': 'implementation', 'definition_of_done': done}]}))
+        task = self.store.tasks()[0]
+        worker = engine.dispatch(self.store, task['id'])
+        run = self.store.one('SELECT id FROM runs WHERE chat=?', (worker,))['id']
+        self.assertEqual(self.wait(run)['status'], 'finished')
+        self.assertIn(done, json.loads((self.root / 'trace.json').read_text())['prompt'])
+        review = engine.review(self.store, task['id'], 'verification-before-completion')
+        self.assertEqual(self.wait(review)['status'], 'finished')
+        self.assertIn(done, json.loads((self.root / 'trace.json').read_text())['prompt'])
+        with self.assertRaisesRegex(ValueError, 'Definition of done'):
+            engine.import_plan(self.store, self.lead, dumps({'tasks': [{'title': 'Invalid', 'prompt': 'Work', 'skill': 'implementation', 'definition_of_done': ['not text']}]}))
+        self.assertEqual(len(self.store.tasks()), 1)
+
     def test_invalid_plan_is_atomic(self):
         text = dumps({"tasks": [{"title":"good","prompt":"x","skill":"implementation"},
                                 {"title":"bad","prompt":"y","skill":"missing"}]})
@@ -141,14 +194,26 @@ class Workflow(unittest.TestCase):
 
     def test_resume_uses_saved_thread_and_assigned_skill(self):
         task, chat = self.worker()
+        (self.store.root / "models.json").write_text('{"worker":{"model":"fixture-model"}}')
+        (self.store.root / "rates.json").write_text('{"models":{"fixture-model":{"input":2,"cached_input":1,"output":10}}}')
         run = engine.start(self.store, chat, "Continue")
         self.assertEqual(self.wait(run)["status"], "finished")
+        self.assertAlmostEqual(self.store.one("SELECT cost FROM runs WHERE id=?", (run,))["cost"], 0.00028)
         trace = json.loads((self.root / "trace.json").read_text())
         self.assertIn("resume", trace["argv"])
         self.assertIn("thread-stub", trace["argv"])
         self.assertIn('sandbox_mode="workspace-write"', trace["argv"])
+        self.assertIn('model="fixture-model"', trace["argv"])
+        self.assertIn('model_reasoning_effort="medium"', trace["argv"])
         self.assertIn("Follow implementation instructions", trace["prompt"])
         self.assertEqual(Path(trace["cwd"]).resolve(), Path(self.store.chat(chat)["cwd"]).resolve())
+
+    def test_invalid_model_settings_fail_before_provider_launch(self):
+        (self.store.root / "models.json").write_text('{"lead":{"model":null}}')
+        run = engine.start(self.store, self.lead["id"], "Inspect the project")
+        self.assertEqual(self.wait(run)["status"], "failed")
+        self.assertFalse((self.root / "trace.json").exists())
+        self.assertTrue(any("models.json" in item["question"] for item in self.store.snapshot()["inbox"]))
 
     def test_readonly_review_and_original_base_are_explicit(self):
         task, chat = self.worker()
@@ -156,6 +221,7 @@ class Workflow(unittest.TestCase):
         self.wait(run)
         trace = json.loads((self.root / "trace.json").read_text())
         self.assertIn('sandbox_mode="read-only"', trace["argv"])
+        self.assertIn('model_reasoning_effort="medium"', trace["argv"])
         self.assertIn(self.store.task(task)["base"], trace["prompt"])
 
     def test_failed_check_cannot_verify(self):
@@ -179,6 +245,13 @@ class Workflow(unittest.TestCase):
         self.assertIsNone(engine.estimate_cost(self.store, [100, 20, 10]))
         (self.store.root / "rates.json").write_text('{"input":2,"cached_input":1,"output":10}')
         self.assertAlmostEqual(engine.estimate_cost(self.store, [100, 20, 10]), 0.00028)
+        self.assertIsNone(engine.estimate_cost(self.store, [100, 20, 10], "configured-model"))
+        (self.store.root / "rates.json").write_text(json.dumps({
+            "models": {"configured-model": {"input": 2, "cached_input": 1, "output": 10}}
+        }))
+        self.assertAlmostEqual(engine.estimate_cost(self.store, [100, 20, 10], "configured-model"), 0.00028)
+        self.assertIsNone(engine.estimate_cost(self.store, [100, 20, 10], "unknown-model"))
+        self.assertIsNone(engine.estimate_cost(self.store, [100, 20, 10]))
         (self.store.root / "rates.json").write_text('{"input":"NaN","cached_input":1,"output":10}')
         self.assertIsNone(engine.estimate_cost(self.store, [100, 20, 10]))
 
@@ -212,16 +285,305 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.wait(worker["id"])["status"], "finished")
         self.assertEqual(self.store.task(task["id"])["status"], "needs_review")
 
-    def test_worker_limit_keeps_extra_tasks_queued(self):
-        ids = [engine.add_task(self.store, self.project["id"], f"Independent task {i}", "implementation")
-               for i in range(4)]
+    def test_discovery_install_dispatch_and_automatic_qa(self):
+        codex = self.root / 'bin/codex'
+        script = STUB.replace('if "break the request into" in prompt:', '\n'.join([
+            'if "break the request into" in prompt and "Discovery results:" not in prompt:',
+            '    final = json.dumps({"summary":"Finding backend skills", "searches":["python backend"]})',
+            'elif "break the request into" in prompt and "Installed specialist" not in prompt:',
+            '    final = json.dumps({"summary":"Preparing specialist", "installs":[{"source":"https://github.com/example/skills", "skill":"specialist", "reason":"Fixture reviewed"}]})',
+            'elif "break the request into" in prompt:',
+        ])).replace('"skill":"implementation"', '"skill":"specialist"')
+        codex.write_text(script)
+        npx = self.root / 'bin/npx'
+        npx.write_text("#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nif 'find' in sys.argv:\n print('Candidate example/skills specialist')\nelse:\n p=Path('.agents/skills/specialist'); p.mkdir(parents=True); (p/'SKILL.md').write_text('Backend implementation guidance'); print('Installed specialist')\n")
+        run = engine.start(self.store, self.lead['id'], 'Build backend', 'autoplan')
+        self.assertEqual(self.wait(run)['status'], 'finished')
+        task = self.store.tasks()[0]
+        self.assertEqual(task['skill'], 'specialist')
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not self.store.rows('SELECT * FROM reviews WHERE task=?', (task['id'],)):
+            time.sleep(0.02)
+        self.assertEqual(self.store.one('SELECT verdict FROM reviews WHERE task=?', (task['id'],))['verdict'], 'pass')
+        self.assertEqual(self.store.task(task['id'])['status'], 'needs_review')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertTrue(skills.resolve(self.repo, 'specialist').is_file())
+        self.assertEqual(self.store.one('SELECT input_tokens FROM runs WHERE id=?', (run,))['input_tokens'], 300)
+        self.assertIn('features.multi_agent=false', json.loads((self.root / 'trace.json').read_text())['argv'])
+
+    def test_skill_discovery_has_a_finite_round_budget(self):
+        script = STUB.replace('final = json.dumps({"summary":"One independent task", "tasks":[{"title":"Implement result", "prompt":"Write result.txt", "skill":"implementation"}]})', 'final = json.dumps({"summary":"Searching", "searches":["backend"]})')
+        (self.root / 'bin/codex').write_text(script)
+        (self.root / 'bin/npx').write_text('#!/bin/sh\necho candidate\n')
+        run = engine.start(self.store, self.lead['id'], 'Build app', 'autoplan')
+        self.assertEqual(self.wait(run)['status'], 'failed')
+        self.assertEqual(self.store.tasks(), [])
+        self.assertEqual(self.store.one('SELECT input_tokens FROM runs WHERE id=?', (run,))['input_tokens'], 600)
+        self.assertIn('round limit', self.store.one('SELECT question FROM inbox')['question'])
+
+    def test_explanations_do_not_create_blockers(self):
+        script = STUB.replace('final = json.dumps({"summary":"One independent task", "tasks":[{"title":"Implement result", "prompt":"Write result.txt", "skill":"implementation"}]})', 'final = json.dumps({"summary":"Repository explanation", "tasks":[]})')
+        (self.root / 'bin/codex').write_text(script)
+        run = engine.start(self.store, self.lead['id'], 'Explain repository', 'autoplan')
+        self.assertEqual(self.wait(run)['status'], 'finished')
+        self.assertEqual(self.store.tasks(), [])
+        self.assertEqual(self.store.rows('SELECT * FROM inbox'), [])
+
+    def test_malformed_review_skill_fails_without_stranding_run(self):
+        script = STUB.replace('"skill":"implementation"}]}', '"skill":"implementation"}], "review_skill":42}')
+        (self.root / 'bin/codex').write_text(script)
+        run = engine.start(self.store, self.lead['id'], 'Build app', 'autoplan')
+        self.assertEqual(self.wait(run)['status'], 'failed')
+        self.assertEqual(self.store.tasks(), [])
+        self.assertIn('review_skill', self.store.one('SELECT question FROM inbox')['question'])
+
+    def test_skill_action_bounds(self):
+        with self.assertRaisesRegex(ValueError, 'one to four'):
+            engine.prepare_skills(self.repo, {'searches': ['x'] * 5})
+        with self.assertRaisesRegex(ValueError, 'HTTPS GitHub'):
+            skills.install_managed(self.repo, 'file:///tmp/bad', 'specialist')
+
+    def test_lead_answer_preserves_planning_mode(self):
+        for kind in ('plan', 'autoplan'):
+            with patch('agent_orchestrator.engine.subprocess.Popen') as popen, patch.object(engine, 'has_commit', return_value=True):
+                popen.return_value.pid = 999999
+                run = engine.start(self.store, self.lead['id'], 'Build', kind)
+            self.store.write("UPDATE runs SET status='finished' WHERE id=?", (run,))
+            self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)", ('r-old-mediation-' + kind, self.lead['id'], 'Earlier answer', 'mediate:q-done', 'finished', time.time()))
+            self.store.question(self.lead['id'], 'Choose scope')
+            item = self.store.one('SELECT id FROM inbox WHERE closed IS NULL')
+            with patch.object(engine, 'start', return_value='r-answer') as start:
+                commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Small scope")
+                self.assertEqual(start.call_args.args[-1], kind)
+
+    def test_automatic_review_waits_for_finished_worker(self):
+        task, chat = self.worker()
+        self.store.write("INSERT INTO automatic_reviews(task,skill) VALUES(?,?)", (task, 'verification-before-completion'))
+        self.store.write("UPDATE chats SET status='running' WHERE id=?", (chat,))
+        with patch.object(engine, 'review') as review:
+            engine.pump_reviews(self.store)
+            review.assert_not_called()
+        self.store.write("UPDATE chats SET status='finished' WHERE id=?", (chat,))
+        with patch.object(engine, 'review', side_effect=ValueError('Wait for the worker before reviewing')):
+            engine.pump_reviews(self.store)
+        self.assertEqual(self.store.one('SELECT attempted FROM automatic_reviews WHERE task=?', (task,))['attempted'], 0)
+        with patch.object(engine, 'review', return_value='review') as review:
+            engine.pump_reviews(self.store)
+            engine.pump_reviews(self.store)
+            self.assertEqual(review.call_count, 1)
+
+    def question_stub(self, user_decision=False, malformed=False):
+        response = '{}' if malformed else '{"question":"Use paid transcription or a local model?"}' if user_decision else '{"answer":"Use the existing repository convention and preserve privacy."}'
+        script = STUB.replace('if "break the request into" in prompt:', '\n'.join([
+            'if "engineering lead handling a worker question" in prompt:',
+            '    final = ' + repr(response),
+            'elif "Write result.txt" in prompt and "Lead direction" not in prompt and "User decision" not in prompt:',
+            '    final = json.dumps({"question":"Which transcription approach fits the product vision?"})',
+            'elif "break the request into" in prompt:',
+        ]))
+        (self.root / 'bin/codex').write_text(script)
+
+    def wait_question(self, status):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            rows = self.store.rows('SELECT * FROM lead_questions WHERE status=?', (status,))
+            if rows:
+                return rows[0]
+            time.sleep(0.02)
+        self.fail('Question was not routed')
+
+    def test_lead_answers_worker_using_user_vision(self):
+        self.question_stub()
+        self.store.message(self.lead['id'], 'you', 'Build a privacy-first learning catalog.')
+        task, worker = self.worker()
+        item = self.wait_question('answered')
+        runs = self.store.rows('SELECT * FROM runs WHERE chat=? ORDER BY started', (worker,))
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(self.wait(runs[-1]['id'])['status'], 'finished')
+        mediation = self.store.one("SELECT * FROM runs WHERE kind LIKE 'mediate:%'")
+        self.assertIn('privacy-first learning catalog', mediation['prompt'])
+        self.assertIn('Write result.txt', mediation['prompt'])
+        self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (self.lead['id'],)), [])
+        self.assertEqual(self.store.task(task)['status'], 'needs_review')
+
+    def test_real_decision_is_answered_in_main_chat(self):
+        self.question_stub(user_decision=True)
+        task, worker = self.worker()
+        item = self.wait_question('awaiting_user')
+        inbox = self.store.one('SELECT * FROM inbox WHERE id=?', (item['inbox_id'],))
+        self.assertEqual(inbox['chat'], self.lead['id'])
+        self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (worker,)), [])
+        self.assertEqual(commands.execute(self.store, self.lead['id'], 'Use a local model.'), 'Decision sent to the worker.')
+        run = self.store.one('SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (worker,))
+        self.assertIn('Use a local model.', run['prompt'])
+        self.assertEqual(self.wait(run['id'])['status'], 'finished')
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
+
+    def test_question_recursion_budget_escalates_instead_of_looping(self):
+        task, worker = self.worker()
+        for i in range(engine.MAX_QUESTION_ROUNDS):
+            self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,created) VALUES(?,?,?,?,?,?)", (f'q-old-{i}', worker, self.lead['id'], 'Earlier question', 'answered', time.time()))
+        self.store.write("INSERT INTO lead_questions(id,worker,lead,question,created) VALUES(?,?,?,?,?)", ('q-new', worker, self.lead['id'], 'Still unclear', time.time()))
+        with patch.object(engine, 'start') as start:
+            engine.pump_questions(self.store)
+            start.assert_not_called()
+        self.assertEqual(self.store.one("SELECT status FROM lead_questions WHERE id='q-new'")['status'], 'awaiting_user')
+
+    def test_malformed_mediation_becomes_main_chat_decision(self):
+        self.question_stub(malformed=True)
+        self.worker()
+        item = self.wait_question('awaiting_user')
+        self.assertIn('Lead could not resolve', self.store.one('SELECT question FROM inbox WHERE id=?', (item['inbox_id'],))['question'])
+
+    def test_reviewer_question_resumes_review_with_evidence(self):
+        task, worker = self.worker()
+        script = STUB.replace('elif "independent reviewer" in prompt:', '\n'.join([
+            'elif "engineering lead handling a worker question" in prompt:',
+            '    final = json.dumps({"answer":"Review against the original acceptance criteria."})',
+            'elif "independent reviewer" in prompt and "Lead direction" not in prompt:',
+            '    final = json.dumps({"question":"Which acceptance criteria apply?"})',
+            'elif "independent reviewer" in prompt:',
+        ]))
+        (self.root / 'bin/codex').write_text(script)
+        first = engine.review(self.store, task, 'verification-before-completion')
+        self.assertEqual(self.wait(first)['status'], 'finished')
+        item = self.wait_question('answered')
+        run = self.store.one('SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (item['worker'],))
+        self.assertEqual(run['kind'], 'review:' + task)
+        self.assertEqual(self.wait(run['id'])['status'], 'finished')
+        self.assertEqual(self.store.one('SELECT verdict FROM reviews WHERE task=?', (task,))['verdict'], 'pass')
+        self.assertEqual(self.store.task(task)['status'], 'needs_review')
+
+    def test_numbered_decision_and_interrupted_mediation(self):
+        task, worker = self.worker()
+        self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,created) VALUES(?,?,?,?,?,?)", ('q-interrupted', worker, self.lead['id'], 'Need choice', 'routing', time.time()))
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,pid,started) VALUES(?,?,?,?,?,?,?)", ('r-interrupted', self.lead['id'], 'Question', 'mediate:q-interrupted', 'running', 999999, 0))
+        with patch.object(engine.os, 'kill', side_effect=ProcessLookupError):
+            self.assertEqual(engine.recover(self.store), 1)
+        item = self.wait_question('awaiting_user')
+        with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
+            commands.execute(self.store, self.lead['id'], f"/dismiss {item['inbox_id']}")
+        commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Keep current scope")
+        self.assertEqual(self.store.one('SELECT status FROM lead_questions WHERE id=?', (item['id'],))['status'], 'answered')
+
+    def test_recover_question_claims_before_and_after_response_start(self):
+        task, worker = self.worker()
+        for status in ('routing', 'answering'):
+            inbox_id = self.store.question(self.lead['id'], 'Choose scope') if status == 'answering' else None
+            self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,inbox_id,created) VALUES(?,?,?,?,?,?,?)", ('q-' + status, worker, self.lead['id'], 'Choose scope', status, inbox_id, time.time()))
+        engine.recover_questions(self.store)
+        self.assertEqual([item['status'] for item in self.store.rows('SELECT * FROM lead_questions')], ['awaiting_user', 'awaiting_user'])
+        item = self.store.one("SELECT * FROM lead_questions WHERE id='q-answering'")
+        self.store.write("UPDATE lead_questions SET status='answering' WHERE id=?", (item['id'],))
+        self.store.write("UPDATE inbox SET answer='Chosen scope' WHERE id=?", (item['inbox_id'],))
+        with patch('agent_orchestrator.engine.subprocess.Popen') as popen:
+            popen.return_value.pid = 999999
+            run = engine.resume_question_agent(self.store, item, 'Chosen scope')
+        self.assertEqual(self.store.one('SELECT response_run FROM lead_questions WHERE id=?', (item['id'],))['response_run'], run)
+        self.store.write("UPDATE runs SET status='finished' WHERE id=?", (run,))
+        engine.recover_questions(self.store)
+        self.assertEqual(self.store.one('SELECT status FROM lead_questions WHERE id=?', (item['id'],))['status'], 'answered')
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
+
+    def test_recovery_does_not_interrupt_live_question_handoffs(self):
+        task, worker = self.worker()
+        engine.queue_question(self.store, self.store.chat(worker), 'Choose approach')
+        item = self.store.one('SELECT * FROM lead_questions')
+        start = engine.start
+        observed = []
+        def checked_start(*args, **kwargs):
+            engine.recover_questions(self.store)
+            observed.append(self.store.one('SELECT status FROM lead_questions')['status'])
+            return start(*args, **kwargs)
+        with patch.object(engine, 'start', side_effect=checked_start), patch('agent_orchestrator.engine.subprocess.Popen') as popen, patch.object(engine, 'has_commit', return_value=True):
+            popen.return_value.pid = 999999
+            engine.pump_questions(self.store)
+        self.assertEqual(observed, ['pending'])
+        engine.recover_questions(self.store)
+        self.assertEqual(self.store.one('SELECT status FROM lead_questions')['status'], 'routing')
+        self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (self.lead['id'],)), [])
+        run = self.store.one("SELECT id FROM runs WHERE kind LIKE 'mediate:%'")['id']
+        self.store.write("UPDATE runs SET status='failed' WHERE id=?", (run,))
+        engine.recover_questions(self.store)
+        resume = engine.resume_question_agent
+        def checked_resume(*args, **kwargs):
+            engine.recover_questions(self.store)
+            self.assertEqual(self.store.one('SELECT status FROM lead_questions')['status'], 'awaiting_user')
+            return resume(*args, **kwargs)
+        with patch.object(engine, 'resume_question_agent', side_effect=checked_resume), patch('agent_orchestrator.engine.subprocess.Popen') as popen:
+            popen.return_value.pid = 999999
+            engine.answer_worker_decision(self.store, item['id'], 'Use the local approach')
+        response = self.store.one('SELECT response_run,status FROM lead_questions')
+        self.assertEqual(response['status'], 'answered')
+        self.store.write("UPDATE runs SET status='finished' WHERE id=?", (response['response_run'],))
+
+    def test_failed_lead_reply_can_be_retried_from_main_chat(self):
+        task, worker = self.worker()
+        self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,created) VALUES(?,?,?,?,?,?)", ('q-spawn', worker, self.lead['id'], 'Choose approach', 'routing', time.time()))
+        item = self.store.one("SELECT * FROM lead_questions WHERE id='q-spawn'")
+        with patch('agent_orchestrator.engine.subprocess.Popen', side_effect=OSError('fixture spawn failed')):
+            with self.assertRaises(OSError):
+                engine.resume_question_agent(self.store, item, 'Lead direction')
+        recovered = self.store.one("SELECT * FROM lead_questions WHERE id='q-spawn'")
+        self.assertEqual(recovered['status'], 'awaiting_user')
+        self.assertIsNone(recovered['response_run'])
+        self.assertEqual(self.store.chat(worker)['status'], 'failed')
+        commands.execute(self.store, self.lead['id'], 'Use the current approach')
+        recovered = self.store.one("SELECT * FROM lead_questions WHERE id='q-spawn'")
+        self.assertEqual(recovered['status'], 'answered')
+        self.assertEqual(self.wait(recovered['response_run'])['status'], 'finished')
+
+    def test_stale_inbox_can_be_dismissed_without_bypassing_verification(self):
+        number = self.store.question(self.lead['id'], 'Old missing-skill notice')
+        commands.execute(self.store, self.lead['id'], f'/dismiss {number}')
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+        number = self.store.question(self.lead['id'], 'Review required: check evidence')
+        with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
+            commands.execute(self.store, self.lead['id'], f'/dismiss {number}')
+
+    def test_all_independent_tasks_dispatch_without_concurrency_cap(self):
+        plan = {'tasks': [{'title': f'Independent task {i}', 'prompt': 'Implement', 'skill': 'implementation'} for i in range(13)]}
+        self.assertEqual(engine.import_plan(self.store, self.lead, dumps(plan)), 13)
         with patch("agent_orchestrator.engine.start", return_value="r-fixture"):
-            self.assertEqual(engine.enqueue(self.store, self.project["id"]), 3)
-            self.assertEqual(self.store.task(ids[3])["status"], "queued")
-            self.store.write("UPDATE tasks SET status='needs_review' WHERE id=?", (ids[0],))
-            self.assertEqual(engine.pump(self.store), 1)
-        branches = [task["branch"] for task in self.store.tasks()]
-        self.assertEqual(len(set(branches)), 4)
+            self.assertEqual(engine.enqueue(self.store, self.project["id"]), 13)
+            self.assertEqual(engine.pump(self.store), 0)
+        self.assertEqual(len({task['branch'] for task in self.store.tasks()}), 13)
+
+    def test_stale_queue_snapshot_does_not_block_running_task(self):
+        task_id = engine.add_task(self.store, self.project['id'], 'Work', 'implementation')
+        self.store.write("UPDATE tasks SET status='queued' WHERE id=?", (task_id,))
+        dispatch = engine.dispatch
+        def concurrent_dispatch(store, queued_id):
+            store.write("UPDATE tasks SET status='running' WHERE id=?", (queued_id,))
+            return dispatch(store, queued_id)
+        with patch.object(engine, 'dispatch', side_effect=concurrent_dispatch):
+            self.assertEqual(engine.pump(self.store), 0)
+        self.assertEqual(self.store.task(task_id)['status'], 'running')
+        self.assertEqual(self.store.rows('SELECT * FROM inbox'), [])
+
+    def test_planner_decision_remains_actionable_and_cannot_be_dismissed(self):
+        engine.import_plan(self.store, self.lead, dumps({'tasks': [], 'question': 'Keep archived items?'}))
+        item = self.store.one('SELECT * FROM inbox')
+        self.assertEqual(item['category'], 'decision')
+        with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
+            commands.execute(self.store, self.lead['id'], f"/dismiss {item['id']}")
+        with patch.object(engine, 'start', return_value='r-answer') as start:
+            commands.execute(self.store, self.lead['id'], 'Keep them')
+            self.assertEqual(start.call_args.args[2], 'Keep them')
+        self.assertIsNotNone(self.store.one('SELECT * FROM inbox')['closed'])
+
+    def test_start_has_no_global_concurrency_cap(self):
+        runs = []
+        with patch('agent_orchestrator.engine.subprocess.Popen') as popen, patch.object(engine, 'has_commit', return_value=True):
+            popen.return_value.pid = 999999
+            for i in range(11):
+                chat_id = f'agent-{i}'
+                role = 'worker' if i < 8 else 'reviewer'
+                self.store.write("INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated) VALUES(?,?,?,?,?,?,?,?,?)", (chat_id, self.project['id'], 'Agent', role, 'implementation', '', str(self.repo), time.time(), time.time()))
+                runs.append(engine.start(self.store, chat_id, 'Inspect', 'chat'))
+        self.assertEqual(len(runs), 11)
+        for run in runs:
+            self.store.write("UPDATE runs SET status='finished' WHERE id=?", (run,))
 
 
 if __name__ == "__main__":

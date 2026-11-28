@@ -43,8 +43,17 @@ class Store:
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
                 chat TEXT REFERENCES chats(id), title TEXT NOT NULL, prompt TEXT NOT NULL,
                 skill TEXT NOT NULL, skill_path TEXT NOT NULL,
+                definition_of_done TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'planned', branch TEXT, base TEXT, pr TEXT,
                 created REAL NOT NULL, updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS lead_questions (
+                id TEXT PRIMARY KEY, worker TEXT NOT NULL REFERENCES chats(id),
+                lead TEXT NOT NULL REFERENCES chats(id), question TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', inbox_id INTEGER REFERENCES inbox(id), response_run TEXT,
+                created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS automatic_reviews (
+                task TEXT PRIMARY KEY REFERENCES tasks(id), skill TEXT NOT NULL,
+                attempted INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats(id),
                 prompt TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
@@ -66,6 +75,24 @@ class Store:
                 revision TEXT NOT NULL, fingerprint TEXT NOT NULL, ts REAL NOT NULL);
         """)
 
+        if "response_run" not in {row[1] for row in self.db.execute("PRAGMA table_info(lead_questions)")}:
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                if "response_run" not in {row[1] for row in self.db.execute("PRAGMA table_info(lead_questions)")}:
+                    self.db.execute("ALTER TABLE lead_questions ADD COLUMN response_run TEXT")
+
+        if "definition_of_done" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                if "definition_of_done" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
+                    self.db.execute("ALTER TABLE tasks ADD COLUMN definition_of_done TEXT NOT NULL DEFAULT ''")
+
+        if "category" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                if "category" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
+                    self.db.execute("ALTER TABLE inbox ADD COLUMN category TEXT NOT NULL DEFAULT 'notice'")
+
     def rows(self, sql: str, args: tuple = ()) -> list[dict]:
         return [dict(row) for row in self.db.execute(sql, args)]
 
@@ -85,9 +112,9 @@ class Store:
                    (chat, role, text, time.time()))
         self.write("UPDATE chats SET updated=? WHERE id=?", (time.time(), chat))
 
-    def question(self, chat: str, text: str) -> None:
-        self.write("INSERT INTO inbox(chat,question,created) VALUES(?,?,?)",
-                   (chat, text, time.time()))
+    def question(self, chat: str, text: str, category: str = "notice") -> int:
+        return self.write("INSERT INTO inbox(chat,question,created,category) VALUES(?,?,?,?)",
+                   (chat, text, time.time(), category))
 
     def chat(self, id_: str) -> dict:
         return self.one("SELECT * FROM chats WHERE id=?", (id_,))

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Source-checkout launcher; symlink this file into a directory on PATH."""
 
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+repo = Path(__file__).resolve().parent.parent
+venv_python = repo / ".venv/bin/python"
+if venv_python.exists() and Path(sys.prefix).resolve() != (repo / ".venv").resolve():
+    os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+sys.path.insert(0, str(repo))
 from agent_orchestrator.cli import main
 
 raise SystemExit(main())
