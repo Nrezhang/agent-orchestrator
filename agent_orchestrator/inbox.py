@@ -255,7 +255,7 @@ def match_reply(items, text):
         return None, related or items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
-    if not related and not topic and re.fullmatch(r'[\w.+/-]+(?: [\w.+/-]+)*[.!]?', reply):
+    if not related and not topic:
         return None, open_ended
     return None, related
 def activity_actions(item):

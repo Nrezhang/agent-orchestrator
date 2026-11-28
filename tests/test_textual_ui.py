@@ -180,7 +180,8 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(120, 42)) as pilot:
             await pilot.pause()
             composer = app.query_one(Composer)
-            for reply in ('The engineering on call team', 'Engineering on call team.'):
+            for reply in ('The engineering on call team', 'Engineering on call team.',
+                          'Alice, Bob, and Carol.', 'ops@example.com'):
                 composer.load_text(reply)
                 composer.focus()
                 await pilot.press('enter')

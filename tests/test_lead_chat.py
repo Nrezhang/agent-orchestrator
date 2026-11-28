@@ -68,6 +68,21 @@ class LeadChat(unittest.TestCase):
                     self.assertEqual(route_reply([events], reply), (2, []))
                     self.assertEqual(route_reply([reports, events], reply), (None, [reports, events]))
 
+    def test_punctuated_unclassified_replies_need_a_question_destination(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        self.running('busy')
+        recipients = self.store.question('lead', 'Who should receive notifications?', 'decision')
+        owner = self.store.question('lead', 'Who should own the rollout?', 'decision')
+        for reply in ('Alice, Bob, and Carol.', 'ops@example.com', "Alice & Bob (on-call)",
+                      'Alice; Bob; Carol', '👩‍💻 Operations', 'Alice\nBob'):
+            with self.subTest(reply=reply):
+                result = commands.execute(self.store, 'lead', reply)
+                self.assertIn(f'/answer {recipients}', result)
+                self.assertIn(f'/answer {owner}', result)
+                self.assertIn('New message to Lead', result)
+                self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                self.assertEqual(self.store.one('SELECT count(*) n FROM inbox WHERE closed IS NULL AND answer IS NULL')['n'], 2)
+
     def test_color_answer_and_unrelated_request(self):
         self.running('busy')
         number = self.store.question('lead', 'Which color should the header use?', 'decision')
