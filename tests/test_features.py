@@ -5,12 +5,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_orchestrator import engine, features
+from agent_orchestrator import cli, engine, features
 from agent_orchestrator.store import Store, dumps
 
 
@@ -43,9 +44,9 @@ class Features(unittest.TestCase):
         self.check = [sys.executable, '-c', 'from pathlib import Path; assert Path("frontend.txt").exists() and Path("backend.txt").exists()']
         (self.store.root / 'checks.json').write_text(dumps({self.project['id']: self.check}))
         self.create_feature('f-test')
-        repairs = patch('agent_orchestrator.lead_actions.after_check_failure', side_effect=self.repair)
-        self.repair_mock = repairs.start()
-        self.addCleanup(repairs.stop)
+        self.repairs = patch('agent_orchestrator.lead_actions.after_check_failure', side_effect=self.repair)
+        self.repair_mock = self.repairs.start()
+        self.addCleanup(self.repairs.stop)
 
     def git(self, *args, cwd=None):
         return engine.git(cwd or self.repo, *args)
@@ -135,6 +136,49 @@ class Features(unittest.TestCase):
         self.assertEqual(gh.call_count, 1)
         self.assertTrue(features.feature(self.store, 'f-test')['pr'].endswith('/2'))
 
+    def test_followup_requires_the_recorded_open_pr_before_push(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        recorded = 'https://github.com/Test/Repo/pull/7#discussion'
+        self.store.write("UPDATE features SET pr=? WHERE id=?", (recorded, item['id']))
+        other = dict(url='https://github.com/test/repo/pull/8', state='OPEN', headRefName=item['branch'],
+                     baseRefName=item['target_branch'], isCrossRepository=False)
+        original_git = engine.git
+
+        def git(cwd, *args):
+            self.assertNotEqual(args[0], 'push', 'Follow-up attempted to push without its recorded PR')
+            return original_git(cwd, *args)
+
+        with patch.object(features, 'github_repo', return_value='test/repo'), patch.object(engine, 'git', side_effect=git):
+            for result in ([other], []):
+                with self.subTest(result=result), patch.object(features, 'gh', return_value=dumps(result)) as gh:
+                    with self.assertRaisesRegex(ValueError, 'recorded PR'):
+                        features.publish(self.store, item)
+                    gh.assert_called_once()
+                    self.assertEqual(features.feature(self.store, item['id'])['pr'], recorded)
+
+    def test_merge_confirmed_during_followup_publication_is_preserved(self):
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=? WHERE id=?", (url + '#issuecomment-123', item['id']))
+        original_git = engine.git
+
+        def git(cwd, *args):
+            if args[0] == 'push':
+                features.refresh_pr(self.store, url)
+                return ''
+            return original_git(cwd, *args)
+        listed = dict(url=url, state='OPEN', headRefName=item['branch'], baseRefName=item['target_branch'],
+                      isCrossRepository=False)
+        with patch.object(features, 'github_repo', return_value='test/repo'), patch.object(engine, 'git', side_effect=git), \
+                patch.object(features, 'gh', side_effect=[dumps([listed]), dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})]):
+            features.advance(self.store, item['id'])
+        self.assertEqual(features.feature(self.store, item['id'])['status'], 'merged')
+        self.assertEqual(self.store.one("SELECT state FROM pull_requests WHERE url=?", (url,))['state'], 'MERGED')
+
     def test_dirty_worker_and_stale_evidence_cannot_publish(self):
         _, cwd = self.worker('frontend')
         self.worker('backend')
@@ -182,6 +226,198 @@ class Features(unittest.TestCase):
         review.assert_not_called()
         gh.assert_not_called()
         self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
+
+    def test_reopening_pr_allows_retry_of_failed_followup_check(self):
+        self.worker('frontend')
+        self.worker('backend')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=?,check_command=? WHERE id='f-test'",
+                         (url, dumps([sys.executable, '-c', 'raise SystemExit(1)'])))
+        failed = self.integrate()
+        self.assertEqual(failed['status'], 'blocked')
+        with patch.object(features, 'gh', side_effect=['{"state":"CLOSED"}', '{"state":"OPEN"}']):
+            features.refresh_pr(self.store, url)
+            self.assertEqual(features.retry(self.store, 'f-test'), url)
+            self.store.write("UPDATE pull_requests SET attempted=0 WHERE url=?", (url,))
+            features.refresh_pr(self.store, url)
+        reopened = features.feature(self.store, 'f-test')
+        self.assertEqual((reopened['status'], reopened['error']), ('blocked', failed['error']))
+        with patch.object(engine, 'review', side_effect=self.review) as review:
+            features.retry(self.store, 'f-test')
+        task = failed['integration_task']
+        checks = self.store.rows("SELECT exit_code FROM checks WHERE task=? ORDER BY id", (task,))
+        self.assertEqual([check['exit_code'] for check in checks], [1, 0])
+        review.assert_called_once_with(self.store, task, 'qa')
+
+    def test_integration_repair_finishing_after_merge_reconciles_feature(self):
+        from agent_orchestrator.lead_actions import after_worker
+
+        self.worker('frontend')
+        self.worker('backend')
+        task = self.integrate()['integration_task']
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=?,status='repairing' WHERE id='f-test'", (url,))
+        self.store.write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+            VALUES('repair',?,'Repair integration','chat','running',?)""",
+                         (self.store.task(task)['chat'], time.time()))
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+        self.assertEqual(features.retry(self.store, 'f-test'), url)
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'repairing')
+        self.store.write("UPDATE runs SET status='finished' WHERE id='repair'")
+        with patch.object(engine, 'verify') as verify, patch.object(engine, 'review') as review:
+            after_worker(self.store, task)
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'merged')
+        verify.assert_not_called()
+        review.assert_not_called()
+
+    def test_pr_closes_while_followup_integration_check_is_running(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from agent_orchestrator.textual_ui import read_state
+
+        self.repairs.stop()
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        chat = self.store.task(item['integration_task'])['chat']
+        url = 'https://github.com/test/repo/pull/7'
+        started, release = self.root / 'started', self.root / 'release'
+        check = [sys.executable, '-c', """
+import sys, time
+from pathlib import Path
+Path(sys.argv[1]).touch()
+deadline = time.monotonic() + 10
+while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+print('follow-up check failed')
+sys.exit(1)
+""", str(started), str(release)]
+        self.store.write("UPDATE features SET status='building',pr=?,check_command=? WHERE id=?",
+                         (url, dumps(check), item['id']))
+
+        def integrate():
+            worker_store = Store(self.store.root)
+            try:
+                features.advance(worker_store, item['id'])
+            finally:
+                worker_store.close()
+
+        with ThreadPoolExecutor(1) as pool, patch.object(engine, 'start') as start:
+            result = pool.submit(integrate)
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and not result.done() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(started.exists())
+                with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+                    features.refresh_pr(self.store, url)
+                self.assertEqual(features.feature(self.store, item['id'])['status'], 'integrating')
+                self.assertEqual(read_state(self.store.root, chat, {})['selected'], chat)
+            finally:
+                release.touch()
+            result.result(timeout=5)
+            start.assert_not_called()
+        finished = features.feature(self.store, item['id'])
+        self.assertEqual(finished['status'], 'closed')
+        self.assertIn('Combined feature check failed', finished['error'])
+        self.assertEqual(read_state(self.store.root, chat, {})['selected'], self.lead['id'])
+        self.assertEqual(self.store.one("SELECT exit_code FROM checks WHERE task=? ORDER BY id DESC LIMIT 1",
+                                        (item['integration_task'],))['exit_code'], 1)
+
+    def test_merged_pr_suppresses_conflict_repair_and_retains_findings(self):
+        self.repairs.stop()
+        self.worker('frontend', 'shared.txt', 'front')
+        self.worker('backend', 'shared.txt', 'back')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=? WHERE id='f-test'", (url,))
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+        with patch.object(engine, 'start') as start:
+            item = self.integrate()
+        start.assert_not_called()
+        self.assertEqual(item['status'], 'merged')
+        self.assertIn('Merge conflicts in:\nshared.txt', item['error'])
+        self.assertIn('UU shared.txt', self.git('status', '--porcelain', cwd=self.store.root / 'worktrees/f-test'))
+
+    def test_retry_of_blocked_feature_with_closed_pr_starts_no_work(self):
+        self.worker('frontend')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET status='publishing',pr=? WHERE id='f-test'", (url,))
+        with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+            features.refresh_pr(self.store, url)
+        features.block(self.store, features.feature(self.store, 'f-test'), 'publication failed')
+        self.assertEqual(features.feature(self.store, 'f-test')['status'], 'closed')
+        # A previous publication may already have left the two ledger records out of sync.
+        self.store.write("UPDATE features SET status='blocked' WHERE id='f-test'")
+        with patch.object(engine, 'verify') as verify, patch.object(engine, 'review') as review, \
+                patch.object(engine, 'pump') as pump:
+            self.assertEqual(features.retry(self.store, 'f-test'), url)
+            verify.assert_not_called()
+            review.assert_not_called()
+            pump.assert_not_called()
+        item = features.feature(self.store, 'f-test')
+        self.assertEqual((item['status'], item['error']), ('closed', 'publication failed'))
+
+    def test_interrupted_and_overlapping_checks_release_only_their_own_marker(self):
+        chat = self.lead['id']
+        with self.store.checking(chat):
+            with self.assertRaises(OSError), self.store.checking(chat):
+                self.assertEqual(len(self.store.rows("SELECT id FROM active_checks")), 2)
+                raise OSError('check failed to start')
+            subprocess.run([sys.executable, '-c', """
+import os, sys
+from pathlib import Path
+from agent_orchestrator.store import Store
+with Store(Path(sys.argv[1])).checking(sys.argv[2]):
+    os._exit(0)
+""", str(self.store.root), chat], check=True)
+            # Simulate the dead owner's PID having been assigned to this still-live process.
+            self.store.write("UPDATE active_checks SET pid=?", (os.getpid(),))
+            self.assertEqual(len(self.store.rows("SELECT id FROM active_checks")), 2)
+            self.store.clear_interrupted_checks()
+            self.assertEqual(self.store.rows("SELECT pid FROM active_checks"), [{'pid': os.getpid()}])
+        self.assertEqual(self.store.rows("SELECT id FROM active_checks"), [])
+
+    def test_restart_and_retry_reconcile_only_abandoned_feature_operations(self):
+        from agent_orchestrator.textual_ui import read_state
+
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        chat = self.store.task(item['integration_task'])['chat']
+        url = 'https://github.com/test/repo/pull/9'
+        live_task, _ = self.worker('followup')
+        live_chat = self.store.task(live_task)['chat']
+        self.create_feature('f-live', status='integrating')
+        self.store.write("UPDATE tasks SET feature=NULL WHERE id=?", (live_task,))
+        self.store.write("UPDATE features SET pr=?,status='publishing' WHERE id='f-test'", (url,))
+        self.store.write("UPDATE features SET pr=?,integration_task=? WHERE id='f-live'", (url, live_task))
+        self.create_feature('f-unknown', status='integrating')
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        with features.locked(self.store, 'f-live') as acquired, features.monitor_prs(self.store.root):
+            self.assertTrue(acquired)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if (features.feature(self.store, 'f-test')['status'] == 'merged' and
+                        features.feature(self.store, 'f-unknown')['status'] == 'blocked'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(features.feature(self.store, 'f-unknown')['status'], 'blocked')
+            self.assertEqual(features.feature(self.store, 'f-test')['status'], 'merged')
+            self.assertEqual(features.feature(self.store, 'f-live')['status'], 'integrating')
+            visible = {c['id'] for c in read_state(self.store.root, live_chat, {})['chats']}
+            self.assertIn(live_chat, visible)
+            self.assertNotIn(chat, visible)
+            with self.assertRaisesRegex(ValueError, 'already running'):
+                features.retry(self.store, 'f-live')
+        self.assertEqual(features.retry(self.store, 'f-live'), url)
+        self.assertEqual(features.feature(self.store, 'f-live')['status'], 'merged')
+        self.assertEqual(read_state(self.store.root, live_chat, {})['selected'], self.lead['id'])
 
     def test_retry_cannot_race_active_feature(self):
         with features.locked(self.store, 'f-test'):
@@ -238,6 +474,13 @@ class Features(unittest.TestCase):
         with patch.object(features, 'github_repo', return_value='test/repo'), \
                 patch.object(features, 'gh', return_value=dumps({'state': 'OPEN'})):
             self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+        self.store.write("UPDATE pull_requests SET attempted=0")
+        with patch.object(features, 'gh', return_value=dumps({'state': 'CLOSED'})) as lookup:
+            self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+            self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+            self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(features.feature(self.store, 'f-dependent')['status'], 'waiting')
+        self.store.write("UPDATE pull_requests SET attempted=0")
         with patch.object(features, 'github_repo', return_value='test/repo'), \
                 patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': merged}})):
             self.assertTrue(features.release_dependencies(self.store, 'f-dependent'))
@@ -246,6 +489,74 @@ class Features(unittest.TestCase):
         self.assertEqual(dependent['status'], 'building')
         self.assertEqual(self.store.task(waiting_task)['base'], merged)
         self.assertEqual(self.store.task(waiting_task)['status'], 'planned')
+
+    def test_idle_monitor_reconciles_published_pr_and_preserves_confirmation(self):
+        url = 'https://github.com/test/repo/pull/9'
+        self.store.write("UPDATE features SET pr=?,status='pr_open'", (url,))
+        def wait_for_state(expected):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if self.store.rows("SELECT state FROM pull_requests WHERE url=?", (url,)) == [{'state': expected}]:
+                    return
+                time.sleep(.01)
+            self.fail(f'Idle PR monitor never recorded {expected}')
+
+        with patch.object(features, 'PR_REFRESH_SECONDS', .1), patch.object(features, 'gh',
+                side_effect=[dumps({'state': 'OPEN'}), dumps({'state': 'CLOSED'})]) as gh:
+            with features.monitor_prs(self.store.root):
+                wait_for_state('OPEN')
+                wait_for_state('CLOSED')
+            self.assertEqual(gh.call_count, 2)
+            gh.assert_called_with(self.store.root, 'pr', 'view', url, '--json', 'state,mergeCommit')
+        restarted = Store(self.store.root)
+        self.addCleanup(restarted.close)
+        self.assertEqual(features.feature(restarted, 'f-test')['status'], 'closed')
+        with patch.object(features, 'gh', side_effect=ValueError('offline')) as failed:
+            features.refresh_pr(restarted, url)
+            failed.assert_not_called()
+            restarted.write("UPDATE pull_requests SET attempted=0")
+            with self.assertRaisesRegex(ValueError, 'offline'):
+                features.refresh_pr(restarted, url)
+            features.refresh_pr(restarted, url)
+            failed.assert_called_once()
+        self.assertEqual(restarted.one("SELECT state FROM pull_requests")['state'], 'CLOSED')
+
+    def test_restart_consolidates_legacy_cached_pr_aliases(self):
+        canonical = 'https://github.com/test/repo/pull/9'
+        self.store.write("PRAGMA user_version=0")
+        self.store.write("INSERT INTO pull_requests VALUES(?, 'CLOSED', NULL, 1)",
+                         ('https://github.com/Test/Repo/pull/9',))
+        self.store.write("INSERT INTO pull_requests VALUES(?, NULL, NULL, ?)", (canonical, time.time()))
+        reopened = Store(self.store.root)
+        self.addCleanup(reopened.close)
+        with patch.object(features, 'gh', side_effect=AssertionError('alias bypassed throttle')):
+            features.refresh_pr(reopened, canonical + '#issuecomment-123')
+        self.assertEqual(reopened.rows("SELECT url,state FROM pull_requests"),
+                         [{'url': canonical, 'state': 'CLOSED'}])
+
+    def test_web_monitor_invalidates_edited_verified_worktree(self):
+        task, cwd = self.worker('frontend')
+        initial_check = threading.Event()
+        revalidate = Store.revalidate_tasks
+
+        def check(store):
+            revalidate(store)
+            initial_check.set()
+
+        def dashboard(*args, **kwargs):
+            self.assertTrue(initial_check.wait(4))
+            self.assertEqual(self.store.task(task)['status'], 'verified')
+            (cwd / 'frontend.txt').write_text('edited after passing review')
+            until = time.monotonic() + 4
+            while self.store.task(task)['status'] == 'verified' and time.monotonic() < until:
+                time.sleep(.02)
+            board = self.store.snapshot(verify=False)
+            self.assertEqual(next(t['status'] for t in board['tasks'] if t['id'] == task), 'needs_review')
+
+        with patch.dict(os.environ, {'AGENT_ORCHESTRATOR_HOME': str(self.store.root)}), \
+                patch.object(Store, 'revalidate_tasks', check), patch.object(features, 'PR_REFRESH_SECONDS', .05), \
+                patch.object(cli.web, 'serve', dashboard):
+            self.assertEqual(cli.main(['web']), 0)
 
     def test_only_configured_argument_lists_are_checks(self):
         self.assertEqual(features.check_command(self.store, self.project['id']), self.check)
