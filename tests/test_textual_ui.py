@@ -245,6 +245,40 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.pending_images(), [missing])
             self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
 
+    async def test_image_filenames_and_errors_render_without_terminal_controls(self):
+        from textual.events import Paste
+        from textual.widgets import OptionList, Static
+
+        image = Path(self.temp.name) / '\x1b[31mscreen\x1b[0m\x07.png'
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background',
+                   side_effect=ValueError('Unreadable image: ' + image.name)) as send:
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('Use this screenshot as the layout reference')
+                composer.post_message(Paste(image.as_uri()))
+                await pilot.pause()
+                options = app.query_one('#images', OptionList)
+                self.assertEqual(str(options.get_option_at_index(0).prompt), 'Remove · screen .png')
+                rows = '\n'.join(options.render_line(y).text for y in range(options.size.height))
+                self.assertIn('Remove · screen .png', rows)
+                self.assertNotIn('\x1b', rows)
+                self.assertNotIn('\x07', rows)
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                send.assert_called_once_with(app.root, 'lead',
+                                             'Use this screenshot as the layout reference', [image])
+                notice = app.query_one('#notice', Static)
+                self.assertEqual(str(notice.render()), 'Could not send: Unreadable image: screen .png')
+                rows = '\n'.join(notice.render_line(y).text for y in range(notice.size.height))
+                self.assertIn('Unreadable image: screen .png', rows)
+                self.assertNotIn('\x1b', rows)
+                self.assertNotIn('\x07', rows)
+                self.assertEqual(app.pending_images(), [image])
+                self.assertEqual(composer.text, 'Use this screenshot as the layout reference')
+
     async def test_inbox_shows_retry_for_failed_image_delivery(self):
         from agent_orchestrator import lead_chat
 

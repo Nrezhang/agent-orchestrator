@@ -363,7 +363,7 @@ class OverseerApp(App):
 
     def render_images(self):
         options = self.query_one('#images', OptionList)
-        options.clear_options().add_options(Text('Remove · ' + path.name) for path in self.pending_images())
+        options.clear_options().add_options(Text('Remove · ' + clean(path.name)) for path in self.pending_images())
         options.display = bool(self.pending_images())
         if options.display:
             options.highlighted = 0
@@ -633,7 +633,7 @@ class OverseerApp(App):
             if active:
                 composer.load_text(self.drafts[draft_key])
                 self.render_images()
-            self.query_one('#notice', Static).update('Could not send: ' + str(exc))
+            self.query_one('#notice', Static).update('Could not send: ' + clean(str(exc)))
         finally:
             self.sending = False
             for button in self.query('#send'):
