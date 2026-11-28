@@ -18,7 +18,8 @@ from textual.strip import Strip
 from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
-from .graph import agent_tree
+from .store import pr_url
+from .graph import active_tree
 from .inbox import present
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
@@ -74,6 +75,7 @@ class ConversationLog(RichLog):
 def read_state(root: Path, selected: str, revisions: dict, project: str | None = None) -> dict:
     """Read a consistent snapshot on a worker thread, without migrations or verification."""
     db = sqlite3.connect((root / 'orchestrator.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)
+    db.create_function('pr_url', 1, pr_url, deterministic=True)
     db.row_factory = sqlite3.Row
     try:
         db.execute('BEGIN')
@@ -85,8 +87,9 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
             if not projects:
                 return {'chats': []}
             project = launch_chat[0] if launch_chat else projects[0]['id']
-        chats = agent_tree(rows("""SELECT c.*, p.name project_name FROM chats c JOIN projects p
-                                   ON p.id=c.project WHERE c.project=? ORDER BY c.created""", (project,)))
+        project_chats = rows("""SELECT c.*, p.name project_name FROM chats c JOIN projects p
+                                ON p.id=c.project WHERE c.project=? ORDER BY c.created""", (project,))
+        chats = active_tree(db, project_chats)
         if not chats:
             return {'chats': []}
         chat = next((c for c in chats if c['id'] == selected), chats[0])
@@ -111,7 +114,7 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
                 'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE chat=? GROUP BY chat', (lead['id'],)),
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
-                'questions': present(inbox, chats, tasks, rows('SELECT * FROM lead_questions WHERE lead=?', (lead['id'],)))}
+                'questions': present(inbox, project_chats, tasks, rows('SELECT * FROM lead_questions WHERE lead=?', (lead['id'],)))}
     finally:
         db.close()
 
