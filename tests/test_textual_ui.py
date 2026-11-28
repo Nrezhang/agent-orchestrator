@@ -122,9 +122,15 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                         "skill": "textual-tui", "definition_of_done": "Verify the CSV round trip"}]}]}))
         example = '{"question":"Color?", "response":"Blue", "examples":["sky"]}'
         self.store.message("frontend", "agent", example)
+        geojson = json.dumps({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "id": "park", "properties": {},
+             "geometry": {"type": "Point", "coordinates": [12, 34]}}]}, indent=2)
+        self.store.message("frontend", "agent", geojson)
+        review = '{"verdict":"fail","findings":["Missing default color"]}'
+        self.store.message("lead", "desk", "Color review (c-review) finished.\n" + review)
         blank_error = "{'message': '', 'code': 'quota_exceeded'}"
         self.store.message("frontend", "error", blank_error)
-        self.store.message("frontend", "agent", '{"verdict":"fail","findings":["Missing default color"]}')
+        self.store.message("frontend", "agent", review)
         self.store.message("frontend", "tool", event_text({
             "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
         self.store.message("frontend", "tool", event_text({
@@ -146,6 +152,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 for pane in (lead, worker):
                     self.assertIn(reply, pane)
                     self.assertNotIn(encoded, pane)
+                self.assertIn("Color review finished.\nChanges needed\n• Missing default color", lead)
+                self.assertNotIn(review, lead)
+                self.assertIn(geojson, worker)
                 for snippet in (literal, "Which color?", "• Sky blue", "• Mint", "Color picker",
                                 "Use the saved palette?", "Shows the chosen color", "Depends on: Palette", "• Build picker",
                                 "Scope: Export chosen colors", "Definition of done: Verify the CSV round trip"):

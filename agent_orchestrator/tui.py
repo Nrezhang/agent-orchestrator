@@ -70,6 +70,10 @@ def wrap(text: str, columns: int) -> list[str]:
 
 def desk_text(text: str) -> str:
     """Present useful system feedback without runner IDs or skill paths."""
+    heading, newline, body = text.partition("\n")
+    if newline and re.fullmatch(r".+ \([\w-]+\) finished\.", heading):
+        heading = re.sub(r" \(c-[\w-]+\) finished\.$", " finished.", heading)
+        return heading + newline + agent_text(body)
     if text.startswith("0 tasks added."):
         return ""
     if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text.startswith("Using ") or text == "Workspace assistant | current folder":
@@ -111,12 +115,19 @@ def agent_text(text: str) -> str:
             sections.append("\n".join("• " + option["label"] for option in options))
         if not (plan.get("features") or plan.get("tasks")):
             return "\n\n".join(sections)
-    if "verdict" in plan:
-        heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed" if plan["verdict"] == "pass" else "Review update"
-        findings = plan.get("findings", [])
-        return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if isinstance(findings, list) and findings else "")
+    if (set(plan) == {"verdict", "findings"} and plan["verdict"] in ("pass", "fail")
+            and isinstance(plan["findings"], list)):
+        heading = "Changes needed" if plan["verdict"] == "fail" else "Review passed"
+        findings = plan["findings"]
+        return heading + ("\n" + "\n".join("• " + str(item) for item in findings) if findings else "")
     if isinstance(plan.get("features"), list):
         groups = plan["features"]
+        if not set(plan) <= {"features", "review_skill", "summary", "question", "options"}:
+            return text
+        for group in groups:
+            if (not isinstance(group, dict) or not isinstance(group.get("id") or group.get("title"), str)
+                    or not isinstance(group.get("tasks"), list)):
+                return text
     elif sections and any(isinstance(plan.get(key), list) for key in ("tasks", "searches", "installs")):
         groups = [plan]
     else:
