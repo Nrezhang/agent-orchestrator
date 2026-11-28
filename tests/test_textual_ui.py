@@ -490,8 +490,9 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         nested = '[' * 1100 + '0' + ']' * 1100
         self.assertEqual(desk_text(nested), nested)
         self.assertEqual(agent_text(nested), nested)
-        question = json.dumps({'question': 'Choose?', 'options': nested})
-        self.assertEqual(agent_text(question), question)
+        question = json.dumps({'question': 'Choose?', 'options': []})
+        with patch('agent_orchestrator.tui.choices', side_effect=RecursionError):
+            self.assertEqual(agent_text(question), question)
         for role, prefix in (('tool', 'Changes: '), ('check', 'exit 1: ')):
             for details in (False, True):
                 self.assertEqual(activity_text(role, prefix + nested, details), prefix + nested)

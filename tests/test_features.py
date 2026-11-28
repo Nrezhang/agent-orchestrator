@@ -688,6 +688,24 @@ with Store(Path(sys.argv[1])).checking(sys.argv[2]):
         with self.assertRaisesRegex(ValueError, 'argument list'):
             features.check_command(self.store, self.project['id'])
 
+    def test_rechecking_verified_evidence_cannot_prevent_invalidation(self):
+        task, cwd = self.worker('frontend')
+        original = self.store.task(task)
+        valid = engine.fingerprint(cwd)
+        fingerprint = engine.fingerprint
+
+        def changed(directory):
+            # Another reader finishes validating the old source during this check.
+            with patch.object(engine, 'fingerprint', return_value=valid):
+                self.assertTrue(engine.certify(self.store, task))
+            self.assertEqual(self.store.task(task)['updated'], original['updated'])
+            return fingerprint(directory)
+
+        (Path(cwd) / 'frontend.txt').write_text('Changed after verification')
+        with patch.object(engine, 'fingerprint', side_effect=changed):
+            self.assertFalse(engine.certify(self.store, task))
+        self.assertEqual(self.store.task(task)['status'], 'needs_review')
+
     def test_retry_fills_missing_member_checks_without_manual_verify(self):
         first, _ = self.worker('frontend')
         second, _ = self.worker('backend')

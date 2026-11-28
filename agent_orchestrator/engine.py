@@ -330,7 +330,9 @@ def certify(store: Store, task_id: str, *, revalidate: bool = False) -> bool:
     valid = bool(check and review and check[0]["exit_code"] == 0 and review[0]["verdict"] == "pass" and
                  all(row["revision"] == head and row["fingerprint"] == fp for row in (check[0], review[0])))
     if valid and not revalidate:
-        store.write("UPDATE tasks SET status='verified',updated=? WHERE id=?", (time.time(), task_id))
+        # Rechecking valid evidence must not defeat concurrent stale-evidence invalidation.
+        store.write("UPDATE tasks SET status='verified',updated=? WHERE id=? AND updated=? AND status!='verified'",
+                    (time.time(), task_id, task['updated']))
         store.write("UPDATE inbox SET closed=? WHERE chat=? AND question LIKE 'Review required:%'",
                     (time.time(), task["chat"]))
     elif not valid and task["status"] == "verified":
