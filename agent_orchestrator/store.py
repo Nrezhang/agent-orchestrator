@@ -29,6 +29,28 @@ def data_dir() -> Path:
     return Path(os.environ.get("AGENT_ORCHESTRATOR_HOME") or base / "agent-orchestrator")
 
 
+@contextmanager
+def locked(store, key, wait=False, remove_on_release=False):
+    import fcntl
+    directory = store.root / "locks"
+    directory.mkdir(exist_ok=True)
+    # IDs come from the ledger; hash them before using them as filenames.
+    import hashlib
+    path = directory / (hashlib.sha256(key.encode()).hexdigest() + ".lock")
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if remove_on_release:
+                path.unlink(missing_ok=True)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 class Store:
     """Small transactional repository; each process owns its connection."""
 
@@ -182,21 +204,20 @@ class Store:
 
     @contextmanager
     def checking(self, chat: str):
-        check_id = uid("check-")
-        self.write("INSERT INTO active_checks(id,chat,pid) VALUES(?,?,?)", (check_id, chat, os.getpid()))
-        try:
-            yield
-        finally:
-            self.write("DELETE FROM active_checks WHERE id=?", (check_id,))
+        check_id = "check-" + uuid.uuid4().hex
+        # Publish the marker only after acquiring its unique lock.
+        with locked(self, check_id, wait=True, remove_on_release=True):
+            self.write("INSERT INTO active_checks(id,chat,pid) VALUES(?,?,?)", (check_id, chat, os.getpid()))
+            try:
+                yield
+            finally:
+                self.write("DELETE FROM active_checks WHERE id=?", (check_id,))
 
     def clear_interrupted_checks(self):
-        for check in self.rows("SELECT id,pid FROM active_checks"):
-            try:
-                os.kill(check["pid"], 0)
-            except ProcessLookupError:
-                self.write("DELETE FROM active_checks WHERE id=?", (check["id"],))
-            except PermissionError:
-                continue
+        for check in self.rows("SELECT id FROM active_checks"):
+            with locked(self, check["id"], remove_on_release=True) as acquired:
+                if acquired:
+                    self.write("DELETE FROM active_checks WHERE id=?", (check["id"],))
 
     def revalidate_tasks(self) -> None:
         from .engine import certify

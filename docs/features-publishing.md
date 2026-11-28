@@ -123,6 +123,11 @@ workers, the integration worker, and their reviewers. Standalone tasks use the
 PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
 all identify the same PR and share its lookup limit.
 Agents stay visible while they have an active run, a check in progress, or an unanswered question.
+At startup, during polling, and on retry, Overseer checks the feature lock.
+An abandoned integration or publication takes its confirmed terminal PR state,
+or becomes blocked for retry if the PR is open or unknown. The OS also releases
+each check’s lock when its process exits, so PID reuse cannot keep a worker visible.
+
 The integration worker also stays visible while Overseer merges changes, runs
 the combined check, or publishes the PR. If the PR closes or merges during
 integration and a conflict or failed check prevents completion, the feature

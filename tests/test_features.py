@@ -320,17 +320,60 @@ sys.exit(1)
             with self.assertRaises(OSError), self.store.checking(chat):
                 self.assertEqual(len(self.store.rows("SELECT id FROM active_checks")), 2)
                 raise OSError('check failed to start')
-            self.store.write("INSERT INTO active_checks VALUES('interrupted',?,?)", (chat, os.getpid() + 1))
-
-            def probe(pid, signal):
-                self.assertEqual(signal, 0)
-                if pid != os.getpid():
-                    raise ProcessLookupError
-
-            with patch('os.kill', side_effect=probe):
-                self.store.clear_interrupted_checks()
+            subprocess.run([sys.executable, '-c', """
+import os, sys
+from pathlib import Path
+from agent_orchestrator.store import Store
+with Store(Path(sys.argv[1])).checking(sys.argv[2]):
+    os._exit(0)
+""", str(self.store.root), chat], check=True)
+            # Simulate the dead owner's PID having been assigned to this still-live process.
+            self.store.write("UPDATE active_checks SET pid=?", (os.getpid(),))
+            self.assertEqual(len(self.store.rows("SELECT id FROM active_checks")), 2)
+            self.store.clear_interrupted_checks()
             self.assertEqual(self.store.rows("SELECT pid FROM active_checks"), [{'pid': os.getpid()}])
         self.assertEqual(self.store.rows("SELECT id FROM active_checks"), [])
+
+    def test_restart_and_retry_reconcile_only_abandoned_feature_operations(self):
+        from agent_orchestrator.textual_ui import read_state
+
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        chat = self.store.task(item['integration_task'])['chat']
+        url = 'https://github.com/test/repo/pull/9'
+        live_task, _ = self.worker('followup')
+        live_chat = self.store.task(live_task)['chat']
+        self.create_feature('f-live', status='integrating')
+        self.store.write("UPDATE tasks SET feature=NULL WHERE id=?", (live_task,))
+        self.store.write("UPDATE features SET pr=?,status='publishing' WHERE id='f-test'", (url,))
+        self.store.write("UPDATE features SET pr=?,integration_task=? WHERE id='f-live'", (url, live_task))
+        self.create_feature('f-unknown', status='integrating')
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        with features.locked(self.store, 'f-live') as acquired, features.monitor_prs(self.store.root):
+            self.assertTrue(acquired)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if (features.feature(self.store, 'f-test')['status'] == 'merged' and
+                        features.feature(self.store, 'f-unknown')['status'] == 'blocked'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(features.feature(self.store, 'f-unknown')['status'], 'blocked')
+            self.assertEqual(features.feature(self.store, 'f-test')['status'], 'merged')
+            self.assertEqual(features.feature(self.store, 'f-live')['status'], 'integrating')
+            visible = {c['id'] for c in read_state(self.store.root, live_chat, {})['chats']}
+            self.assertIn(live_chat, visible)
+            self.assertNotIn(chat, visible)
+            with self.assertRaisesRegex(ValueError, 'already running'):
+                features.retry(self.store, 'f-live')
+        self.assertEqual(features.retry(self.store, 'f-live'), url)
+        self.assertEqual(features.feature(self.store, 'f-live')['status'], 'merged')
+        self.assertEqual(read_state(self.store.root, live_chat, {})['selected'], self.lead['id'])
 
     def test_retry_cannot_race_active_feature(self):
         with features.locked(self.store, 'f-test'):

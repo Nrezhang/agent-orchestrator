@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import engine
-from .store import Store, dumps, pr_url, uid
+from .store import Store, dumps, locked, pr_url, uid
 
 
 def check_command(store, project_id):
@@ -29,26 +29,6 @@ def check_command(store, project_id):
 
 def feature(store, feature_id):
     return store.one("SELECT * FROM features WHERE id=?", (feature_id,))
-
-
-@contextmanager
-def locked(store, feature_id, wait=False):
-    import fcntl
-    directory = store.root / "locks"
-    directory.mkdir(exist_ok=True)
-    # IDs come from the ledger; hash them before using them as filenames.
-    import hashlib
-    path = directory / (hashlib.sha256(feature_id.encode()).hexdigest() + ".lock")
-    with path.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def block(store, item, error):
@@ -246,7 +226,17 @@ def refresh_pr(store, url):
                             (state, oid, url, now)).rowcount:
             status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}[state]
             store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr_url(pr)=? AND status!=?
-                AND status IN ('pr_open','merged','closed')""", (status, now, url, status))
+                AND (status IN ('pr_open','merged','closed') OR (status='blocked' AND ?!='OPEN'))""",
+                (status, now, url, status, state))
+
+
+def _recover_operation(store, feature_id):
+    """Called under the feature lock, so any recorded synchronous operation has ended."""
+    store.db.execute("""UPDATE features SET status=COALESCE(
+            (SELECT lower(state) FROM pull_requests WHERE url=pr_url(features.pr)
+             AND state IN ('CLOSED','MERGED')), 'blocked'),
+        error=CASE WHEN error='' THEN 'Interrupted during feature ' || status ELSE error END,
+        updated=? WHERE id=? AND status IN ('integrating','publishing')""", (time.time(), feature_id))
 
 
 @contextmanager
@@ -259,6 +249,11 @@ def monitor_prs(root, *, revalidate_tasks=False):
             while not stop.is_set():
                 try:
                     store.clear_interrupted_checks()
+                    for item in store.rows("SELECT id FROM features WHERE status IN ('integrating','publishing')"):
+                        with locked(store, item["id"]) as acquired:
+                            if acquired:
+                                with store.db:
+                                    _recover_operation(store, item["id"])
                     if revalidate_tasks:
                         store.revalidate_tasks()
                     for item in store.rows("""SELECT pr FROM features WHERE pr IS NOT NULL
@@ -344,6 +339,7 @@ def retry(store, feature_id):
             raise ValueError("Feature integration or publication is already running")
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
+            _recover_operation(store, feature_id)
             terminal = store.rows("""SELECT f.pr, lower(p.state) status FROM features f
                 JOIN pull_requests p ON p.url=pr_url(f.pr) WHERE f.id=? AND p.state IN ('CLOSED','MERGED')""",
                                   (feature_id,))
