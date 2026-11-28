@@ -20,7 +20,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
 from .graph import agent_tree
-from .inbox import present, route_reply
+from .inbox import present, question_preview, route_reply
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
 
@@ -64,7 +64,7 @@ class ReplyDestination(ModalScreen):
     def compose(self):
         with Vertical():
             yield Label('Where should this reply go?')
-            yield OptionList(*(Text(f"#{q['id']} {q['question'].splitlines()[0][:100]}") for q in self.questions),
+            yield OptionList(*(Text(f"#{q['id']} {question_preview(q)}") for q in self.questions),
                              'New message to Lead')
 
     def on_option_list_option_selected(self, event):

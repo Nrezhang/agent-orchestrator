@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import engine, skills, lead_chat, features, planning
 from .store import Store, dumps
-from .inbox import option_value, route_reply
+from .inbox import option_value, question_preview, route_reply
 
 HELP = """Describe work in the lead chat, or use:
 /bootstrap                 install find-skills using npx skills add
@@ -59,7 +59,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
                 return answer_item(store, chat, number, line)
             if matches:
                 return "Which question is this for?\n" + "\n".join(
-                    f"#{q['id']} {q['question'].splitlines()[0]} (/answer {q['id']} TEXT)" for q in matches
+                    f"#{q['id']} {question_preview(q)} (/answer {q['id']} TEXT)" for q in matches
                 ) + "\nNew message to Lead: /run TEXT"
         return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
     cmd, _, tail = line.partition(" ")

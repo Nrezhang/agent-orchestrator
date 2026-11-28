@@ -422,8 +422,8 @@ class Workflow(unittest.TestCase):
             engine.pump_reviews(self.store)
             self.assertEqual(review.call_count, 1)
 
-    def question_stub(self, user_decision=False, malformed=False):
-        response = '{}' if malformed else '{"question":"Use paid transcription or a local model?"}' if user_decision else '{"answer":"Use the existing repository convention and preserve privacy."}'
+    def question_stub(self, user_decision=None, malformed=False):
+        response = '{}' if malformed else json.dumps({"question": user_decision}) if user_decision else '{"answer":"Use the existing repository convention and preserve privacy."}'
         script = STUB.replace('if "break the request into" in prompt:', '\n'.join([
             'if "engineering lead handling a worker question" in prompt:',
             '    final = ' + repr(response),
@@ -457,7 +457,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.task(task)['status'], 'needs_review')
 
     def test_real_decision_is_answered_in_main_chat(self):
-        self.question_stub(user_decision=True)
+        self.question_stub(user_decision='Use paid transcription or a local model?')
         task, worker = self.worker()
         item = self.wait_question('awaiting_user')
         inbox = self.store.one('SELECT * FROM inbox WHERE id=?', (item['inbox_id'],))
@@ -468,6 +468,18 @@ class Workflow(unittest.TestCase):
         self.assertIn('Use a local model.', run['prompt'])
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
         self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (item['inbox_id'],))['closed'])
+
+    def test_command_reply_resumes_waiting_worker(self):
+        self.question_stub(user_decision='What command should the worker run?')
+        _, worker = self.worker()
+        item = self.wait_question('awaiting_user')
+        commands.execute(self.store, self.lead['id'], 'Run pytest -q')
+        answer = self.store.one('SELECT response_run FROM lead_questions WHERE id=?', (item['id'],))
+        run = self.wait(answer['response_run'])
+        self.assertEqual(run['chat'], worker)
+        self.assertIn('Run pytest -q', run['prompt'])
+        self.assertEqual(run['status'], 'finished')
+        self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (item['inbox_id'],))['answer'], 'Run pytest -q')
 
     def test_question_recursion_budget_escalates_instead_of_looping(self):
         task, worker = self.worker()

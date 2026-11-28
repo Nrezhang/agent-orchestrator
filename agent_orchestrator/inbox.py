@@ -78,6 +78,10 @@ def option_value(item, text):
     return None
 
 
+def question_preview(item):
+    return ' '.join(item['question'].split())[:120]
+
+
 def route_reply(items, text):
     """Return a bound decision ID or a list of questions needing clarification."""
     if not items:
@@ -89,25 +93,38 @@ def route_reply(items, text):
     exact = [item for item in items if option_value(item, text) is not None]
     if exact:
         return (exact[0]['id'], []) if len(exact) == 1 else (None, exact)
-    if not reply or reply.endswith('?') or re.match(
-            r'^(?:(?:also|please)[, ]+)*(?:can you|could you|would you|i need you to|add|build|implement|create|'
-            r'fix|show|report|check|run|review|list|explain|update|write|refactor|investigate|improve|'
-            r'what|how|why|when|new request|new message)\b', reply):
+    if not reply or reply.endswith('?'):
         return None, []
+    if re.match(r'^(?:please[, ]+)?(?:also|can you|could you|would you|i need you to|'
+                r'what|how|why|when|new request|new message)\b', reply):
+        return None, []
+    action = re.match(r'^(?:please )?(add|build|implement|create|delete|remove|fix|show|report|check|run|'
+                      r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
+    if action:
+        # "What should the worker run?" invites an imperative answer.
+        verb = action.group(1)
+        candidates = []
+        for item in items:
+            question = item['question'].splitlines()[0].casefold()
+            if re.match(r'(?:which|what)\b', question) and (
+                    re.search(rf'\b{verb}\?$', question) or
+                    verb == 'run' and re.match(r'(?:which|what) (?:test |shell |build )?command\b', question)):
+                candidates.append(item)
+        return (candidates[0]['id'], []) if len(candidates) == 1 else (None, candidates)
     if confirmation:
         if re.match(r'(?:should|can|may|will|would|do|does|is|are)\b', items[0]['question'], re.I):
             return items[0]['id'], []
         return None, items
     words = set(re.findall(r'\w+', reply)) - set('a an the use to or i it for should is in as of by be and we with that please'.split())
     related = [item for item in items if words.intersection(re.findall(r'\w+', item['question'].splitlines()[0].casefold()))]
-    if not related and re.match(r"^(?:i prefer|i choose|let['’]s go with|keep (?:it|them)|use the)\b", reply):
+    if not related and re.match(r"^(?:i prefer|i choose|let['’]s go with|keep (?:it|them))\b", reply):
         related = items
-    # Short responses to open-ended questions often share no vocabulary.
-    if not related and len(reply.split()) <= 10:
-        related = [item for item in items if not choices(item) and re.match(
-            r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
     if len(related) == 1:
         return related[0]['id'], []
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
+    if not related:
+        # An answer can introduce entirely new vocabulary. Ask before consuming it.
+        related = [item for item in items if not choices(item) and re.match(
+            r'(?:what|which|where|when|who|how|choose|name|specify|describe)\b', item['question'], re.I)]
     return None, related

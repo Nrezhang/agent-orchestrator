@@ -55,6 +55,17 @@ class LeadChat(unittest.TestCase):
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
 
+    def test_open_question_clarifies_unfamiliar_text_and_leaves_new_request_in_queue(self):
+        self.running('busy')
+        number = self.store.question('lead', 'Which color should the header use?', 'decision')
+        clarification = commands.execute(self.store, 'lead', 'Midnight blue')
+        self.assertIn(f'/answer {number}', clarification)
+        self.assertIn('New message to Lead', clarification)
+        self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+        commands.execute(self.store, 'lead', 'Delete the obsolete migration')
+        self.assertEqual(self.store.one('SELECT prompt FROM lead_queue')['prompt'], 'Delete the obsolete migration')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (number,))['closed'])
+
     def test_numbered_choice_keeps_original_question_in_durable_answer(self):
         self.running('r-busy')
         decision = self.store.question('lead', 'Which feature should be checked?', category='decision')

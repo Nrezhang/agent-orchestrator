@@ -171,6 +171,27 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
             self.assertIsNone(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'])
 
+    async def test_split_clarification_identifies_both_proposals(self):
+        from agent_orchestrator import commands
+        from textual.widgets import OptionList
+        for title in ('Dashboard search', 'Export reports'):
+            self.store.question('lead', 'Use separate feature PRs?\n- ' + title + ': acceptance criteria', 'decision',
+                                ['Approve this split'])
+        reply = 'yes, sepereate prs'
+        clarification = commands.execute(self.store, 'lead', reply)
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text(reply)
+            composer.focus()
+            await pilot.press('enter')
+            options = app.screen.query_one(OptionList)
+            for index, title in enumerate(('Dashboard search', 'Export reports')):
+                self.assertIn(title, str(options.get_option_at_index(index).prompt))
+                self.assertIn(title, clarification)
+            self.assertEqual(composer.text, reply)
+
     async def test_ambiguous_enter_can_send_original_as_new_message(self):
         self.store.question('lead', 'Should exports be public?', category='decision')
         self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")

@@ -7,7 +7,7 @@ records the question, the answer value, and what happened. An unrelated
 request goes into the normal Lead queue. Notices and verification reminders
 are excluded from reply matching.
 
-When a reply could fit several questions, choose the intended question or
+When the destination is unclear, even with one open question, choose the intended question or
 **New message to Lead**. Escape keeps the text in the composer for editing.
 Choosing a question that has already closed leaves the reply unsent.
 
