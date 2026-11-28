@@ -11,6 +11,7 @@ def active_tree(db, chats):
         JOIN pull_requests pr ON pr.url=pr_url(CASE WHEN f.id IS NULL THEN t.pr ELSE f.pr END)
         WHERE c.role IN ('worker','reviewer') AND c.status IN ('finished','idle')
           AND t.status IN ('needs_review','verified') AND pr.state IN ('MERGED','CLOSED')
+          AND NOT (c.role='worker' AND f.integration_task IS t.id AND f.status IN ('integrating','publishing'))
           AND NOT EXISTS (SELECT 1 FROM lead_questions q WHERE q.worker=c.id AND q.status!='answered')
           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.chat=c.id AND r.status='running')
     """)}

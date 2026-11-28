@@ -251,3 +251,9 @@ def after_check_failure(store, task_id: str, findings, integration_locked=False)
         return
     text = '\n'.join(str(finding) for finding in findings) if isinstance(findings, list) else str(findings)
     _automatic_repair(store, task, text[-16000:], integration_locked=integration_locked)
+    if integration_locked:
+        # A failed synchronous integration ends here even when no repair can start.
+        store.write("""UPDATE features SET status=COALESCE(
+                (SELECT lower(state) FROM pull_requests WHERE url=pr_url(features.pr)
+                 AND state IN ('CLOSED','MERGED')), 'blocked'), error=?,updated=?
+            WHERE integration_task=? AND status='integrating'""", (text[:2000], time.time(), task_id))

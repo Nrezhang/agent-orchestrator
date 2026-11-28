@@ -121,7 +121,13 @@ are awaiting review or verified leave the terminal tree and browser Graph and Bo
 workers, the integration worker, and their reviewers. Standalone tasks use the
 PR recorded with `/link`. A comment link, trailing slash, or different capitalization of the owner or repository
 all identify the same PR and share its lookup limit.
-Agents stay visible while they have an active run or an unanswered question. Selecting a retired agent
+Agents stay visible while they have an active run or an unanswered question.
+The integration worker also stays visible while Overseer merges changes, runs
+the combined check, or publishes the PR. If the PR closes or merges during
+integration and a conflict or failed check prevents completion, the feature
+records the failure and the confirmed PR state.
+
+Selecting a retired agent
 returns you to its project’s Lead and preserves your draft. The ledger retains
 the tasks, checks, reviews, transcripts and worktree paths, and the worktrees
 stay on disk.

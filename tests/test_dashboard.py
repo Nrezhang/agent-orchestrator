@@ -138,6 +138,10 @@ class Dashboard(unittest.TestCase):
             assert_views({'lead', 'frontend', 'integration-qa'})
             store.write("UPDATE lead_questions SET status='answered' WHERE id='q-review'")
             assert_views({'lead', 'frontend'})
+            for phase in ('integrating', 'publishing'):
+                store.write("UPDATE features SET status=? WHERE id='design-feature'", (phase,))
+                assert_views({'lead', 'frontend', 'integration'})
+            store.write("UPDATE features SET status='closed' WHERE id='design-feature'")
             store.write("UPDATE chats SET status='running' WHERE id='integration-qa'")
             assert_views({'lead', 'frontend', 'integration-qa'})
         transcript = json.loads(self.request('/api/chat?id=integration-qa')['body'])

@@ -44,9 +44,9 @@ class Features(unittest.TestCase):
         self.check = [sys.executable, '-c', 'from pathlib import Path; assert Path("frontend.txt").exists() and Path("backend.txt").exists()']
         (self.store.root / 'checks.json').write_text(dumps({self.project['id']: self.check}))
         self.create_feature('f-test')
-        repairs = patch('agent_orchestrator.lead_actions.after_check_failure', side_effect=self.repair)
-        self.repair_mock = repairs.start()
-        self.addCleanup(repairs.stop)
+        self.repairs = patch('agent_orchestrator.lead_actions.after_check_failure', side_effect=self.repair)
+        self.repair_mock = self.repairs.start()
+        self.addCleanup(self.repairs.stop)
 
     def git(self, *args, cwd=None):
         return engine.git(cwd or self.repo, *args)
@@ -226,6 +226,74 @@ class Features(unittest.TestCase):
         review.assert_not_called()
         gh.assert_not_called()
         self.assertEqual(features.feature(self.store, 'f-test')['status'], 'blocked')
+
+    def test_pr_closes_while_followup_integration_check_is_running(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from agent_orchestrator.textual_ui import read_state
+
+        self.repairs.stop()
+        self.worker('frontend')
+        self.worker('backend')
+        item = self.integrate()
+        chat = self.store.task(item['integration_task'])['chat']
+        url = 'https://github.com/test/repo/pull/7'
+        started, release = self.root / 'started', self.root / 'release'
+        check = [sys.executable, '-c', """
+import sys, time
+from pathlib import Path
+Path(sys.argv[1]).touch()
+deadline = time.monotonic() + 10
+while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+print('follow-up check failed')
+sys.exit(1)
+""", str(started), str(release)]
+        self.store.write("UPDATE features SET status='building',pr=?,check_command=? WHERE id=?",
+                         (url, dumps(check), item['id']))
+
+        def integrate():
+            worker_store = Store(self.store.root)
+            try:
+                features.advance(worker_store, item['id'])
+            finally:
+                worker_store.close()
+
+        with ThreadPoolExecutor(1) as pool, patch.object(engine, 'start') as start:
+            result = pool.submit(integrate)
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and not result.done() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(started.exists())
+                with patch.object(features, 'gh', return_value='{"state":"CLOSED"}'):
+                    features.refresh_pr(self.store, url)
+                self.assertEqual(features.feature(self.store, item['id'])['status'], 'integrating')
+                self.assertEqual(read_state(self.store.root, chat, {})['selected'], chat)
+            finally:
+                release.touch()
+            result.result(timeout=5)
+            start.assert_not_called()
+        finished = features.feature(self.store, item['id'])
+        self.assertEqual(finished['status'], 'closed')
+        self.assertIn('Combined feature check failed', finished['error'])
+        self.assertEqual(read_state(self.store.root, chat, {})['selected'], self.lead['id'])
+        self.assertEqual(self.store.one("SELECT exit_code FROM checks WHERE task=? ORDER BY id DESC LIMIT 1",
+                                        (item['integration_task'],))['exit_code'], 1)
+
+    def test_merged_pr_suppresses_conflict_repair_and_retains_findings(self):
+        self.repairs.stop()
+        self.worker('frontend', 'shared.txt', 'front')
+        self.worker('backend', 'shared.txt', 'back')
+        url = 'https://github.com/test/repo/pull/7'
+        self.store.write("UPDATE features SET pr=? WHERE id='f-test'", (url,))
+        with patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': self.base}})):
+            features.refresh_pr(self.store, url)
+        with patch.object(engine, 'start') as start:
+            item = self.integrate()
+        start.assert_not_called()
+        self.assertEqual(item['status'], 'merged')
+        self.assertIn('Merge conflicts in:\nshared.txt', item['error'])
+        self.assertIn('UU shared.txt', self.git('status', '--porcelain', cwd=self.store.root / 'worktrees/f-test'))
 
     def test_retry_cannot_race_active_feature(self):
         with features.locked(self.store, 'f-test'):

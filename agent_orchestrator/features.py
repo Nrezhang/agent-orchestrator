@@ -185,7 +185,9 @@ def integrate(store, item):
             # Keep conflicts intact for a scoped repair worker; never reset files.
             engine.git(cwd, "merge", "--no-edit", "--no-ff", revision)
     except ValueError as exc:
-        after_check_failure(store, task_id, ["Repair combined-feature integration and commit the resolution: " + str(exc)], integration_locked=True)
+        unmerged = engine.git(cwd, "diff", "--name-only", "--diff-filter=U")
+        detail = f"Merge conflicts in:\n{unmerged}" if unmerged else str(exc)
+        after_check_failure(store, task_id, ["Repair combined-feature integration and commit the resolution: " + detail], integration_locked=True)
         return
     if engine.verify(store, task_id, command):
         after_check_failure(store, task_id, ["Combined feature check failed. Inspect its recorded output and repair the combined feature."], integration_locked=True)
