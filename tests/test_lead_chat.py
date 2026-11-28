@@ -80,6 +80,17 @@ class LeadChat(unittest.TestCase):
                     self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
                     self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
 
+    def test_unclassified_free_text_subject_remains_an_exact_option_candidate(self):
+        from agent_orchestrator.inbox import route_reply
+        report = {'id': 1, 'question': 'Which size should the report use?', 'options': ['Small', 'Large']}
+        for question in ('Choose a size for the preview.', 'Name a size for the preview.',
+                         'Specify the preview size.', 'Describe the preview size.'):
+            preview = {'id': 2, 'question': question, 'options': []}
+            with self.subTest(question=question):
+                for reply in ('Small', 'Large', 'Use Small'):
+                    self.assertEqual(route_reply([report, preview], reply), (None, [report, preview]))
+                    self.assertEqual(route_reply([preview, report], reply), (None, [preview, report]))
+
     def test_punctuated_unclassified_replies_need_a_question_destination(self):
         self.store.write('UPDATE inbox SET closed=1')
         self.running('busy')
