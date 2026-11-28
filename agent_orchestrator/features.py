@@ -1,14 +1,17 @@
 """Combine task branches and publish one evidence-backed PR per feature."""
 
 import json
+import re
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import engine
-from .store import dumps, uid
+from .store import Store, dumps, uid
 
 
 def check_command(store, project_id):
@@ -192,7 +195,6 @@ def integrate(store, item):
 
 
 def github_repo(cwd):
-    import re
     def repository(remote):
         match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?", remote)
         return match[1] if match else None
@@ -211,8 +213,70 @@ def gh(cwd, *args):
     return process.stdout.strip()
 
 
+PR_REFRESH_SECONDS = 120
+
+
+def refresh_pr(store, url):
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", url):
+        return
+    now = time.time()
+    # Claim before calling gh so other consoles and lifecycle pumps share the throttle.
+    with store.db:
+        claimed = store.db.execute("""INSERT INTO pull_requests(url, attempted) VALUES(?,?)
+            ON CONFLICT(url) DO UPDATE SET attempted=excluded.attempted
+            WHERE attempted<=? AND (state IS NOT 'MERGED' OR merge_commit IS NULL)""",
+            (url, now, now - PR_REFRESH_SECONDS)).rowcount
+    if not claimed:
+        return
+    result = json.loads(gh(store.root, "pr", "view", url, "--json", "state,mergeCommit"))
+    state = result.get("state") if isinstance(result, dict) else None
+    if state not in ("OPEN", "MERGED", "CLOSED"):
+        raise ValueError("GitHub did not report a pull request state")
+    merge = result.get("mergeCommit")
+    oid = merge.get("oid") if isinstance(merge, dict) else None
+    if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+        oid = None
+    with store.db:
+        if store.db.execute("UPDATE pull_requests SET state=?,merge_commit=? WHERE url=? AND attempted=?",
+                            (state, oid, url, now)).rowcount:
+            status = {"OPEN": "pr_open", "MERGED": "merged", "CLOSED": "closed"}[state]
+            store.db.execute("""UPDATE features SET status=?,updated=? WHERE pr=? AND status!=?
+                AND status IN ('pr_open','merged','closed')""", (status, now, url, status))
+
+
+@contextmanager
+def monitor_prs(root):
+    stop = threading.Event()
+
+    def monitor():
+        store = Store(root)
+        try:
+            while not stop.is_set():
+                try:
+                    for item in store.rows("""SELECT pr FROM features WHERE pr IS NOT NULL
+                            UNION SELECT pr FROM tasks WHERE pr IS NOT NULL"""):
+                        if stop.is_set():
+                            break
+                        try:
+                            refresh_pr(store, item["pr"])
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            continue  # Retry after the throttle expires, retaining confirmed state.
+                except sqlite3.OperationalError:
+                    pass  # A busy ledger can be retried on the next pass.
+                stop.wait(PR_REFRESH_SECONDS)
+        finally:
+            store.close()
+
+    thread = threading.Thread(target=monitor, name="overseer-pr-refresh", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=0.2)
+
+
 def publish(store, item):
-    import re
     item = feature(store, item["id"])
     if active_runs(store, item):
         raise ValueError("Wait for all feature workers and reviewers before publication")
@@ -275,7 +339,7 @@ def retry(store, feature_id):
 
 def _retry(store, feature_id):
     item = feature(store, feature_id)
-    if item["status"] == "pr_open":
+    if item["status"] in ("pr_open", "merged", "closed"):
         return item["pr"]
     if active_runs(store, item):
         raise ValueError("Wait for the feature's workers and reviewers before retrying")
@@ -319,16 +383,15 @@ def _release_dependencies(store, item):
         return False
     project = store.one("SELECT * FROM projects WHERE id=?", (item["project"],))
     try:
-        repo = github_repo(project["path"])
-        result = json.loads(gh(project["path"], "pr", "view", prerequisite["pr"],
-                               "--repo", repo, "--json", "state,mergeCommit"))
-        if result.get("state") != "MERGED":
+        refresh_pr(store, prerequisite["pr"])
+        result = store.one("SELECT state,merge_commit FROM pull_requests WHERE url=?", (prerequisite["pr"],))
+        if result["state"] != "MERGED":
             return False
-        merge = result.get("mergeCommit")
-        commit = merge.get("oid") if isinstance(merge, dict) else None
-        import re
+        commit = result["merge_commit"]
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise ValueError("Merged prerequisite PR did not report a merge commit")
+        if not prerequisite["pr"].startswith("https://github.com/" + github_repo(project["path"]) + "/pull/"):
+            raise ValueError("Prerequisite PR does not match the origin repository")
         target = item["target_branch"]
         engine.git(project["path"], "check-ref-format", "refs/heads/" + target)
         remote = "refs/remotes/origin/" + target

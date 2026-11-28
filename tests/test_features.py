@@ -238,6 +238,13 @@ class Features(unittest.TestCase):
         with patch.object(features, 'github_repo', return_value='test/repo'), \
                 patch.object(features, 'gh', return_value=dumps({'state': 'OPEN'})):
             self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+        self.store.write("UPDATE pull_requests SET attempted=0")
+        with patch.object(features, 'gh', return_value=dumps({'state': 'CLOSED'})) as lookup:
+            self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+            self.assertFalse(features.release_dependencies(self.store, 'f-dependent'))
+            self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(features.feature(self.store, 'f-dependent')['status'], 'waiting')
+        self.store.write("UPDATE pull_requests SET attempted=0")
         with patch.object(features, 'github_repo', return_value='test/repo'), \
                 patch.object(features, 'gh', return_value=dumps({'state': 'MERGED', 'mergeCommit': {'oid': merged}})):
             self.assertTrue(features.release_dependencies(self.store, 'f-dependent'))
@@ -246,6 +253,37 @@ class Features(unittest.TestCase):
         self.assertEqual(dependent['status'], 'building')
         self.assertEqual(self.store.task(waiting_task)['base'], merged)
         self.assertEqual(self.store.task(waiting_task)['status'], 'planned')
+
+    def test_idle_monitor_reconciles_published_pr_and_preserves_confirmation(self):
+        url = 'https://github.com/test/repo/pull/9'
+        self.store.write("UPDATE features SET pr=?,status='pr_open'", (url,))
+        def wait_for_state(expected):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if self.store.rows("SELECT state FROM pull_requests WHERE url=?", (url,)) == [{'state': expected}]:
+                    return
+                time.sleep(.01)
+            self.fail(f'Idle PR monitor never recorded {expected}')
+
+        with patch.object(features, 'PR_REFRESH_SECONDS', .1), patch.object(features, 'gh',
+                side_effect=[dumps({'state': 'OPEN'}), dumps({'state': 'CLOSED'})]) as gh:
+            with features.monitor_prs(self.store.root):
+                wait_for_state('OPEN')
+                wait_for_state('CLOSED')
+            self.assertEqual(gh.call_count, 2)
+            gh.assert_called_with(self.store.root, 'pr', 'view', url, '--json', 'state,mergeCommit')
+        restarted = Store(self.store.root)
+        self.addCleanup(restarted.close)
+        self.assertEqual(features.feature(restarted, 'f-test')['status'], 'closed')
+        with patch.object(features, 'gh', side_effect=ValueError('offline')) as failed:
+            features.refresh_pr(restarted, url)
+            failed.assert_not_called()
+            restarted.write("UPDATE pull_requests SET attempted=0")
+            with self.assertRaisesRegex(ValueError, 'offline'):
+                features.refresh_pr(restarted, url)
+            features.refresh_pr(restarted, url)
+            failed.assert_called_once()
+        self.assertEqual(restarted.one("SELECT state FROM pull_requests")['state'], 'CLOSED')
 
     def test_only_configured_argument_lists_are_checks(self):
         self.assertEqual(features.check_command(self.store, self.project['id']), self.check)

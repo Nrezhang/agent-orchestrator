@@ -49,6 +49,8 @@ class Store:
                 status TEXT NOT NULL DEFAULT 'building', integration_task TEXT, depends_on TEXT REFERENCES features(id),
                 pr TEXT, input_revision TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '',
                 created REAL NOT NULL, updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS pull_requests (
+                url TEXT PRIMARY KEY, state TEXT, merge_commit TEXT, attempted REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
                 chat TEXT REFERENCES chats(id), title TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -147,13 +149,14 @@ class Store:
         return self.rows("SELECT * FROM tasks " + ("WHERE project=? " if project else "") +
                          "ORDER BY created", (project,) if project else ())
 
-    def snapshot(self) -> dict:
+    def snapshot(self, verify: bool = True) -> dict:
         from .engine import certify
-        for task in self.rows("SELECT * FROM tasks WHERE status='verified'"):
-            try:
-                certify(self, task["id"])
-            except (ValueError, OSError):
-                self.write("UPDATE tasks SET status='needs_review' WHERE id=?", (task["id"],))
+        if verify:
+            for task in self.rows("SELECT * FROM tasks WHERE status='verified'"):
+                try:
+                    certify(self, task["id"])
+                except (ValueError, OSError):
+                    self.write("UPDATE tasks SET status='needs_review' WHERE id=?", (task["id"],))
         now = time.time()
         usage = self.one("""SELECT COALESCE(SUM(input_tokens),0) input_tokens,
             COALESCE(SUM(cached_tokens),0) cached_tokens,

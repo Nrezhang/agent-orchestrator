@@ -65,7 +65,7 @@ def execute(store, lead: dict, operation: dict) -> str:
         return '\n'.join(f"{row['title']}: {row['status']}" + (f" · {row['pr']}" if row.get('pr') else '') +
                          (f" · {row['error']}" if row.get('error') else '') for row in rows) or 'No features have been planned yet.'
     if not feature and not task:
-        candidates = store.rows("SELECT * FROM features WHERE project=? AND status NOT IN ('merged','cancelled') ORDER BY created", (lead['project'],))
+        candidates = store.rows("SELECT * FROM features WHERE project=? AND status NOT IN ('merged','closed','cancelled') ORDER BY created", (lead['project'],))
         if len(candidates) > 1:
             return _question(store, lead, operation, candidates, 'feature')
         if candidates:

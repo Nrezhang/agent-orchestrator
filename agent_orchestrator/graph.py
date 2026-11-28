@@ -1,6 +1,21 @@
 """Cycle-safe presentation of recorded agent relationships, shared by both UIs."""
 
 
+def active_tree(db, chats):
+    """Only retire finished work whose owning PR has a confirmed terminal state."""
+    retired = {row[0] for row in db.execute("""
+        SELECT c.id FROM chats c
+        JOIN tasks t ON t.project=c.project AND t.chat=CASE c.role
+            WHEN 'reviewer' THEN c.parent ELSE c.id END
+        LEFT JOIN features f ON f.project=t.project AND (f.id=t.feature OR f.integration_task=t.id)
+        JOIN pull_requests pr ON pr.url=CASE WHEN f.id IS NULL THEN t.pr ELSE f.pr END
+        WHERE c.role IN ('worker','reviewer') AND c.status IN ('finished','idle')
+          AND t.status IN ('needs_review','verified') AND pr.state IN ('MERGED','CLOSED')
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.chat=c.id AND r.status='running')
+    """)}
+    return agent_tree([chat for chat in chats if chat['id'] not in retired])
+
+
 def agent_tree(chats):
     by_id = {chat['id']: chat for chat in chats}
     parents = {}

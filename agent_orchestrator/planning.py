@@ -136,6 +136,8 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
                 raise ValueError("An existing feature needs a valid ID")
             if group.get("id"):
                 feature = store.one("SELECT * FROM features WHERE id=? AND project=?", (group["id"], project))
+                if feature["status"] in ("closed", "merged"):
+                    raise ValueError("This feature PR is closed or merged. Start a new feature for further work.")
                 if feature["status"] not in ("pr_open", "building", "blocked", "waiting"):
                     raise ValueError("Feature integration is active. Retry the follow-up after it finishes.")
                 fid, task_base = feature["id"], feature["base"]

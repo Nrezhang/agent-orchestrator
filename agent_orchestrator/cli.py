@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import commands, demo, engine, skills, tui, web
+from . import commands, demo, engine, features, skills, tui, web
 from .store import Store, dumps
 
 
@@ -124,7 +124,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("Open Agent Orchestrator in a terminal, or use status --json / send CHAT MESSAGE.", file=sys.stderr)
                 return 2
             engine.recover(store)
-            tui.launch(store, chat)
+            with features.monitor_prs(store.root):
+                tui.launch(store, chat)
         elif args.command == "_run":
             engine.run(store, args.id)
         elif args.command == "status":
@@ -197,9 +198,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "recover":
             print(f"Recovered {engine.recover(store)} interrupted runners")
         elif args.command == "web":
-            web.serve(store.root, args.port, monitor_limits=True)
+            with features.monitor_prs(store.root):
+                web.serve(store.root, args.port, monitor_limits=True)
         elif args.command == "watch":
-            watch(store, args.interval, args.notify)
+            with features.monitor_prs(store.root):
+                watch(store, args.interval, args.notify)
         return 0
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"overseer: {exc}", file=sys.stderr)

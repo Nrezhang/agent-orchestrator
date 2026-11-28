@@ -105,3 +105,19 @@ Automatic publishing requires network access and a working `gh` installation.
 GitHub Enterprise hosts are not supported by this initial implementation.
 Checks and reviews cover the recorded Git tree; ignored files and external state
 still require meaningful integration checks.
+
+## When agents leave the active team
+
+While the terminal, browser dashboard, or watch command is open, Overseer checks
+recorded GitHub PR URLs in the background at startup and periodically, even when
+workers are idle. All processes share a two-minute lookup limit per URL and the
+last confirmed state survives restarts. An unavailable PR keeps its previous state.
+Reopening a closed PR brings its team back on the next successful check.
+
+After GitHub confirms closure or merge, finished or idle agents whose tasks
+are awaiting review or verified leave the terminal tree and browser Graph and Board. This includes member
+workers, the integration worker, and their reviewers. Standalone tasks use the
+PR recorded with `/link`. Active runs stay visible. Selecting a retired agent
+returns you to its project’s Lead and preserves your draft. The ledger retains
+the tasks, checks, reviews, transcripts and worktree paths, and the worktrees
+stay on disk.

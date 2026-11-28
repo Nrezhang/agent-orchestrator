@@ -17,7 +17,7 @@ from textual.strip import Strip
 from textual.css.query import NoMatches
 from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
-from .graph import agent_tree
+from .graph import active_tree
 from .inbox import present
 from .engine import account_limits
 from .tui import agent_text, background, brief, clean, desk_text, display_status, lead_for, readable_status, task_for
@@ -77,10 +77,12 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
     try:
         db.execute('BEGIN')
         rows = lambda sql, args=(): [dict(row) for row in db.execute(sql, args)]
-        chats = agent_tree(rows('SELECT c.*, p.name project_name FROM chats c JOIN projects p ON p.id=c.project ORDER BY p.name,c.created'))
+        all_chats = rows('SELECT c.*, p.name project_name FROM chats c JOIN projects p ON p.id=c.project ORDER BY p.name,c.created')
+        chats = active_tree(db, all_chats)
         if not chats:
             return {'chats': []}
-        chat = next((c for c in chats if c['id'] == selected), chats[0])
+        previous = next((c for c in all_chats if c['id'] == selected), chats[0])
+        chat = next((c for c in chats if c['id'] == selected), lead_for(chats, previous))
         lead = lead_for(chats, chat)
         messages = {}
         for id_ in {lead['id'], chat['id']}:
@@ -99,7 +101,7 @@ def read_state(root: Path, selected: str, revisions: dict) -> dict:
                 'tasks': tasks,
                 'activity': {m['chat']: m['text'] for m in activity},
                 'questions': present(rows('SELECT * FROM inbox WHERE closed IS NULL ORDER BY created'),
-                                     chats, tasks, rows('SELECT * FROM lead_questions'))}
+                                     all_chats, tasks, rows('SELECT * FROM lead_questions'))}
     finally:
         db.close()
 

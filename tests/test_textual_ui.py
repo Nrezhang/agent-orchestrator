@@ -35,6 +35,27 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
+    async def test_retiring_linked_standalone_task_selects_its_lead_and_keeps_draft(self):
+        from agent_orchestrator import engine, features
+        other = Path(self.temp.name) / 'aaa'
+        other.mkdir()
+        engine.project(self.store, other)
+        url = 'https://github.com/test/repo/pull/3'
+        self.store.write("UPDATE tasks SET pr=? WHERE chat='design'", (url,))
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            editor = app.query_one(Composer)
+            editor.load_text('draft for launchpad')
+            with patch.object(features, 'gh', return_value='{"state":"MERGED"}'):
+                features.refresh_pr(self.store, url)
+            await app.refresh_state()
+            self.assertEqual(app.selected, 'lead')
+            self.assertEqual(app.lead_id, 'lead')
+            self.assertEqual(editor.text, 'draft for launchpad')
+            self.assertNotIn('design', app.cards)
+            self.assertNotIn('qa', app.cards)
+
     async def test_usage_bar_refreshes_totals_and_marks_partial_cost(self):
         from agent_orchestrator.textual_ui import usage_text
         from textual.widgets import Static
