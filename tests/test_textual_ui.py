@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from textual.widgets import TabbedContent, RichLog, Select
 from agent_orchestrator import demo
-from agent_orchestrator.store import Store
+from agent_orchestrator.store import Store, dumps
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard
 
 
@@ -137,8 +137,11 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             "type": "command_execution", "command": "cat settings", "aggregated_output": "No such file"}))
         self.store.message("frontend", "tool", event_text({
             "type": "file_change", "changes": [{"kind": "update", "path": "settings.py"}]}))
-        self.store.message("frontend", "check", 'exit 0: ["python", "check.py"]\nAll checks finished')
-        self.store.message("frontend", "check", 'exit 1: ["python", "check.py"]\nExpected blue, got green')
+        assignment = "Using frontend-design | main"
+        self.store.message("frontend", "desk", assignment)
+        command = dumps(["python", "check.py"])
+        self.store.message("frontend", "check", f"exit 0: {command}\nAll checks finished")
+        self.store.message("frontend", "check", f"exit 1: {command}\nExpected blue, got green")
         self.store.message("frontend", "error", "{'message': 'Connection lost'}")
         app = OverseerApp(self.store, "lead", demo=True)
         async with app.run_test(size=(140, 45)) as pilot:
@@ -169,6 +172,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                                 "Expected blue, got green", "Needs attention\nConnection lost"):
                     self.assertIn(snippet, worker)
                 self.assertEqual("All checks finished" in worker, details)
+                self.assertEqual(assignment in worker, details)
             self.assertIn(encoded, [m["text"] for m in self.store.transcript("lead")])
 
     async def test_skills_command_expands_paths_and_keeps_replies_readable(self):

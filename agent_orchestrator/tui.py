@@ -78,7 +78,9 @@ def desk_text(text: str, details: bool = False) -> str:
         return heading + newline + agent_text(body)
     if text.startswith("0 tasks added."):
         return ""
-    if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text.startswith("Using ") or text == "Workspace assistant | current folder":
+    if text.startswith("Using "):
+        return text if details else ""
+    if re.match(r"^(?:Started|Lead started) r-[\w-]+$", text) or text == "Workspace assistant | current folder":
         return ""
     try:
         value = json.loads(text)
@@ -190,15 +192,17 @@ def agent_text(text: str) -> str:
 
 def activity_text(role: str, text: str, details: bool) -> str:
     """Describe the ledger record using only the outcome it actually contains."""
-    first, _, output = text.partition("\n")
     if role == "check":
-        match = re.fullmatch(r"exit (-?\d+): (.+)", first)
+        match = re.match(r"exit (-?\d+):[ \t]+", text)
         if match:
             try:
-                argv = json.loads(match[2])
+                argv, end = json.JSONDecoder().raw_decode(text, match.end())
             except (ValueError, RecursionError):
                 return text
             if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+                trailing, _, output = text[end:].partition("\n")
+                if trailing.strip():
+                    return text
                 passed = match[1] == "0"
                 result = "Passed" if passed else f"Failed (exit {match[1]})"
                 heading = f"{result}: {shlex.join(argv)}"
