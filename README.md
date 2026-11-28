@@ -55,15 +55,17 @@ overseer
 
 You can open any existing folder. The Lead only inspects, plans, delegates, and handles questions. It never edits project files. Before the first Git commit it can discuss the work, but worker dispatch requires an initialized repository with a commit.
 
-Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Before dispatch, commit or stash changes: workers branch from committed HEAD. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
+Feature dispatch requires a Git repository with at least one commit. After that first commit, subsequent lead messages use the skill-based plan-and-dispatch flow below. Commit or stash changes before dispatch. Workers start at the feature’s recorded base commit. Keep installed skills committed or ignore `.agents/`, `.codex/skills/` and `skills-lock.json` in the target project's `.gitignore`.
 
 ## First project
 
 Run `overseer` and describe what you want. The lead answers inspection questions directly. For implementation requests it inspects the project, establishes shared architecture and interface contracts, finds and installs appropriate skills, creates specialist tasks, and starts workers in separate worktrees. You can select each worker conversation in the agent workspace to follow its tools and progress. Independent QA reviewers appear after workers finish.
 
+Configure a project check in the Lead composer, such as `/feature-check python3 -m unittest discover -s tests`, and sign in to GitHub CLI for publication. A main-chat request goes to the Lead planner first. For one user-facing outcome, workers can start automatically after the Lead records the feature plan, even when it needs several workers. For example, dashboard search can include both API and UI tasks. If the Lead proposes separate PRs, it shows their titles and acceptance criteria and waits for your decision before starting the work. To request a split directly, say “Build Search and Export as separate features.” Each feature combines its workers’ committed changes, runs the configured check on the combined tree, and receives an independent review before Overseer opens its PR. Ask the Lead for progress or use `/features` to see the links.
+
 Skill discovery and installation happen automatically when needed. Downloads go into Overseer's state directory, outside the project, so they do not dirty your checkout. Node.js/npm and network access are needed for missing skills. The lead evaluates sources before selecting them; installations and source paths remain in the local ledger. `/setup` still installs the optional example presets, and `/skills` lists available skills.
 
-Use `/plan REQUEST` to prepare a plan without dispatching workers, or `/report` for a progress assessment. Messages sent while the Lead is working are saved and processed in order. `/clear` clears the view; `/reset` starts fresh Lead context when idle. Both retain history and tasks. See [Lead conversation controls](docs/lead-chat.md). `/plan` may discover and install skills. Independent work runs concurrently; implementation steps that need each other's changes are grouped in one task with shared contracts specified by the lead.
+Use `/plan REQUEST` to prepare a plan without dispatching workers, or `/report` for a progress assessment. `/plan` may discover and install skills. Independent work runs concurrently; implementation steps that need each other's changes are grouped in one task with shared contracts specified by the lead.
 
 Each worker gets a separate `orchestrator/t-…` branch and worktree. Closing the console leaves running agents and their task queue alive. Reopen `overseer` from any registered project to see the same global team overview.
 
@@ -131,13 +133,11 @@ A worker's “done” or “tests passed” statement always remains **needs_rev
 
 A task becomes **verified** only when an explicit check exits zero and an independent reviewer reports a valid pass with no findings. Both records must match HEAD and a fingerprint of the current tracked diff and untracked file contents. Later edits invalidate the evidence when status is read. Checks that change source files fail certification; rerun after generated output is stable. Ignored files and external state are outside the fingerprint, so verification still depends on meaningful checks and reviewer judgment.
 
-Workers and reviewers may return `{"question":"…"}`. The lead handles these first, using the original user vision, prior decisions and task scope. Ordinary engineering questions are answered automatically. Decisions requiring user preference or authorization appear in the Lead chat. Select the decision above the main composer to answer it, or use `/answer NUMBER TEXT`. Ordinary messages remain new requests. After three answered questions from the same agent, further questions escalate to the user to prevent an autonomous question loop. Failed mediation also surfaces in the Lead chat.
+Workers and reviewers may return `{"question":"…"}`. The lead handles these first, using the original user vision, prior decisions and task scope. Ordinary engineering questions are answered automatically. Decisions requiring user preference or authorization appear in the Lead chat. Select the decision above the composer and answer it, or use `/answer NUMBER TEXT`. After three answered questions from the same agent, further questions escalate to the user to prevent an autonomous question loop. Failed mediation also surfaces in the Lead chat.
 
 The header's inbox count includes errors and pending reviews, not only decisions. `/inbox` lists them; `/dismiss NUMBER` clears stale informational items. Active decisions and required verification cannot be dismissed. `/answer` cannot override verification requirements.
 
-Workers and the general workspace assistant use Codex `workspace-write`; repository leads and reviewers use `read-only`. Noninteractive runs use approval policy `never`, so actions that require approval fail and surface as blockers. Check commands are explicit human commands run locally in the worker worktree with a five-minute timeout; shell operators are not interpreted. Use an existing test script for complex checks. No automatic merge, push or PR creation occurs.
-
-Review and merge worker branches yourself after verification. Branches and worktrees are retained for inspection; this version does not automatically integrate dependent tasks or clean up branches.
+Workers use Codex workspace-write access. Leads and reviewers use read-only access. The project check you configure runs locally against the worker and combined code with your user permissions. Use a trusted repository and choose a check that exercises the feature. The engine publishes the verified feature branch to its GitHub origin. You choose when to merge the PR.
 
 ## Execution limits
 
@@ -217,9 +217,7 @@ Inbox notices are not all human decisions: verification reminders, QA findings,
 and run failures can remain after an agent stops. Agent counts describe running
 conversations; task review status describes whether work is acceptable.
 
-See the [feature workflow proposal](docs/feature-workflow.md) for one-PR-per-feature
-integration and natural-language operational controls. These remain proposed;
-the current version does not automatically open feature PRs.
+The [feature workflow](docs/feature-workflow.md) covers publication, follow-ups and recovery. For a fresh conversation, use `/clear` to clear the visible Lead history or `/reset` to start a new Lead thread. The local dashboard lists projects you previously opened with Overseer on this machine. Both commands preserve those project registrations and their tasks.
 
 ## Development
 
