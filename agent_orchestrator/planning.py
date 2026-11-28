@@ -135,7 +135,11 @@ def record(store, lead, plan, default_title, automatic=False, *, decision=None, 
             if "id" in group and (not isinstance(group["id"], str) or not group["id"].strip()):
                 raise ValueError("An existing feature needs a valid ID")
             if group.get("id"):
-                feature = store.one("SELECT * FROM features WHERE id=? AND project=?", (group["id"], project))
+                feature = store.one("""SELECT f.*, pr.state AS pr_state FROM features f
+                    LEFT JOIN pull_requests pr ON pr.url=pr_url(f.pr)
+                    WHERE f.id=? AND f.project=?""", (group["id"], project))
+                if feature["pr_state"] in ("CLOSED", "MERGED") or feature["status"] in ("closed", "merged"):
+                    raise ValueError("This feature PR is closed or merged. Start a new feature for further work.")
                 if feature["status"] not in ("pr_open", "building", "blocked", "waiting"):
                     raise ValueError("Feature integration is active. Retry the follow-up after it finishes.")
                 fid, task_base = feature["id"], feature["base"]
