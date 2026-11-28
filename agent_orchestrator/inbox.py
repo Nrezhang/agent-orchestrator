@@ -1,5 +1,20 @@
 """Display context for ledger notices; presentation never changes task state."""
 
+import json
+
+
+def choices(item):
+    try:
+        values = item.get('options', [])
+        values = json.loads(values) if isinstance(values, str) else values
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(values, list):
+        return []
+    return [dict(label=value, value=value) if isinstance(value, str) else value for value in values
+            if isinstance(value, str) or isinstance(value, dict)
+            and isinstance(value.get('label'), str) and isinstance(value.get('value'), str)]
+
 
 def present(items, chats, tasks, questions):
     by_chat = {chat['id']: chat for chat in chats}
@@ -39,5 +54,5 @@ def present(items, chats, tasks, questions):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),
-                           action=action, command=command, task=task.get('id')))
+                           action=action, command=command, task=task.get('id'), options=choices(item)))
     return result

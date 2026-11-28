@@ -1,0 +1,166 @@
+"""Conversation controls and durable human input, without provider processes."""
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_orchestrator import commands, demo, lead_chat
+from agent_orchestrator.store import Store
+
+
+class LeadChat(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.temp.name))
+        demo.seed(self.store)
+
+    def tearDown(self):
+        self.store.close()
+        self.temp.cleanup()
+
+    def running(self, name):
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
+                         (name, 'lead', name, 'chat', 'running', time.time()))
+
+    def test_busy_lead_keeps_messages_in_fifo_across_reopen(self):
+        self.running('r-busy')
+        with patch('agent_orchestrator.engine.start') as start:
+            commands.execute(self.store, 'lead', 'First new request')
+            commands.execute(self.store, 'lead', 'Second new request')
+            start.assert_not_called()
+        self.store.close()
+        self.store = Store(Path(self.temp.name))
+        self.assertEqual([q['prompt'] for q in self.store.rows('SELECT * FROM lead_queue ORDER BY id')],
+                         ['First new request', 'Second new request'])
+        self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
+        def start(store, chat, prompt, kind, queued_id):
+            self.store.write('DELETE FROM lead_queue WHERE id=?', (queued_id,))
+            self.running('r-' + str(queued_id))
+            return 'r-' + str(queued_id)
+        with patch('agent_orchestrator.engine.start', side_effect=start) as launch:
+            lead_chat.pump(self.store)
+            self.assertEqual(launch.call_args.args[2], 'First new request')
+            lead_chat.pump(self.store)
+            self.assertEqual(launch.call_count, 1)
+            self.store.write("UPDATE runs SET status='finished' WHERE chat='lead'")
+            lead_chat.pump(self.store)
+            self.assertEqual(launch.call_args.args[2], 'Second new request')
+
+    def test_new_message_does_not_answer_pending_decision(self):
+        decision = self.store.question('lead', 'Which scope?', category='decision')
+        with patch('agent_orchestrator.engine.start', return_value='r-fake'):
+            commands.execute(self.store, 'lead', 'What is the progress?')
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
+
+    def test_numbered_choice_keeps_original_question_in_durable_answer(self):
+        self.running('r-busy')
+        decision = self.store.question('lead', 'Which feature should be checked?', category='decision')
+        self.store.write('UPDATE inbox SET options=? WHERE id=?',
+                         ('[{"label":"Search","value":"feature-search"}]', decision))
+        commands.execute(self.store, 'lead', f'/answer {decision} 1')
+        queued = self.store.one('SELECT * FROM lead_queue')
+        self.assertIn('Which feature should be checked?', queued['prompt'])
+        self.assertIn('Selected answer: feature-search', queued['prompt'])
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+
+    def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
+        self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")
+        history = self.store.transcript('lead')
+        tasks = self.store.tasks()
+        commands.execute(self.store, 'lead', '/clear')
+        self.assertEqual(self.store.transcript('lead'), history)
+        self.assertEqual(self.store.tasks(), tasks)
+        self.assertEqual(self.store.chat('lead')['thread'], 'thread-original')
+        self.assertEqual(self.store.chat('lead')['display_after'], history[-1]['id'])
+        self.running('r-busy')
+        with self.assertRaisesRegex(ValueError, 'Wait for the Lead'):
+            commands.execute(self.store, 'lead', '/reset')
+        self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
+        commands.execute(self.store, 'lead', '/reset')
+        self.assertIsNone(self.store.chat('lead')['thread'])
+        self.assertEqual(self.store.transcript('lead'), history)
+
+    def test_failed_queue_entry_preserves_prompt_and_does_not_stall_following_message(self):
+        self.store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', ('lead', 'Bad request', 'plan'))
+        self.store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', ('lead', 'Good request', 'chat'))
+        with patch('agent_orchestrator.engine.start', side_effect=[ValueError('cannot plan here'), 'r-next']) as start:
+            lead_chat.pump(self.store)
+        self.assertEqual(start.call_count, 2)
+        self.assertIn('Bad request', self.store.rows("SELECT * FROM inbox WHERE question LIKE 'Run failed:%'")[0]['question'])
+
+    def test_feature_check_configuration_does_not_run_a_command(self):
+        from agent_orchestrator import features
+        with patch('agent_orchestrator.engine.verify') as verify:
+            result = commands.execute(self.store, 'lead', '/feature-check python3 -m unittest')
+            verify.assert_not_called()
+        self.assertIn('has not been run', result)
+        self.assertEqual(features.check_command(self.store, 'p-demo'), ['python3', '-m', 'unittest'])
+        self.assertEqual(commands.execute(self.store, 'lead', '/features'),
+                         'No features yet. Tell the Lead what you want to build.')
+
+    def test_feature_retry_cannot_target_another_project(self):
+        with patch('agent_orchestrator.features.retry') as retry:
+            with self.assertRaises(ValueError):
+                commands.execute(self.store, 'lead', '/feature-retry missing-feature')
+            retry.assert_not_called()
+
+    def test_background_error_is_logged_and_returned_to_the_editor(self):
+        from agent_orchestrator.tui import background
+        with self.assertRaises(ValueError):
+            background(self.store.root, 'lead', '/unknown-command')
+        self.assertIn('Unknown command', self.store.transcript('lead')[-1]['text'])
+
+    def test_mediated_decision_keeps_validated_options(self):
+        from agent_orchestrator import engine
+        self.store.write("UPDATE lead_questions SET status='routing',inbox_id=NULL WHERE id='q-demo'")
+        options = [{'label': 'Hide archived', 'value': 'Keep archived projects hidden'}]
+        engine.resolve_worker_question(self.store, 'q-demo', {'question': 'Show archived?', 'options': options})
+        import json
+        item = self.store.one("SELECT i.* FROM inbox i JOIN lead_questions q ON q.inbox_id=i.id WHERE q.id='q-demo'")
+        self.assertEqual(json.loads(item['options']), options)
+        self.assertEqual(item['category'], 'decision')
+        self.store.write("UPDATE lead_questions SET status='routing',inbox_id=NULL WHERE id='q-demo'")
+        with self.assertRaisesRegex(ValueError, 'Decision options'):
+            engine.resolve_worker_question(self.store, 'q-demo', {'question': 'Show archived?', 'options': [{'label': 'Invalid'}]})
+
+    def test_reset_excludes_old_vision_from_new_question_mediation(self):
+        from agent_orchestrator import engine
+        self.store.message('lead', 'you', 'OLD VISION SHOULD STAY ARCHIVED')
+        lead_chat.clear(self.store, 'lead', reset=True)
+        self.store.message('lead', 'you', 'NEW VISION')
+        self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,created) VALUES(?,?,?,?,?,?)",
+                         ('q-new', 'design', 'lead', 'Choose approach', 'pending', time.time()))
+        with patch('agent_orchestrator.engine.start') as start:
+            engine.pump_questions(self.store)
+        prompt = start.call_args.args[2]
+        self.assertIn('NEW VISION', prompt)
+        self.assertNotIn('OLD VISION', prompt)
+
+    def test_clear_keeps_vision_for_question_mediation(self):
+        from agent_orchestrator import engine
+        self.store.message('lead', 'you', 'KEEP ORIGINAL VISION')
+        lead_chat.clear(self.store, 'lead')
+        self.store.write("INSERT INTO lead_questions(id,worker,lead,question,status,created) VALUES(?,?,?,?,?,?)",
+                         ('q-new', 'design', 'lead', 'Choose approach', 'pending', time.time()))
+        with patch('agent_orchestrator.engine.start') as start:
+            engine.pump_questions(self.store)
+        self.assertIn('KEEP ORIGINAL VISION', start.call_args.args[2])
+
+    def test_run_reservation_consumes_queue_once_and_rolls_back_when_busy(self):
+        from agent_orchestrator import engine
+        queued = self.store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', ('lead', 'Queued', 'chat'))
+        self.running('r-busy')
+        with patch.object(engine, 'has_commit', return_value=True), patch('agent_orchestrator.engine.subprocess.Popen') as process:
+            with self.assertRaisesRegex(ValueError, 'already has a running turn'):
+                engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
+            self.assertEqual(self.store.one('SELECT id FROM lead_queue')['id'], queued)
+            process.assert_not_called()
+            self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
+            process.return_value.pid = 999999
+            engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
+            self.assertEqual(self.store.rows('SELECT * FROM lead_queue'), [])
+            with self.assertRaisesRegex(ValueError, 'already consumed'):
+                engine.start(self.store, 'lead', 'Queued', 'chat', queued_id=queued)
+            self.assertEqual(process.call_count, 1)

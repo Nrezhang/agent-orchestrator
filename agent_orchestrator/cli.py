@@ -182,7 +182,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(engine.add_task(store, chat["project"], args.value, args.skill))
         elif args.command == "verify":
             command = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
-            code = engine.verify(store, args.task, command)
+            code = engine.operator_verify(store, args.task, command)
+            engine.pump(store)
             print(f"Verification recorded: exit {code}")
             return 0 if code == 0 else 1
         elif args.command == "review":

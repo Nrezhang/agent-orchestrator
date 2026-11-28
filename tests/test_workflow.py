@@ -68,12 +68,24 @@ class Workflow(unittest.TestCase):
         self.lead = self.store.one("SELECT * FROM chats WHERE role='lead'")
 
     def tearDown(self):
+        # A finished run can still be starting its next reviewer in engine.pump().
+        exited = set()
         while True:
-            running = self.store.rows("SELECT * FROM runs WHERE status='running'")
-            if not running:
+            jobs = [row["id"] for row in self.store.rows("SELECT id FROM runs") if row["id"] not in exited]
+            if not jobs:
                 break
-            for job in running:
-                self.wait(job["id"])
+            for job in jobs:
+                pid = self.wait(job)["pid"]
+                deadline = time.monotonic() + 15
+                while pid:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("Detached fixture runner did not exit")
+                    time.sleep(.02)
+                exited.add(job)
         self.store.close()
         self.env.stop()
         self.tmp.cleanup()
@@ -344,6 +356,9 @@ class Workflow(unittest.TestCase):
             skills.install_managed(self.repo, 'file:///tmp/bad', 'specialist')
 
     def test_lead_answer_preserves_planning_mode(self):
+        def reserve(store, chat, prompt, kind, queued_id=None):
+            store.write('DELETE FROM lead_queue WHERE id=?', (queued_id,))
+            return 'r-answer'
         for kind in ('plan', 'autoplan'):
             with patch('agent_orchestrator.engine.subprocess.Popen') as popen, patch.object(engine, 'has_commit', return_value=True):
                 popen.return_value.pid = 999999
@@ -352,7 +367,7 @@ class Workflow(unittest.TestCase):
             self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)", ('r-old-mediation-' + kind, self.lead['id'], 'Earlier answer', 'mediate:q-done', 'finished', time.time()))
             self.store.question(self.lead['id'], 'Choose scope')
             item = self.store.one('SELECT id FROM inbox WHERE closed IS NULL')
-            with patch.object(engine, 'start', return_value='r-answer') as start:
+            with patch.object(engine, 'start', side_effect=reserve) as start:
                 commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Small scope")
                 self.assertEqual(start.call_args.args[-1], kind)
 
@@ -413,7 +428,7 @@ class Workflow(unittest.TestCase):
         inbox = self.store.one('SELECT * FROM inbox WHERE id=?', (item['inbox_id'],))
         self.assertEqual(inbox['chat'], self.lead['id'])
         self.assertEqual(self.store.rows('SELECT * FROM inbox WHERE chat=?', (worker,)), [])
-        self.assertEqual(commands.execute(self.store, self.lead['id'], 'Use a local model.'), 'Decision sent to the worker.')
+        self.assertEqual(commands.execute(self.store, self.lead['id'], f"/answer {item['inbox_id']} Use a local model."), 'Decision sent to the worker.')
         run = self.store.one('SELECT * FROM runs WHERE chat=? ORDER BY started DESC LIMIT 1', (worker,))
         self.assertIn('Use a local model.', run['prompt'])
         self.assertEqual(self.wait(run['id'])['status'], 'finished')
@@ -528,7 +543,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(recovered['status'], 'awaiting_user')
         self.assertIsNone(recovered['response_run'])
         self.assertEqual(self.store.chat(worker)['status'], 'failed')
-        commands.execute(self.store, self.lead['id'], 'Use the current approach')
+        commands.execute(self.store, self.lead['id'], f"/answer {recovered['inbox_id']} Use the current approach")
         recovered = self.store.one("SELECT * FROM lead_questions WHERE id='q-spawn'")
         self.assertEqual(recovered['status'], 'answered')
         self.assertEqual(self.wait(recovered['response_run'])['status'], 'finished')
@@ -568,8 +583,8 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cannot be dismissed'):
             commands.execute(self.store, self.lead['id'], f"/dismiss {item['id']}")
         with patch.object(engine, 'start', return_value='r-answer') as start:
-            commands.execute(self.store, self.lead['id'], 'Keep them')
-            self.assertEqual(start.call_args.args[2], 'Keep them')
+            commands.execute(self.store, self.lead['id'], f"/answer {item['id']} Keep them")
+            self.assertIn('Selected answer: Keep them', start.call_args.args[2])
         self.assertIsNotNone(self.store.one('SELECT * FROM inbox')['closed'])
 
     def test_start_has_no_global_concurrency_cap(self):

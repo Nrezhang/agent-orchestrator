@@ -251,7 +251,7 @@ def background(root: object, chat: str, text: str) -> str:
         return result
     except (ValueError, OSError) as exc:
         store.message(chat, "error", str(exc))
-        return str(exc)
+        raise
     finally:
         store.close()
 
