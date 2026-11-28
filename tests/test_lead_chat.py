@@ -54,6 +54,32 @@ class LeadChat(unittest.TestCase):
         self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
         self.assertEqual(self.store.one('SELECT * FROM lead_queue')['prompt'], 'What is the progress?')
 
+    def test_accepted_replacement_prevents_retry_of_earlier_decision_images(self):
+        import base64
+        image = Path(self.temp.name) / 'original.gif'
+        image.write_bytes(base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='))
+        decision = self.store.question('lead', 'Which design?', category='decision')
+        with patch('agent_orchestrator.engine.start', side_effect=ValueError('reservation failed')):
+            with self.assertRaisesRegex(ValueError, 'reservation failed'):
+                commands.execute(self.store, 'lead', f'/answer {decision} Original', [image])
+        old = self.store.one('SELECT id FROM lead_queue WHERE decision_id=?', (decision,))['id']
+        image.unlink()
+        self.running('r-busy')
+        commands.execute(self.store, 'lead', f'/answer {decision} Corrected')
+        replacement = self.store.one('SELECT * FROM lead_queue WHERE failure IS NULL')
+        self.assertEqual(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'], replacement['id'])
+        self.store.write("UPDATE runs SET status='finished' WHERE id='r-busy'")
+        with patch('agent_orchestrator.engine.start') as start:
+            with self.assertRaisesRegex(ValueError, 'different reply'):
+                commands.execute(self.store, 'lead', f'/retry {old}')
+            start.assert_not_called()
+            lead_chat.pump(self.store)
+            self.assertEqual(start.call_count, 1)
+            self.assertTrue(start.call_args.args[2].endswith('Selected answer: Corrected'))
+        with self.store.db:
+            lead_chat.close_decision(self.store, replacement)
+        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE retry_queue=?', (old,))['closed'])
+
     def test_numbered_choice_keeps_original_question_in_durable_answer(self):
         self.running('r-busy')
         decision = self.store.question('lead', 'Which feature should be checked?', category='decision')
@@ -63,7 +89,7 @@ class LeadChat(unittest.TestCase):
         queued = self.store.one('SELECT * FROM lead_queue')
         self.assertIn('Which feature should be checked?', queued['prompt'])
         self.assertIn('Selected answer: feature-search', queued['prompt'])
-        self.assertIsNotNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
+        self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (decision,))['closed'])
 
     def test_clear_preserves_thread_history_and_tasks_reset_refuses_active_work(self):
         self.store.write("UPDATE chats SET thread='thread-original' WHERE id='lead'")
@@ -147,6 +173,31 @@ class LeadChat(unittest.TestCase):
         with patch('agent_orchestrator.engine.start') as start:
             engine.pump_questions(self.store)
         self.assertIn('KEEP ORIGINAL VISION', start.call_args.args[2])
+
+    def test_recovery_restores_decision_after_reservation_before_delivery(self):
+        from agent_orchestrator import engine
+
+        decision = self.store.question('lead', 'Which design?', category='decision')
+        queued = self.store.write("""INSERT INTO lead_queue(chat,prompt,kind,decision_id,decision_answer)
+                                    VALUES('lead','First design','chat',?,'First design')""", (decision,))
+        self.store.write('UPDATE inbox SET answer_queue=? WHERE id=?', (queued, decision))
+        with patch.object(engine, 'has_commit', return_value=True), patch.object(engine.subprocess, 'Popen') as popen:
+            popen.return_value.pid = 999999
+            run = engine.start(self.store, 'lead', 'First design', queued_id=queued)
+        self.store.close()
+        self.store = Store(Path(self.temp.name))
+        with patch.object(engine.os, 'kill', side_effect=ProcessLookupError):
+            engine.recover(self.store)
+        self.assertEqual(self.store.one('SELECT status FROM runs WHERE id=?', (run,))['status'], 'interrupted')
+        restored = self.store.one('SELECT * FROM lead_queue WHERE id=?', (queued,))
+        self.assertEqual(restored['decision_id'], decision)
+        self.assertEqual(restored['decision_answer'], 'First design')
+        self.assertIsNotNone(restored['failure'])
+        self.assertIsNone(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'])
+        with patch.object(engine, 'start', return_value='r-retry') as start:
+            commands.execute(self.store, 'lead', f'/retry {queued}')
+            start.assert_called_once_with(self.store, 'lead', 'First design', 'chat', queued_id=queued)
+        self.assertEqual(self.store.one('SELECT answer_queue FROM inbox WHERE id=?', (decision,))['answer_queue'], queued)
 
     def test_run_reservation_consumes_queue_once_and_rolls_back_when_busy(self):
         from agent_orchestrator import engine

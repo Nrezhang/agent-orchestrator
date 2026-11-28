@@ -16,8 +16,9 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.strip import Strip
 from textual.css.query import NoMatches
-from textual.widgets import Button, Footer, Label, RichLog, Select, Static, TabbedContent, TabPane, TextArea
+from textual.widgets import Button, Footer, Label, OptionList, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 
+from .attachments import drop_paths
 from .store import pr_url
 from .graph import active_tree
 from .inbox import present
@@ -158,7 +159,7 @@ def read_state(root: Path, selected: str, revisions: dict, project: str | None =
                         WHERE c.project=? AND i.closed IS NULL ORDER BY i.created''', (project,))
         return {'projects': projects, 'chats': chats, 'selected': chat['id'], 'lead': lead, 'messages': messages,
                 'usage': usage,
-                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE chat=? GROUP BY chat', (lead['id'],)),
+                'queued': rows('SELECT chat,COUNT(*) count FROM lead_queue WHERE chat=? AND failure IS NULL GROUP BY chat', (lead['id'],)),
                 'tasks': tasks,
                 'activity': {id_: m['text'] for id_, m in previews.items() if m},
                 'questions': present(inbox, project_chats, tasks, rows('SELECT * FROM lead_questions WHERE lead=?', (lead['id'],)))}
@@ -260,6 +261,17 @@ class Composer(TextArea):
         else:
             await super()._on_key(event)
 
+    def _on_paste(self, event):
+        event.stop()
+        if self.read_only:
+            event.prevent_default()
+            return
+        paths = drop_paths(event.text)
+        if paths and self.app.lead_id:
+            event.prevent_default()
+            self.app.pending_images().extend(paths)
+            self.app.render_images()
+
     def undo(self):
         if not self.read_only:
             super().undo()
@@ -335,6 +347,7 @@ class OverseerApp(App):
     #composer { height: 6; border: round $primary; margin-top: 1; }
     #decision-select, #decision-option { height: 3; }
     #decision-question { height: auto; max-height: 4; color: $warning; }
+    #images { height: auto; max-height: 5; border: none; }
     #composer:focus { border: heavy $accent; }
     #compose-actions { height: 3; align-vertical: middle; }
     #compose-help { width: 1fr; color: $text-muted; padding: 1 0; }
@@ -369,6 +382,7 @@ class OverseerApp(App):
         self.state = {}
         self.revisions, self.messages, self.rendered = {}, {}, {}
         self.cards, self.drafts = {}, {}
+        self.image_drafts = {}
         self.failed_messages = {}
         self.tree_signature = None
         self.expanded_reviews = set()
@@ -394,6 +408,7 @@ class OverseerApp(App):
                 yield Select([('New message to Lead', 0)], allow_blank=False, id='decision-select')
                 yield Static('', id='decision-question', markup=False)
                 yield Select([], prompt='Choose a suggested answer, or type your own', id='decision-option')
+                yield OptionList(id='images')
                 yield Composer(id='composer', soft_wrap=True, tab_behavior='focus')
                 with Horizontal(id='compose-actions'):
                     yield Static('Enter sends · Shift-Enter new line', id='compose-help')
@@ -415,6 +430,7 @@ class OverseerApp(App):
         yield Footer()
 
     async def on_mount(self):
+        self.query_one('#images').display = False
         self.query_one('#retry').display = False
         self.query_one('#decision-select').display = False
         self.query_one('#decision-option').display = False
@@ -475,6 +491,7 @@ class OverseerApp(App):
                 self.decision_id = 0
                 self.decision_signature = None
                 composer.load_text(self.drafts.get(self.lead_id, ''))
+                self.render_images()
             self.update_decisions()
             queued = next((q['count'] for q in state['queued'] if q['chat'] == self.lead_id), 0)
             self.query_one('#compose-help', Static).update(f'{queued} messages queued · Enter sends' if queued else 'Enter sends · Shift-Enter new line')
@@ -520,6 +537,24 @@ class OverseerApp(App):
     def draft_key(self):
         return f'{self.lead_id}:decision:{self.decision_id}' if self.decision_id else self.lead_id
 
+    def pending_images(self):
+        return self.image_drafts.setdefault(self.draft_key(), [])
+
+    def render_images(self):
+        options = self.query_one('#images', OptionList)
+        options.clear_options().add_options(Text('Remove · ' + clean(path.name)) for path in self.pending_images())
+        options.display = bool(self.pending_images())
+        if options.display:
+            options.highlighted = 0
+
+    @on(OptionList.OptionSelected, '#images')
+    def remove_image(self, event):
+        images = self.pending_images()
+        if self.pending_project is None and event.option_index < len(images):
+            del images[event.option_index]
+            self.render_images()
+            self.action_compose()
+
     def pending_decisions(self):
         return [q for q in self.state.get('questions', []) if q['kind'] == 'decision']
 
@@ -544,6 +579,7 @@ class OverseerApp(App):
         self.drafts[self.draft_key()] = composer.text
         self.decision_id = number
         composer.load_text(self.drafts.get(self.draft_key(), ''))
+        self.render_images()
         self.render_decision()
 
     def update_retry(self):
@@ -551,7 +587,7 @@ class OverseerApp(App):
         button = self.query_one('#retry', Button)
         button.display = bool(pending)
         button.disabled = self.sending
-        button.tooltip = Text(pending[0]) if pending else None
+        button.tooltip = Text(clean(pending[0][0]) or "Image attachment") if pending else None
 
     def render_decision(self):
         self.update_retry()
@@ -802,48 +838,55 @@ class OverseerApp(App):
             pending = self.failed_messages.get(draft_key)
             if not pending:
                 return
-            text = pending[0]
+            text, images = pending[0]
+            text = text.strip()
         else:
             text = composer.text.strip()
-        if (not text or not self.lead_id or self.sending or self.state.get('selected') != self.selected
+            images = self.pending_images().copy()
+        if (not (text or images) or not self.lead_id or self.sending or self.state.get('selected') != self.selected
                 or self.pending_project is not None
                 or self.query_one('#project-select', Select).value != self.state['lead']['project']
                 or self.query_one('#decision-select', Select).value != self.decision_id):
             return
-        if text == '/quit':
+        if text == '/quit' and not images:
             self.exit()
             return
-        if self.demo and text.split()[0] not in ('/help', '/tasks', '/inbox', '/usage', '/skills'):
+        if self.demo and (images or text.split()[0] not in ('/help', '/tasks', '/inbox', '/usage', '/skills')):
             self.query_one('#notice', Static).update('Preview only. Open a project to send messages.')
             return
         self.sending = True
         target = self.lead_id
-        original = text
+        original = text if retry else composer.text
         if self.decision_id:
             text = f'/answer {self.decision_id} {text}'
         if not retry:
             composer.load_text('')
             self.drafts[draft_key] = ''
+            self.pending_images().clear()
+            self.render_images()
         self.update_retry()
         self.query_one('#send', Button).disabled = True
         self.query_one('#notice', Static).update('Sending to Lead…')
-        self.run_worker(self.deliver(target, text, original, draft_key, retry), exit_on_error=False)
+        self.run_worker(self.deliver(target, text, original, draft_key, retry, images), exit_on_error=False)
 
-    async def deliver(self, target, text, original, draft_key, retry):
+    async def deliver(self, target, text, original, draft_key, retry, images):
         try:
-            await asyncio.to_thread(background, self.root, target, text)
+            await asyncio.to_thread(background, self.root, target, text, images)
         except Exception as exc:
             active = self.draft_key() == draft_key and self.query('#composer')
             composer = self.query_one('#composer', Composer) if active else None
             if not retry:
-                if (composer.text if composer is not None else self.drafts.get(draft_key)):
-                    self.failed_messages.setdefault(draft_key, []).append(original)
+                if (composer.text if composer is not None else self.drafts.get(draft_key)) or self.image_drafts.get(draft_key):
+                    self.failed_messages.setdefault(draft_key, []).append((original, images))
                 elif composer is not None:
                     composer.load_text(original)
+                    self.image_drafts[draft_key] = images
+                    self.render_images()
                 else:
                     self.drafts[draft_key] = original
+                    self.image_drafts[draft_key] = images
             if active:
-                self.query_one('#notice', Static).update('Could not send: ' + str(exc))
+                self.query_one('#notice', Static).update('Could not send: ' + clean(str(exc)))
         else:
             if retry:
                 self.failed_messages[draft_key].pop(0)

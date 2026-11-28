@@ -4,7 +4,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features, planning
+from . import attachments, engine, skills, lead_chat, features, planning
 from .store import Store, dumps, pr_url
 from .inbox import choices
 
@@ -31,6 +31,7 @@ HELP = """Describe work in the lead chat, or use:
 /dismiss NUMBER            dismiss a stale informational inbox item
 /report                    ask the lead to assess ledger progress and blockers
 /usage                     tokens, estimated cost, runtime and inbox waiting
+/retry QUEUE_NUMBER        retry a failed message in this Lead chat
 /recover                   mark dead runners as interrupted
 /clear                     clear the Lead view; keep its context and history
 /reset                     start fresh Lead context when idle; keep history/tasks
@@ -42,14 +43,20 @@ Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. 
 """
 
 
-def execute(store: Store, chat_id: str, line: str) -> str:
+def execute(store: Store, chat_id: str, line: str, images=()) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
-        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
+        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat", images)
     cmd, _, tail = line.partition(" ")
+    if images and cmd not in ("/plan", "/run", "/report", "/answer"):
+        raise ValueError("Remove the images before running this command")
+    if cmd == "/retry":
+        if not tail.strip().isdigit():
+            raise ValueError("Usage: /retry QUEUE_NUMBER")
+        return lead_chat.retry(store, chat_id, int(tail))
     if cmd == "/help":
         return HELP
     if cmd in ('/clear', '/reset'):
@@ -77,7 +84,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
         prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))
         kind = {"/plan": "plan", "/run": "autoplan", "/report": "chat"}[cmd]
-        return lead_chat.submit(store, lead["id"], prompt, kind)
+        return lead_chat.submit(store, lead["id"], prompt, kind, images)
     if cmd == "/task":
         skill, _, title = tail.partition(" ")
         if not title.strip():
@@ -139,17 +146,19 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         if not tail.strip().isdigit():
             raise ValueError("Usage: /dismiss INBOX_NUMBER")
         item = store.one("SELECT i.* FROM inbox i JOIN chats c ON c.id=i.chat WHERE i.id=? AND i.closed IS NULL AND c.project=?", (int(tail.strip()), chat["project"]))
-        if item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
+        if item.get("answer_queue") is not None or item.get("category") == "decision" or item["question"].startswith("Review required:") or store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],)):
             raise ValueError("This item needs a check/review or a decision; it cannot be dismissed")
         store.write("UPDATE inbox SET closed=? WHERE id=?", (time.time(), item["id"]))
         return "Inbox item dismissed."
     if cmd == "/answer":
         number, _, answer = tail.partition(" ")
-        if not number.isdigit() or not answer.strip():
+        if not number.isdigit() or not (answer.strip() or images):
             raise ValueError("Usage: /answer NUMBER ANSWER")
         item = store.one("SELECT * FROM inbox WHERE id=? AND closed IS NULL", (int(number),))
         if store.chat(item["chat"])["project"] != chat["project"]:
             raise ValueError("That inbox item belongs to a different project")
+        if item.get('retry_queue') is not None:
+            raise ValueError(f"Did you mean /retry {item['retry_queue']} to resend the saved reply to its original recipient?")
         if item["question"].startswith("Review required:"):
             raise ValueError("Review items require /verify and /review; a chat answer cannot certify work")
         options = choices(item)
@@ -160,20 +169,24 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
             JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
         if splits:
+            if images:
+                raise ValueError("Remove the images before choosing a feature split")
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
-        decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
+        decisions = store.rows("SELECT id,status,lead FROM lead_questions WHERE inbox_id=?", (item["id"],))
         if decisions:
-            return engine.answer_worker_decision(store, decisions[0]["id"], answer)
+            if decisions[0]['status'] != 'awaiting_user' or decisions[0]['lead'] != chat_id:
+                raise ValueError('Check the original decision in the Lead chat before replying.')
+            with attachments.stage(store, images) as refs:
+                return engine.answer_worker_decision(store, decisions[0]["id"], answer, refs)
         target = store.chat(item["chat"])
         kind = "chat"
         if target["role"] == "lead":
             previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
             kind = previous[0]["kind"] if previous else "autoplan"
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind)
-        else:
-            result = engine.start(store, item["chat"], answer, kind)
-        store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
+            result = lead_chat.submit(store, item['chat'], prompt, kind, images, item['id'], answer)
+            return 'Answer delivered: ' + result
+        result = lead_chat.submit(store, item["chat"], answer, kind, images, item["id"], answer, origin_chat=chat_id)
         return "Answer delivered: " + result
     if cmd == "/usage":
         return dumps(store.snapshot()["usage"])

@@ -268,13 +268,13 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.post_message(Key('n', 'n'))
                 await pilot.pause()
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', 'first')
+                send.assert_called_once_with(app.root, 'lead', 'first', [])
                 self.assertEqual(composer.text, 'n')
 
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading
         started, release = threading.Event(), threading.Event()
-        def send(root, target, text):
+        def send(root, target, text, images):
             self.assertEqual((target, text), ('lead', '/tasks'))
             started.set()
             release.wait(3)
@@ -313,7 +313,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Keep archived projects hidden')
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden', [])
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
@@ -403,7 +403,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 composer.load_text('Alpha answer')
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer')
+                send.assert_called_once_with(app.root, 'other-lead', f'/answer {number} Alpha answer', [])
                 project.focus()
                 await pilot.press('enter', 'down', 'enter')
                 self.assertEqual((app.selected, app.lead_id), ('lead', 'lead'))
@@ -459,7 +459,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             with patch('agent_orchestrator.textual_ui.background') as send:
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', 'Message for Lead')
+                send.assert_called_once_with(app.root, 'lead', 'Message for Lead', [])
             decision.value = number
             await pilot.pause()
             self.assertEqual(composer.text, 'Answer to decision')
@@ -514,7 +514,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Destination draftx')
                 await pilot.click('#send')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx')
+                send.assert_called_once_with(app.root, 'other-lead', 'Destination draftx', [])
                 project.value = 'p-demo'
                 await pilot.pause()
                 self.assertEqual(composer.text, 'Source draft')
@@ -572,16 +572,196 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 project.value = 'p-demo'
                 composer.action_send()  # The selector changed before its snapshot was loaded.
                 await pilot.pause()
-                send.assert_called_once_with(app.root, 'lead', 'Launchpad message')
+                send.assert_called_once_with(app.root, 'lead', 'Launchpad message', [])
                 self.assertEqual(composer.text, 'Launchpad follow-up')
                 self.assertTrue(app.query_one('#retry').display)
                 send.side_effect = None
                 await pilot.click('#retry')
                 await app.workers.wait_for_complete()
                 self.assertEqual(send.call_count, 2)
-                send.assert_called_with(app.root, 'lead', 'Launchpad message')
+                send.assert_called_with(app.root, 'lead', 'Launchpad message', [])
                 self.assertFalse(app.query_one('#retry').display)
                 self.assertEqual(composer.text, 'Launchpad follow-up')
+
+    async def test_image_drops_removal_project_drafts_and_unreadable_send(self):
+        from textual.events import Paste
+        from textual.widgets import OptionList
+        import shlex
+
+        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/other', 'other'))
+        self.store.write("INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                         ('other-lead', 'other', 'Lead', 'lead', '', '', '/example/other', 1, 1))
+        app = OverseerApp(self.store, 'lead')
+        first = Path(self.temp.name) / 'first image.png'
+        missing = Path(self.temp.name) / 'missing image.jpg'
+        first.write_bytes(b'\x89PNG\r\n\x1a\n')
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.post_message(Paste('ordinary text\n' + first.as_uri()))
+            composer.post_message(Paste(shlex.quote(str(first)) + ' ' + missing.as_uri()))
+            await pilot.pause()
+            original = 'ordinary text\n' + first.as_uri()
+            self.assertEqual(composer.text, original)
+            options = app.query_one('#images', OptionList)
+            self.assertEqual([str(options.get_option_at_index(i).prompt) for i in range(2)],
+                             ['Remove · first image.png', 'Remove · missing image.jpg'])
+            options.focus()
+            await pilot.press('enter')
+            self.assertEqual(app.pending_images(), [missing])
+            app.query_one('#project-select', Select).value = 'other'
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [])
+            composer.post_message(Paste(str(first).replace(' ', r'\ ')))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [first])
+            app.query_one('#project-select', Select).value = 'p-demo'
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [missing])
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertIn('Could not send', str(app.query_one('#notice').render()))
+            self.assertEqual(composer.text, original)
+            self.assertEqual(app.pending_images(), [missing])
+            self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+
+    async def test_image_filenames_and_errors_render_without_terminal_controls(self):
+        from textual.events import Paste
+        from textual.widgets import OptionList, Static
+
+        image = Path(self.temp.name) / '\x1b[31mscreen\x1b[0m\x07.png'
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.textual_ui.background',
+                   side_effect=ValueError('Unreadable image: ' + image.name)) as send:
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('Use this screenshot as the layout reference')
+                composer.post_message(Paste(image.as_uri()))
+                await pilot.pause()
+                options = app.query_one('#images', OptionList)
+                self.assertEqual(str(options.get_option_at_index(0).prompt), 'Remove · screen .png')
+                rows = '\n'.join(options.render_line(y).text for y in range(options.size.height))
+                self.assertIn('Remove · screen .png', rows)
+                self.assertNotIn('\x1b', rows)
+                self.assertNotIn('\x07', rows)
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                send.assert_called_once_with(app.root, 'lead',
+                                             'Use this screenshot as the layout reference', [image])
+                notice = app.query_one('#notice', Static)
+                self.assertEqual(str(notice.render()), 'Could not send: Unreadable image: screen .png')
+                rows = '\n'.join(notice.render_line(y).text for y in range(notice.size.height))
+                self.assertIn('Unreadable image: screen .png', rows)
+                self.assertNotIn('\x1b', rows)
+                self.assertNotIn('\x07', rows)
+                self.assertEqual(app.pending_images(), [image])
+                self.assertEqual(composer.text, 'Use this screenshot as the layout reference')
+
+    async def test_inbox_shows_retry_for_failed_image_delivery(self):
+        from agent_orchestrator import lead_chat
+
+        queued = self.store.write("INSERT INTO lead_queue(chat,prompt,kind) VALUES('lead','Original request','plan')")
+        with patch('agent_orchestrator.engine.start', side_effect=ValueError('reservation failed')):
+            lead_chat.pump(self.store)
+        notice = self.store.one('SELECT id FROM inbox WHERE retry_queue=?', (queued,))
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            log = app.query_one('#questions', RichLog)
+            await wait_for_log_row(pilot, log, f'/retry {queued}')
+            self.assertNotIn(f"/answer {notice['id']} ", '\n'.join(line.text for line in log.lines))
+
+    async def test_bare_uri_preserves_literal_apostrophes_among_shell_paths(self):
+        from textual.events import Paste
+        import shlex
+
+        folder = Path(self.temp.name)
+        wanted = folder / "team's draft's.png"
+        other = folder / 'teams drafts.png'
+        wanted.write_bytes(b'wanted')
+        other.write_bytes(b'other')
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            uri = folder.as_uri() + "/team's%20draft's.png"
+            app.query_one(Composer).post_message(Paste(shlex.quote(str(other)) + ' ' + uri))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [other, wanted])
+            self.assertEqual(app.query_one(Composer).text, '')
+
+    async def test_undecodable_file_uris_never_attach_a_replacement_filename(self):
+        from textual.events import Paste
+
+        folder = Path(self.temp.name)
+        replacement = folder / '\ufffd.png'
+        replacement.touch()
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            for encoded in ('%FE.png', '%FF.png'):
+                uri = folder.as_uri() + '/' + encoded
+                composer.load_text('')
+                composer.post_message(Paste(uri))
+                await pilot.pause()
+                self.assertEqual(composer.text, uri)
+                self.assertEqual(app.pending_images(), [])
+            composer.post_message(Paste(replacement.as_uri()))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [replacement])
+
+    async def test_cumulative_attachment_limits_preserve_draft(self):
+        from PIL import Image
+        from textual.events import Paste
+        from agent_orchestrator import attachments
+
+        still = Path(self.temp.name) / 'still.png'
+        animation = Path(self.temp.name) / 'animation.gif'
+        first = Image.new('RGB', (2, 2), 'blue')
+        first.save(still)
+        first.save(animation, save_all=True, append_images=[Image.new('RGB', (2, 2), 'red')])
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.load_text('Compare both images')
+            composer.post_message(Paste(still.as_uri() + ' ' + animation.as_uri()))
+            await pilot.pause()
+            for limit, budget, error in [('MAX_BYTES', still.stat().st_size + animation.stat().st_size - 1, 'byte limit'),
+                                         ('MAX_FRAMES', 2, 'frame limit'), ('MAX_PIXELS', 11, 'pixel')]:
+                with self.subTest(limit=limit), patch.object(attachments, limit, budget):
+                    await pilot.press('enter')
+                    await app.workers.wait_for_complete()
+                    self.assertIn(error, str(app.query_one('#notice').render()))
+                    self.assertEqual(composer.text, 'Compare both images')
+                    self.assertEqual(app.pending_images(), [still, animation])
+                    self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+                    self.assertEqual(list((self.store.root / 'attachments').iterdir()), [])
+
+    async def test_truncated_image_preserves_draft(self):
+        from textual.events import Paste
+
+        image = Path(self.temp.name) / 'truncated.png'
+        image.write_bytes(b'\x89PNG\r\n\x1a\n')
+        app = OverseerApp(self.store, 'lead')
+        with patch('agent_orchestrator.engine.start') as start:
+            async with app.run_test(size=(140, 45)) as pilot:
+                await pilot.pause()
+                composer = app.query_one(Composer)
+                composer.load_text('Inspect this screenshot')
+                composer.post_message(Paste(image.as_uri()))
+                await pilot.pause()
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                self.assertIn('Invalid or incomplete image: truncated.png', str(app.query_one('#notice').render()))
+                self.assertEqual(composer.text, 'Inspect this screenshot')
+                self.assertEqual(app.pending_images(), [image])
+                self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
+                self.assertEqual(list((self.store.root / 'attachments').iterdir()), [])
+                start.assert_not_called()
 
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading

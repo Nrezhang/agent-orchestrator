@@ -31,7 +31,11 @@ def present(items, chats, tasks, questions):
         summary = text
         action = 'Inspect the details with the Lead. Dismiss this notice only if it is resolved or outdated.'
         command = f"/dismiss {item['id']}"
-        if decision or item.get('category') == 'decision':
+        if item.get('answer_queue') is not None and item.get('closed') is None:
+            title = 'Reply pending delivery'
+            action = 'The saved reply is waiting for Codex.'
+            command = ''
+        elif decision or item.get('category') == 'decision':
             kind, title = 'decision', 'Your decision is needed'
             action = 'Reply in the Lead chat to resume the waiting agent.'
             command = f"/answer {item['id']} YOUR RESPONSE"
@@ -50,7 +54,10 @@ def present(items, chats, tasks, questions):
             summary = text.splitlines()[0]
             action = 'Inspect the error details and resolve the cause before retrying. This is a run notice, not a product decision.'
             command = f"/answer {item['id']} RETRY INSTRUCTIONS"
-            if text.startswith('Automatic review could not start:'):
+            if item.get('retry_queue') is not None:
+                action = 'Resolve the error, then resend the saved message and attachments in the original Lead chat.'
+                command = f"/retry {item['retry_queue']}"
+            elif text.startswith('Automatic review could not start:'):
                 command = f"/review {task['id']}" if task else '/tasks'
         result.append(dict(item, kind=kind, title=title, summary=summary[:400], detail=text,
                            context=task.get('title') or chat.get('name', 'Agent'), project=chat.get('project'),

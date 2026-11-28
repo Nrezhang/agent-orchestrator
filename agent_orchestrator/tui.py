@@ -245,10 +245,10 @@ def read_input(win, buffer):
     return buffer.feed(keys)
 
 
-def background(root: object, chat: str, text: str) -> str:
+def background(root: object, chat: str, text: str, images=()) -> str:
     store = Store(root)
     try:
-        result = commands.execute(store, chat, text)
+        result = commands.execute(store, chat, text, images)
         store.message(chat, "desk", result)
         return result
     except (ValueError, OSError) as exc:
