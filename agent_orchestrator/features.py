@@ -21,14 +21,18 @@ def valid_check(command):
         isinstance(arg, str) and arg and "\0" not in arg for arg in command)
 
 
+class ProjectCheckConfigurationError(ValueError):
+    """The project has no usable configured check command."""
+
+
 def read_project_check(root, project_id):
     path = root / "checks.json"
     try:
         command = json.loads(path.read_text())[project_id]
     except (OSError, ValueError, KeyError, TypeError):
-        raise ValueError("Configure this project's check in Lead with /feature-check COMMAND [ARGS]")
+        raise ProjectCheckConfigurationError("Configure this project's check in Lead with /feature-check COMMAND [ARGS]")
     if not valid_check(command):
-        raise ValueError("Project check must be a nonempty argument list in checks.json")
+        raise ProjectCheckConfigurationError("Project check must be a nonempty argument list in checks.json")
     return command
 
 

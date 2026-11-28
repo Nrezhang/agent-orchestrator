@@ -219,7 +219,9 @@ def after_worker(store, task_id: str) -> None:
         code = engine.verify(store, task_id, argv)
     except (OSError, ValueError) as exc:
         lead = store.one("SELECT id FROM chats WHERE project=? AND role='lead'", (task['project'],))
-        store.question(lead['id'], f"Checks need configuration or attention for {task['title']}: {exc}", task_id=task['id'])
+        category = 'check_configuration' if isinstance(exc, features.ProjectCheckConfigurationError) else 'notice'
+        store.question(lead['id'], f"Checks need configuration or attention for {task['title']}: {exc}",
+                       category=category, task_id=task['id'])
         return
     if code:
         check = store.one('SELECT output FROM checks WHERE task=? ORDER BY id DESC LIMIT 1', (task_id,))

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from . import skills
+from .inbox import require_task_action
 from .store import Store, dumps, uid
 
 MAX_LEAD_ROUNDS = 6
@@ -135,7 +136,7 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, *, inbox_id=None) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
@@ -150,6 +151,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     try:
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
+            if inbox_id is not None:
+                require_task_action(store, inbox_id, kind.removeprefix('review:'), 'review')
             if queued_id is not None:
                 consumed = store.db.execute("DELETE FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
                                             (queued_id, chat_id, prompt, requested_kind)).rowcount
@@ -291,26 +294,30 @@ def certify(store: Store, task_id: str) -> bool:
     return valid
 
 
-def operator_verify(store: Store, task_id: str, argv: list[str]) -> int:
+def operator_verify(store: Store, task_id: str, argv: list[str], *, inbox_id=None) -> int:
     """Serialize an operator's check with integration and publication of that feature."""
     from . import features
     owner = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
                           WHERE t.id=?""", (task_id,))
-    if owner:
-        with features.locked(store, owner[0]["id"]) as acquired:
+    if owner or inbox_id is not None:
+        with features.locked(store, owner[0]["id"] if owner else task_id) as acquired:
             if not acquired:
                 raise ValueError("Wait for feature integration or publication before running a check")
-            return verify(store, task_id, argv)
+            return verify(store, task_id, argv, inbox_id=inbox_id)
     return verify(store, task_id, argv)
 
 
-def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> int:
+def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300, *, inbox_id=None) -> int:
     task = store.task(task_id)
     if not task["chat"] or not argv:
         raise ValueError("Dispatch a task, then supply a check command")
     chat = store.chat(task["chat"])
     if chat["status"] == "running":
         raise ValueError("Wait for the worker before verifying")
+    if inbox_id is not None:
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            require_task_action(store, inbox_id, task_id, 'check')
     before = fingerprint(chat["cwd"])
     try:
         proc = subprocess.run(argv, cwd=chat["cwd"], stdout=subprocess.PIPE,
@@ -321,14 +328,19 @@ def verify(store: Store, task_id: str, argv: list[str], timeout: int = 300) -> i
     after = fingerprint(chat["cwd"])
     if before != after:
         rc, output = 125, output + "\nCheck changed the source tree; rerun against stable code."
-    store.write("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
-        VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
+    with store.db:
+        if inbox_id is not None:
+            # Certification or dismissal may finish while the check is running.
+            store.db.execute('BEGIN IMMEDIATE')
+            require_task_action(store, inbox_id, task_id, 'check')
+        store.db.execute("""INSERT INTO checks(task,command,exit_code,output,revision,fingerprint,ts)
+            VALUES(?,?,?,?,?,?,?)""", (task_id, dumps(argv), rc, output[-100000:], *after, time.time()))
     store.message(chat["id"], "check", f"exit {rc}: {dumps(argv)}\n{output[-12000:]}")
     certify(store, task_id)
     return rc
 
 
-def review(store: Store, task_id: str, skill: str) -> str:
+def review(store: Store, task_id: str, skill: str, *, inbox_id=None) -> str:
     task = store.task(task_id)
     if not task["chat"]:
         raise ValueError("Dispatch a worker before requesting a review")
@@ -344,7 +356,7 @@ def review(store: Store, task_id: str, skill: str) -> str:
     prompt = f"Task: {task_id}\nAcceptance criteria: {task['prompt']}\nDefinition of done: {task['definition_of_done']}\n"
     prompt += f"Review ALL changes since base commit {task['base']}: git diff {task['base']}, plus untracked files."
     try:
-        return start(store, id_, prompt, "review:" + task_id)
+        return start(store, id_, prompt, "review:" + task_id, inbox_id=inbox_id)
     except ValueError:
         if not store.rows("SELECT id FROM runs WHERE chat=?", (id_,)):
             store.write("DELETE FROM chats WHERE id=?", (id_,))

@@ -1,5 +1,6 @@
 """Real widget interactions against disposable ledgers; no live providers."""
 import asyncio
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 from textual.widgets import TabbedContent, RichLog, Select, OptionList, Input, Static
 from textual.containers import VerticalScroll
-from agent_orchestrator import commands, demo, engine, features
+from agent_orchestrator import commands, demo, engine, features, lead_actions
 from agent_orchestrator.store import Store
 from agent_orchestrator.textual_ui import OverseerApp, Composer, AgentCard, read_state
 
@@ -190,6 +191,24 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.query_one(Composer).text, 'Unrelated draft')
                 self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
 
+    def test_invalid_project_check_groups_new_and_legacy_notices(self):
+        (self.store.root / 'checks.json').write_text('{"p-demo":[]}')
+        self.store.write("""INSERT INTO features(id,project,title,prompt,base,target_branch,branch,
+                         review_skill,created,updated) VALUES('f','p-demo','Feature','','base','main','f','qa',0,0)""")
+        self.store.write("UPDATE tasks SET feature='f',status='needs_review'")
+        for task in self.store.tasks():
+            lead_actions.after_worker(self.store, task['id'])
+        notices = self.store.rows("SELECT * FROM inbox WHERE category='check_configuration'")
+        self.assertEqual({q['task_id'] for q in notices}, {'t-design', 't-nav'})
+        self.store.write("UPDATE inbox SET question='Project check cannot run' WHERE id=?", (notices[0]['id'],))
+        self.store.write("UPDATE inbox SET category='notice' WHERE id=?", (notices[1]['id'],))
+        items = read_state(self.store.root, 'lead', {})['inbox']
+        grouped = [item for item in items if 'configure' in item['actions']]
+        self.assertEqual(len(grouped), 1)
+        self.assertCountEqual(grouped[0]['members'], [q['id'] for q in notices])
+        for task in self.store.tasks():
+            self.assertIn(task['id'], grouped[0]['detail'])
+
     async def test_inbox_configuration_keeps_command_saved_by_another_reviewer(self):
         import fcntl
 
@@ -340,6 +359,61 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
                 command.assert_not_called()
                 self.assertEqual(self.store.task('t-design')['status'], 'needs_review')
+
+    async def test_inbox_rejects_check_and_review_closed_after_dialog_reread(self):
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(110, 42)) as pilot:
+            await pilot.click('#--content-tab-questions-pane')
+            for action in ('check', 'review'):
+                with self.subTest(action=action):
+                    self.store.write("UPDATE tasks SET status='needs_review' WHERE id='t-design'")
+                    number = self.store.question('design', 'Review required: run checks and QA.')
+                    await app.refresh_state()
+                    listing = app.query_one('#questions', OptionList)
+                    listing.highlighted = listing.get_option_index(str(number))
+                    listing.focus()
+                    await pilot.press('enter')
+                    app.screen.query_one(Input).value = 'false'
+                    original = features.locked if action == 'check' else engine.start
+
+                    def finish_before_reservation(store, *args, **kwargs):
+                        other = Store(store.root)
+                        try:
+                            other.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+                            other.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+                        finally:
+                            other.close()
+                        return original(store, *args, **kwargs)
+
+                    with patch.object(features if action == 'check' else engine,
+                                      'locked' if action == 'check' else 'start', side_effect=finish_before_reservation), \
+                            patch.object(engine.skills, 'resolve', return_value=self.temp.name), \
+                            patch.object(engine.subprocess, 'run') as run, patch.object(engine.subprocess, 'Popen') as launch:
+                        await pilot.click('#inbox-' + action)
+                        await app.workers.wait_for_complete()
+                        self.assertIn('item changed', str(app.screen.query_one('#action-status').render()))
+                        run.assert_not_called()
+                        launch.assert_not_called()
+                    self.assertEqual(self.store.task('t-design')['status'], 'verified')
+                    self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
+                    self.assertEqual(len(self.store.chats()), 4)
+                    await pilot.press('escape')
+
+    def test_inbox_check_discards_result_if_notice_closes_during_execution(self):
+        number = self.store.one("SELECT id FROM inbox WHERE question LIKE 'Review required:%'")['id']
+
+        def certify_during_check(argv, **kwargs):
+            self.store.write("UPDATE tasks SET status='verified' WHERE id='t-design'")
+            self.store.write('UPDATE inbox SET closed=1 WHERE id=?', (number,))
+            return subprocess.CompletedProcess(argv, 1, stdout='failed')
+
+        with patch.object(engine, 'fingerprint', return_value=('head', 'source')), \
+                patch.object(engine.subprocess, 'run', side_effect=certify_during_check) as run:
+            with self.assertRaisesRegex(ValueError, 'item changed'):
+                commands.execute(self.store, 'lead', '/verify t-design false', inbox_id=number)
+            run.assert_called_once()
+        self.assertEqual(self.store.task('t-design')['status'], 'verified')
+        self.assertEqual(self.store.rows('SELECT * FROM checks'), [])
 
     async def test_activity_categories_are_readable_as_plain_text(self):
         for role in ('error', 'check'):

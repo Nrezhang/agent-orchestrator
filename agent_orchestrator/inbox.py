@@ -72,10 +72,13 @@ def terminal_items(notices, tasks, chats, project, configured):
             continue
         detail = q['detail']
         prefix = 'Checks need configuration or attention for '
-        suffix = ": Configure this project's check in Lead with /feature-check COMMAND [ARGS]"
-        if q['kind'] == 'notice' and detail.startswith(prefix) and detail.endswith(suffix):
+        # Older ledgers stored configuration errors only in the notice text.
+        suffixes = (": Configure this project's check in Lead with /feature-check COMMAND [ARGS]",
+                    ": Project check must be a nonempty argument list in checks.json")
+        if q.get('category') == 'check_configuration' or (
+                q['kind'] == 'notice' and detail.startswith(prefix) and detail.endswith(suffixes)):
             task = tasks.get(q.get('task_id'), {})
-            title = detail[len(prefix):-len(suffix)]
+            title = detail.removeprefix(prefix).rsplit(': ', 1)[0]
             missing.append((q['id'], task.get('id'), task.get('title', title)))
             continue
         task = tasks.get(q.get('task_id') or q['task'], {})
@@ -121,3 +124,16 @@ def terminal_items(notices, tasks, chats, project, configured):
                           members=[n for n, _, _ in missing], actions=['dismiss'] if configured else ['configure']))
     rank = {'decision': 0, 'configuration': 1, 'error': 1, 'review': 2, 'verification': 3}
     return sorted(items, key=lambda item: rank.get(item['kind'], 4))
+
+
+def require_task_action(store, number, task_id, action):
+    """Recheck the same action offered by the terminal using the caller's ledger transaction."""
+    task = store.task(task_id)
+    chats = store.chats(task['project'])
+    items = store.rows('SELECT * FROM inbox WHERE id=? AND closed IS NULL', (number,))
+    questions = store.rows('SELECT * FROM lead_questions WHERE inbox_id=?', (number,))
+    notices = present(items, chats, [task], questions)
+    for item in terminal_items(notices, [task], chats, task['project'], configured=False):
+        if item['task'] == task_id and action in item['actions']:
+            return
+    raise ValueError('This item changed. Return to Inbox for current actions.')
