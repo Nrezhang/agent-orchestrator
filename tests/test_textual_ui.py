@@ -249,6 +249,33 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any('New hidden message' in line.text for line in log.lines))
             self.assertTrue(all(line.cell_length <= log.scrollable_content_region.width for line in log.lines))
 
+    async def test_role_accents_persist_with_attention_focus_and_selection(self):
+        self.store.write("UPDATE chats SET status='failed' WHERE id='qa'")
+        app = OverseerApp(self.store, 'qa', demo=True)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            screenshot = app.export_screenshot()
+            for chat, label, color in [('lead', 'Planner', '#B794F6'),
+                                       ('frontend', 'Implementer', '#49DBE8'),
+                                       ('qa', 'Reviewer', '#FFBF47')]:
+                card = app.cards[chat]
+                self.assertIn(label, screenshot)
+                self.assertEqual(card.border_subtitle, label)
+                self.assertEqual(card.styles.border_left[1].hex, color)
+
+            review = app.cards['qa']
+            self.assertIn('Needs attention', str(review.render()))
+            self.assertIn('Selected', review.border_title)
+            self.assertEqual(review.styles.border_top[0], 'heavy')
+            worker = app.cards['frontend']
+            worker.focus()
+            await pilot.hover(worker)
+            await pilot.pause()
+            self.assertIs(app.focused, worker)
+            self.assertEqual(worker.styles.border_top[0], 'heavy')
+            self.assertEqual(worker.styles.border_left[1].hex, '#49DBE8')
+            self.assertEqual(review.styles.border_top[0], 'heavy')
+
     async def test_tree_connectors_follow_workers_and_nested_reviews(self):
         from agent_orchestrator.textual_ui import BranchLines, branch_paths
         app = OverseerApp(self.store, 'lead', demo=True)
