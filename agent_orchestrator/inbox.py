@@ -207,7 +207,7 @@ def match_reply(items, text):
     if DIRECT_REQUEST.match(reply):
         return None, []
     action = re.match(r'^(?:please )?(add|build|implement|create|document|delete|remove|fix|show|report|check|run|'
-                      r'review|list|explain|update|write|refactor|investigate|improve)\b', reply)
+                      r'review|list|explain|update|write|refactor|investigate|improve|translate)\b', reply)
     if action:
         # Match the requested action and its object before treating an instruction as an answer.
         verb = action.group(1)
@@ -255,7 +255,7 @@ def match_reply(items, text):
         return None, related or items
     if not related and re.fullmatch(r'(?:that one|the first one|go ahead|maybe|either|not sure|\d+)[.!]?', reply):
         return None, items
-    if not related and not topic and re.fullmatch(r'[\w.+/-]+(?: [\w.+/-]+)?', reply):
+    if not related and not topic and re.fullmatch(r'[\w.+/-]+(?: [\w.+/-]+)*[.!]?', reply):
         return None, open_ended
     return None, related
 def activity_actions(item):

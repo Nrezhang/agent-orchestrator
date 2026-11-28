@@ -171,6 +171,37 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.store.rows('SELECT * FROM lead_queue'))
             self.assertIsNone(self.store.one('SELECT answer FROM inbox WHERE id=?', (number,))['answer'])
 
+    async def test_long_open_ended_answer_preserves_text_and_selects_question(self):
+        self.store.write('UPDATE inbox SET closed=1')
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES('busy','lead','','plan','running',0)")
+        recipients = self.store.question('lead', 'Who should receive notifications?', 'decision')
+        owner = self.store.question('lead', 'Who should own the rollout?', 'decision')
+        app = OverseerApp(self.store, 'lead')
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            for reply in ('The engineering on call team', 'Engineering on call team.'):
+                composer.load_text(reply)
+                composer.focus()
+                await pilot.press('enter')
+                self.assertEqual([q['id'] for q in app.screen.questions], [recipients, owner])
+                self.assertEqual(composer.text, reply)
+                self.assertFalse(self.store.rows('SELECT id FROM lead_queue'))
+                await pilot.press('escape')
+                self.assertEqual(composer.text, reply)
+            await pilot.press('enter', 'down', 'enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.one('SELECT answer FROM inbox WHERE id=?', (owner,))['answer'], reply)
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (recipients,))['closed'])
+            self.assertIn(reply, self.store.one('SELECT prompt FROM lead_queue')['prompt'])
+            request = 'Translate the onboarding guide into Spanish'
+            composer.load_text(request)
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertEqual(self.store.rows('SELECT prompt FROM lead_queue ORDER BY id')[-1]['prompt'], request)
+            self.assertIsNone(self.store.one('SELECT closed FROM inbox WHERE id=?', (recipients,))['closed'])
+
     async def test_confirmation_to_either_or_question_retains_draft(self):
         self.store.write('UPDATE inbox SET closed=1')
         number = self.store.question('lead', 'Should exports be public or private?', 'decision')
