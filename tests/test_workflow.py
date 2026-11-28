@@ -59,6 +59,7 @@ class Workflow(unittest.TestCase):
         (bindir / "npx").write_text("#!/bin/sh\necho 'Unexpected skills CLI call in fixture' >&2\nexit 1\n")
         (bindir / "npx").chmod(0o755)
         self.env = patch.dict(os.environ, {"AGENT_ORCHESTRATOR_HOME": str(self.root / "state"),
+            "AGENT_ORCHESTRATOR_SKILLS_ROOT": str(self.root / "overseer checkout"),
             "CODEX_HOME": str(self.root / "codex-home"), "HOME": str(self.root / "home"),
             "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
             "STUB_TRACE": str(self.root / "trace.json"), "STUB_MODE": "normal"})
@@ -319,7 +320,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.store.one('SELECT verdict FROM reviews WHERE task=?', (task['id'],))['verdict'], 'pass')
         self.assertEqual(self.store.task(task['id'])['status'], 'needs_review')
         self.assertEqual(self.git('status', '--porcelain'), '')
-        self.assertTrue(skills.resolve(self.repo, 'specialist').is_file())
+        shared = self.root / "overseer checkout/.agents/skills/specialist/SKILL.md"
+        self.assertEqual(skills.resolve(self.repo, 'specialist'), shared.resolve())
+        self.assertEqual(skills.resolve(self.root / "another project", 'specialist'), shared.resolve())
         self.assertEqual(self.store.one('SELECT input_tokens FROM runs WHERE id=?', (run,))['input_tokens'], 300)
         self.assertIn('features.multi_agent=false', json.loads((self.root / 'trace.json').read_text())['argv'])
 
@@ -354,6 +357,20 @@ class Workflow(unittest.TestCase):
             engine.prepare_skills(self.repo, {'searches': ['x'] * 5})
         with self.assertRaisesRegex(ValueError, 'HTTPS GitHub'):
             skills.install_managed(self.repo, 'file:///tmp/bad', 'specialist')
+
+    def test_managed_skill_precedence_and_legacy_scope(self):
+        other = self.root / "another project"
+        locations = [skills.managed_root(self.repo) / ".agents/skills",
+                     Path.home() / ".agents/skills", skills.shared_root() / ".codex/skills",
+                     self.repo / ".agents/skills"]
+        for index, location in enumerate(locations):
+            entry = location / "specialist/SKILL.md"
+            entry.parent.mkdir(parents=True)
+            entry.write_text(str(index))
+            self.assertEqual(skills.resolve(self.repo, "specialist"), entry.resolve())
+            if index == 0:
+                self.assertNotIn("specialist", skills.catalog(other))
+        self.assertEqual(skills.resolve(other, "specialist").read_text(), "2")
 
     def test_lead_answer_preserves_planning_mode(self):
         def reserve(store, chat, prompt, kind, queued_id=None):

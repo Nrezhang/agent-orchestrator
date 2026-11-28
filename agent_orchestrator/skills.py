@@ -1,5 +1,6 @@
 """Skills CLI integration and concrete worker skill resolution."""
 
+import fcntl
 import hashlib
 import os
 import re
@@ -17,10 +18,24 @@ PRESETS = {
 }
 
 
+def shared_root() -> Path:
+    override = os.environ.get("AGENT_ORCHESTRATOR_SKILLS_ROOT")
+    if override:
+        return Path(override).expanduser().resolve()
+    checkout = Path(__file__).resolve().parent.parent
+    if (checkout / "scripts/overseer").is_file():
+        return checkout
+    return data_dir() / "skills" / "shared"
+
+
 def catalog(project: Path) -> dict[str, Path]:
-    """Project skills take precedence over user skills; retain actual source paths."""
+    """Later directories take precedence; retain actual source paths."""
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    roots = [managed_root(project) / ".agents/skills", managed_root(project) / ".codex/skills", codex_home / "skills", Path.home() / ".agents/skills",
+    legacy = managed_root(project)
+    shared = shared_root()
+    roots = [legacy / ".agents/skills", legacy / ".codex/skills",
+             codex_home / "skills", Path.home() / ".agents/skills",
+             shared / ".codex/skills", shared / ".agents/skills",
              project / ".codex/skills", project / ".agents/skills"]
     result = {}
     for root in roots:
@@ -80,8 +95,15 @@ def managed_root(project: Path) -> Path:
 def install_managed(project: Path, source: str, skill: str) -> str:
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", source):
         raise ValueError("Automatic skill sources must be HTTPS GitHub repositories")
-    destination = managed_root(project)
-    destination.mkdir(parents=True, exist_ok=True)
-    output = install(destination, source, skill)
-    resolve(project, skill)
-    return output
+    destination = shared_root()
+    lock_dir = destination / ".agents"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    # Concurrent leads share the Skills CLI lockfile and installed bundles.
+    with (lock_dir / "overseer-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if skill in catalog(project):
+            resolve(project, skill)
+            return f"{skill} is already installed"
+        output = install(destination, source, skill)
+        resolve(project, skill)
+        return output

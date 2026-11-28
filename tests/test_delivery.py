@@ -106,6 +106,7 @@ class Delivery(unittest.TestCase):
         self.environment = patch.dict(os.environ, {
             'HOME': str(self.root / 'home'), 'CODEX_HOME': str(self.root / 'codex'),
             'AGENT_ORCHESTRATOR_HOME': str(self.root / 'state'),
+            'AGENT_ORCHESTRATOR_SKILLS_ROOT': str(self.root / 'overseer checkout'),
             'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_COUNT': '0',
             'PATH': str(bindir) + os.pathsep + os.environ['PATH'],
             'DELIVERY_GIT': self.real_git, 'DELIVERY_REMOTE': str(self.root / 'remote.git'),
