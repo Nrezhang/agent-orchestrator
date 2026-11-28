@@ -4,7 +4,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine, skills, lead_chat, features, planning
+from . import attachments, engine, skills, lead_chat, features, planning
 from .store import Store, dumps
 from .inbox import choices
 
@@ -42,14 +42,16 @@ Page Up/Down scrolls the focused pane. Enter sends to the Lead in the terminal. 
 """
 
 
-def execute(store: Store, chat_id: str, line: str) -> str:
+def execute(store: Store, chat_id: str, line: str, images=()) -> str:
     """Execute a command using its own process/thread's Store connection."""
     chat = store.chat(chat_id)
     project = store.one("SELECT * FROM projects WHERE id=?", (chat["project"],))
     root = Path(project["path"])
     if not line.startswith("/"):
-        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat")
+        return lead_chat.submit(store, chat_id, line, "autoplan" if chat["role"] == "lead" else "chat", images)
     cmd, _, tail = line.partition(" ")
+    if images and cmd not in ("/plan", "/run", "/report", "/answer"):
+        raise ValueError("Remove the images before running this command")
     if cmd == "/help":
         return HELP
     if cmd in ('/clear', '/reset'):
@@ -77,7 +79,7 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         lead = store.one("SELECT * FROM chats WHERE project=? AND role='lead'", (chat["project"],))
         prompt = tail if cmd != "/report" else "Assess progress, evidence, blockers and next actions:\n" + dumps(store.tasks(chat["project"]))
         kind = {"/plan": "plan", "/run": "autoplan", "/report": "chat"}[cmd]
-        return lead_chat.submit(store, lead["id"], prompt, kind)
+        return lead_chat.submit(store, lead["id"], prompt, kind, images)
     if cmd == "/task":
         skill, _, title = tail.partition(" ")
         if not title.strip():
@@ -160,19 +162,21 @@ def execute(store: Store, chat_id: str, line: str) -> str:
         splits = store.rows("""SELECT s.*,r.prompt,r.kind FROM feature_split_decisions s
             JOIN runs r ON r.id=s.run WHERE s.inbox_id=?""", (item["id"],))
         if splits:
+            if images:
+                raise ValueError("Remove the images before choosing a feature split")
             return planning.answer_split(store, store.chat(item["chat"]), splits[0], answer)
         decisions = store.rows("SELECT id FROM lead_questions WHERE inbox_id=? AND status='awaiting_user'", (item["id"],))
         if decisions:
-            return engine.answer_worker_decision(store, decisions[0]["id"], answer)
+            return engine.answer_worker_decision(store, decisions[0]["id"], answer, attachments.stage(store.root, images))
         target = store.chat(item["chat"])
         kind = "chat"
         if target["role"] == "lead":
             previous = store.rows("SELECT kind FROM runs WHERE chat=? AND kind NOT LIKE 'mediate:%' ORDER BY started DESC LIMIT 1", (target["id"],))
             kind = previous[0]["kind"] if previous else "autoplan"
             prompt = 'User response to decision: ' + item['question'] + '\nSelected answer: ' + answer
-            result = lead_chat.submit(store, item['chat'], prompt, kind)
+            result = lead_chat.submit(store, item['chat'], prompt, kind, images)
         else:
-            result = engine.start(store, item["chat"], answer, kind)
+            result = engine.start(store, item["chat"], answer, kind, attachments=attachments.stage(store.root, images))
         store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), int(number)))
         return "Answer delivered: " + result
     if cmd == "/usage":

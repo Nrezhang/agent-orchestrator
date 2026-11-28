@@ -2,17 +2,19 @@
 
 import time
 
-from . import engine
+from . import attachments, engine
+from .store import dumps
 
 
-def submit(store, chat_id, prompt, kind='autoplan'):
-    if not prompt.strip():
+def submit(store, chat_id, prompt, kind='autoplan', images=()):
+    if not prompt.strip() and not images:
         raise ValueError('A message is required')
+    refs = attachments.stage(store.root, images)
     if store.chat(chat_id)['role'] != 'lead':
-        return 'Started ' + engine.start(store, chat_id, prompt, kind)
-    queued = store.write('INSERT INTO lead_queue(chat,prompt,kind) VALUES(?,?,?)', (chat_id, prompt, kind))
-    store.message(chat_id, 'desk', 'Message queued for Lead:\n' + prompt)
-    started = pump(store)
+        return 'Started ' + engine.start(store, chat_id, prompt, kind, attachments=refs)
+    queued = store.write('INSERT INTO lead_queue(chat,prompt,kind,attachments) VALUES(?,?,?,?)', (chat_id, prompt, kind, dumps(refs)))
+    store.message(chat_id, 'desk', 'Message queued for Lead:\n' + attachments.transcript(prompt, refs))
+    started = pump(store, submitting=queued)
     if queued in started:
         return 'Started ' + started[queued]
     if store.rows('SELECT id FROM lead_queue WHERE id=?', (queued,)):
@@ -20,8 +22,9 @@ def submit(store, chat_id, prompt, kind='autoplan'):
     return 'Message recorded. See Lead updates or the inbox for its status.'
 
 
-def pump(store):
+def pump(store, submitting=None):
     started = {}
+    submission_error = None
     while True:
         pending = store.rows('''SELECT q.* FROM lead_queue q
             WHERE q.id=(SELECT MIN(id) FROM lead_queue WHERE chat=q.chat)
@@ -36,9 +39,13 @@ def pump(store):
                 # The original prompt stays in history for deliberate retry.
                 store.write('DELETE FROM lead_queue WHERE id=?', (item['id'],))
                 store.question(item['chat'], 'Run failed: queued message could not start: ' + str(exc) + '\nMessage: ' + item['prompt'])
+                if submitting == item['id']:
+                    submission_error = exc
                 failed = True
         if not failed:
             break
+    if submission_error:
+        raise submission_error
     return started
 
 

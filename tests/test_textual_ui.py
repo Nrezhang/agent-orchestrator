@@ -106,7 +106,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
     async def test_send_targets_lead_and_does_not_block_typing(self):
         import threading
         started, release = threading.Event(), threading.Event()
-        def send(root, target, text):
+        def send(root, target, text, images):
             self.assertEqual((target, text), ('lead', '/tasks'))
             started.set()
             release.wait(3)
@@ -145,7 +145,7 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(composer.text, 'Keep archived projects hidden')
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
-                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden')
+                send.assert_called_once_with(app.root, 'lead', f'/answer {number} Keep archived projects hidden', [])
                 app.query_one('#decision-select', Select).value = 0
                 await pilot.pause()
                 self.assertEqual(composer.text, 'New unrelated feature')
@@ -203,6 +203,47 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             composer.load_text('second draft')
             await app.open_agent(AgentCard.Open('lead'))
             self.assertEqual(composer.text, 'first draft')
+
+    async def test_image_drops_removal_project_drafts_and_unreadable_send(self):
+        from textual.events import Paste
+        from textual.widgets import OptionList
+        import shlex
+
+        self.store.write('INSERT INTO projects VALUES(?,?,?)', ('other', '/example/other', 'other'))
+        self.store.write("INSERT INTO chats(id,project,name,role,skill,skill_path,cwd,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                         ('other-lead', 'other', 'Lead', 'lead', '', '', '/example/other', 1, 1))
+        app = OverseerApp(self.store, 'lead')
+        first = Path(self.temp.name) / 'first image.png'
+        missing = Path(self.temp.name) / 'missing image.jpg'
+        first.write_bytes(b'\x89PNG\r\n\x1a\n')
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            composer = app.query_one(Composer)
+            composer.post_message(Paste('ordinary text\n' + first.as_uri()))
+            composer.post_message(Paste(shlex.quote(str(first)) + ' ' + missing.as_uri()))
+            await pilot.pause()
+            original = 'ordinary text\n' + first.as_uri()
+            self.assertEqual(composer.text, original)
+            options = app.query_one('#images', OptionList)
+            self.assertEqual([str(options.get_option_at_index(i).prompt) for i in range(2)],
+                             ['Remove · first image.png', 'Remove · missing image.jpg'])
+            options.focus()
+            await pilot.press('enter')
+            self.assertEqual(app.pending_images(), [missing])
+            await app.open_agent(AgentCard.Open('other-lead'))
+            self.assertEqual(app.pending_images(), [])
+            composer.post_message(Paste(str(first).replace(' ', r'\ ')))
+            await pilot.pause()
+            self.assertEqual(app.pending_images(), [first])
+            await app.open_agent(AgentCard.Open('lead'))
+            self.assertEqual(app.pending_images(), [missing])
+            composer.focus()
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            self.assertIn('Could not send', str(app.query_one('#notice').render()))
+            self.assertEqual(composer.text, original)
+            self.assertEqual(app.pending_images(), [missing])
+            self.assertEqual(self.store.rows('SELECT id FROM lead_queue'), [])
 
     async def test_slow_ledger_read_does_not_block_editor(self):
         import threading

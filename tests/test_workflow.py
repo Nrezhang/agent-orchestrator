@@ -18,7 +18,8 @@ STUB = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 prompt = sys.stdin.read()
-Path(os.environ["STUB_TRACE"]).write_text(json.dumps({"argv":sys.argv[1:],"cwd":os.getcwd(),"prompt":prompt}))
+images = [Path(sys.argv[i+1]).read_bytes().hex() for i, arg in enumerate(sys.argv) if arg == "--image"]
+Path(os.environ["STUB_TRACE"]).write_text(json.dumps({"argv":sys.argv[1:],"cwd":os.getcwd(),"prompt":prompt,"images":images}))
 print(json.dumps({"type":"thread.started","thread_id":"thread-stub"}),flush=True)
 if "break the request into" in prompt:
     final = json.dumps({"summary":"One independent task", "tasks":[{"title":"Implement result", "prompt":"Write result.txt", "skill":"implementation"}]})
@@ -110,6 +111,47 @@ class Workflow(unittest.TestCase):
         run = self.store.one("SELECT id FROM runs WHERE chat=?", (chat,))["id"]
         self.assertEqual(self.wait(run)["status"], "finished")
         return task, chat
+
+    def test_queued_images_survive_move_and_reopen_then_resume_only_the_recipient(self):
+        import base64
+        from agent_orchestrator import lead_chat
+        folder = self.root / 'recipient'
+        folder.mkdir()
+        project = engine.project(self.store, folder)
+        chat = self.store.one('SELECT id FROM chats WHERE project=?', (project['id'],))['id']
+        images = [self.root / 'one image.png', self.root / 'two.gif']
+        data = [base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=='),
+                base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')]
+        for path, content in zip(images, data):
+            path.write_bytes(content)
+        self.store.write("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
+                         ('busy', chat, 'older record', 'chat', 'running', time.time()))
+        self.assertIn('saved', commands.execute(self.store, chat, 'First prompt', images))
+        queued = self.store.one('SELECT * FROM lead_queue')
+        self.assertEqual(queued['chat'], chat)
+        for image in images:
+            image.rename(image.with_suffix('.moved'))
+        self.store.close()
+        self.store = Store()
+        self.assertEqual(self.store.one("SELECT attachments FROM runs WHERE id='busy'")['attachments'], '[]')
+        self.store.write("UPDATE runs SET status='finished' WHERE id='busy'")
+        run = lead_chat.pump(self.store)[queued['id']]
+        self.assertEqual(self.wait(run)['attachments'], queued['attachments'])
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertEqual(Path(trace['cwd']).resolve(), folder.resolve())
+        self.assertNotIn('resume', trace['argv'])
+        self.assertEqual(trace['images'], [content.hex() for content in data])
+        self.assertTrue(trace['prompt'].endswith('Human request:\nFirst prompt'))
+        self.assertIn('Image: two.gif', next(m['text'] for m in self.store.transcript(chat) if m['role'] == 'you'))
+        images[1].write_bytes(data[1])
+        result = commands.execute(self.store, chat, 'Second prompt', images[1:])
+        self.assertEqual(self.wait(result.split()[-1])['status'], 'finished')
+        trace = json.loads((self.root / 'trace.json').read_text())
+        self.assertEqual(trace['argv'][trace['argv'].index('resume') + 1], 'thread-stub')
+        self.assertEqual(trace['images'], [data[1].hex()])
+        self.assertTrue(trace['prompt'].endswith('Human request:\nSecond prompt'))
+        self.assertEqual(self.store.rows('SELECT id FROM runs WHERE chat!=?', (chat,)), [])
+        self.assertFalse(any('two.gif' in m['text'] for m in self.store.transcript(self.lead['id'])))
 
     def test_workspace_without_skills_and_transition_to_repository(self):
         os.environ["AGENT_ORCHESTRATOR_SKILLS_ROOT"] = str(self.root / "empty collection")

@@ -55,6 +55,8 @@ Check records include command argv, output, exit code, HEAD and source fingerpri
 
 SQLite uses WAL, foreign keys, one active-run index per chat and one-lead index per project. Dead runner recovery marks runs interrupted, blocks associated tasks and adds an inbox item. It does not kill possibly recycled PIDs, delete worktrees or lose chat history. A runner PID is only used for liveness; run `overseer recover` after a crash, then inspect and resume the chat. Recovery does not resume interrupted model work automatically.
 
+A composer submission captures its recipient, text, and ordered images before background delivery. Before enqueueing, Overseer checks each file's signature and saves the bytes under a private attachment directory. Queue and run records store the original filename and state-relative path in an ordered JSON array, defaulting to an empty array for older records. Run reservation transfers the references in the same transaction that consumes the queue entry. The runner supplies one native `--image` argument per file on the first Codex invocation of that run, including when resuming a thread. The prompt stays on stdin.
+
 Private state and full prompts remain local to the user's data directory and Codex's own session store. The HTTP dashboard binds to 127.0.0.1, validates Host headers, sends no CORS permission, uses textContent for agent output and has no mutation endpoints.
 
 ## Agent questions

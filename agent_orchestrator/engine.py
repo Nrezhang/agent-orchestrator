@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from .attachments import transcript
 from . import skills
 from .store import Store, dumps, uid
 
@@ -135,12 +136,10 @@ def add_task(store: Store, project_id: str, title: str, skill: str) -> str:
     return id_
 
 
-def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None) -> str:
+def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_id: str | None = None, decision_answer: str | None = None, queued_id: int | None = None, attachments=()) -> str:
     """Reserve the run transactionally before creating a detached runner."""
     chat = store.chat(chat_id)
     requested_kind = kind
-    if not prompt.strip():
-        raise ValueError("A message is required")
     if chat["role"] == "lead" and not has_commit(chat["cwd"]):
         if kind == "plan":
             raise ValueError("Feature planning requires a Git repository with a commit; send a plain message to inspect or create a project first.")
@@ -151,10 +150,14 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
         store.db.execute("BEGIN IMMEDIATE")
         with store.db:
             if queued_id is not None:
-                consumed = store.db.execute("DELETE FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
-                                            (queued_id, chat_id, prompt, requested_kind)).rowcount
-                if not consumed:
+                queued = store.db.execute("SELECT attachments FROM lead_queue WHERE id=? AND chat=? AND prompt=? AND kind=?",
+                                          (queued_id, chat_id, prompt, requested_kind)).fetchone()
+                if queued is None:
                     raise ValueError("Queued message already consumed")
+                attachments = json.loads(queued[0])
+                store.db.execute("DELETE FROM lead_queue WHERE id=?", (queued_id,))
+            if not prompt.strip() and not attachments:
+                raise ValueError("A message is required")
             if chat["role"] in ("worker", "reviewer"):
                 worker = chat_id if chat["role"] == "worker" else chat["parent"]
                 busy = store.rows("""SELECT f.id FROM features f JOIN tasks t ON t.feature=f.id OR t.id=f.integration_task
@@ -169,8 +172,8 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
                 claimed = store.db.execute("UPDATE lead_questions SET status='routing' WHERE id=? AND status='pending'", (kind.split(":", 1)[1],)).rowcount
                 if not claimed:
                     raise ValueError("Question mediation is already being handled")
-            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started) VALUES(?,?,?,?,?,?)",
-                             (run, chat_id, prompt, kind, "running", now))
+            store.db.execute("INSERT INTO runs(id,chat,prompt,kind,status,started,attachments) VALUES(?,?,?,?,?,?,?)",
+                             (run, chat_id, prompt, kind, "running", now, dumps(attachments)))
             if question_id:
                 claimed = store.db.execute("UPDATE lead_questions SET response_run=?,status=CASE WHEN status='awaiting_user' THEN 'answering' ELSE status END WHERE id=? AND worker=? AND status IN ('routing','answering','awaiting_user') AND response_run IS NULL", (run, question_id, chat_id)).rowcount
                 if not claimed:
@@ -184,7 +187,7 @@ def start(store: Store, chat_id: str, prompt: str, kind: str = "chat", question_
     except sqlite3.IntegrityError as exc:
         raise ValueError("This chat already has a running turn") from exc
     store.message(chat_id, "desk" if kind.startswith("mediate:") else "you",
-                  "Considering a worker question…" if kind.startswith("mediate:") else prompt)
+                  "Considering a worker question…" if kind.startswith("mediate:") else transcript(prompt, attachments))
     logs = store.root / "logs"
     logs.mkdir(exist_ok=True)
     env = os.environ.copy()
@@ -370,7 +373,7 @@ def model_policy(root: Path, role: str) -> dict:
     return {"reasoning_effort": roles[role], **config.get(role, {})}
 
 
-def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None) -> list[str]:
+def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None, images=()) -> list[str]:
     sandbox = "workspace-write" if chat["role"] == "worker" else "read-only"
     argv = ["codex", "-c", f'sandbox_mode="{sandbox}"', "-c", 'approval_policy="never"', "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"]
     for key, value in (policy or {}).items():
@@ -378,6 +381,8 @@ def codex_argv(chat: dict, workspace: bool = False, policy: dict | None = None) 
     argv += ["exec"]
     if chat["thread"]:
         argv += ["resume", chat["thread"]]
+    for image in images:
+        argv += ["--image", str(image)]
     return argv + (["--skip-git-repo-check"] if workspace else []) + ["--json", "-"]
 
 
@@ -442,11 +447,12 @@ def run(store: Store, run_id: str) -> None:
         store.message(chat["id"], "desk", f"Model: {policy.get('model', 'Codex configured default')} | Reasoning: {policy['reasoning_effort']}")
         env = os.environ.copy()
         env["CODEX_HOME"] = str(Path(env.get("CODEX_HOME") or Path.home() / ".codex"))
+        images = [store.root / ref["path"] for ref in json.loads(job["attachments"])]
         for round_number in range(MAX_LEAD_ROUNDS):
             completed, final = False, ""
             chat = store.chat(chat["id"])
             with (store.root / "logs" / f"{run_id}.stderr").open("a") as stderr:
-                proc = subprocess.Popen(codex_argv(chat, job["kind"] == "workspace", policy), cwd=chat["cwd"], stdin=subprocess.PIPE,
+                proc = subprocess.Popen(codex_argv(chat, job["kind"] == "workspace", policy, images if round_number == 0 else ()), cwd=chat["cwd"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=stderr, text=True, env=env, start_new_session=True)
                 proc.stdin.write(prompt)
                 proc.stdin.close()
@@ -754,13 +760,13 @@ def resolve_worker_question(store: Store, question_id: str, response: dict) -> N
         raise ValueError("Lead must return an answer or a user decision question")
 
 
-def answer_worker_decision(store: Store, question_id: str, answer: str) -> str:
+def answer_worker_decision(store: Store, question_id: str, answer: str, attachments=()) -> str:
     item = store.one("SELECT * FROM lead_questions WHERE id=? AND status='awaiting_user'", (question_id,))
     decision = store.one("SELECT question FROM inbox WHERE id=?", (item["inbox_id"],))["question"]
-    resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer)
+    resume_question_agent(store, item, "Original question: " + item["question"] + "\nUser decision for: " + decision + "\n" + answer, decision_answer=answer, attachments=attachments)
     store.write("UPDATE lead_questions SET status='answered' WHERE id=?", (question_id,))
     store.write("UPDATE inbox SET answer=?,closed=? WHERE id=?", (answer, time.time(), item["inbox_id"]))
-    store.message(item["lead"], "you", answer)
+    store.message(item["lead"], "you", transcript(answer, attachments))
     return "Decision sent to the worker."
 
 
@@ -770,13 +776,13 @@ def queue_question(store: Store, chat: dict, question: str) -> None:
                 (uid("q-"), chat["id"], lead["id"], question[:4000], time.time()))
 
 
-def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer: str | None = None) -> str:
+def resume_question_agent(store: Store, item: dict, prompt: str, decision_answer: str | None = None, attachments=()) -> str:
     source = store.chat(item["worker"])
     kind = "chat"
     if source["role"] == "reviewer":
         task = store.one("SELECT id FROM tasks WHERE chat=?", (source["parent"],))
         kind = "review:" + task["id"]
-    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer)
+    return start(store, source["id"], prompt, kind, question_id=item["id"], decision_answer=decision_answer, attachments=attachments)
 
 
 def recover_questions(store: Store) -> None:
