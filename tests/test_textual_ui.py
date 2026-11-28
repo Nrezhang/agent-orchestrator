@@ -265,6 +265,54 @@ class TextualWorkspace(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rails[3].size.width, 6)
             self.assertGreaterEqual(rails[1].size.height, app.cards['frontend'].size.height)
 
+    async def test_worker_review_history_keeps_transcripts_and_running_reviewers(self):
+        write = self.store.write
+        created = self.store.chat('qa')['created']
+        for n, parent in enumerate(['design'] * 4 + ['frontend']):
+            write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,created,updated)
+                     SELECT ?,project,?,'Review: Design the workspace',role,skill,skill_path,cwd,?,?
+                     FROM chats WHERE id='qa'""", (f'review-{n}', parent, created + n + 1, created))
+            self.store.message(f'review-{n}', 'agent',
+                               '{"verdict":"fail","findings":["Finding %d","Full second finding"]}' % n)
+        write("""INSERT INTO reviews(task,chat,verdict,revision,fingerprint,ts)
+                 VALUES('t-design','review-3','fail','abc','fingerprint',?)""", (created + 8,))
+        write("INSERT INTO projects VALUES('other','/example/other','other')")
+        write("""INSERT INTO chats(id,project,parent,name,role,skill,skill_path,cwd,created,updated)
+                 SELECT 'foreign-review','other',parent,name,role,skill,skill_path,cwd,created,updated
+                 FROM chats WHERE id='review-3'""")
+        evidence = self.store.rows('SELECT * FROM reviews')
+        app = OverseerApp(self.store, 'lead', demo=True)
+        async with app.run_test(size=(140, 90)) as pilot:
+            self.assertEqual(set(app.cards), {'lead', 'frontend', 'design', 'review-3', 'review-4', 'foreign-review'})
+            self.assertEqual(app.cards['review-3'].last_content, ('Reviewer', 'Changes needed', '', 'Finding 3'))
+            history = app.history['design']
+            self.assertIn('4 earlier reviews', str(history.label))
+            app.cards['review-3'].focus()
+            await pilot.press('tab', 'enter')
+            self.assertEqual(app.focused, app.history['design'])
+            self.assertEqual(len(app.cards), 10)
+            app.cards['review-1'].focus()
+            await pilot.press('enter')
+            log = app.query_one('#agent-log', RichLog)
+            await wait_for_log_row(pilot, log, 'Finding 1')
+            self.assertTrue(any('Full second finding' in line.text for line in log.lines))
+            await pilot.press('escape')
+            self.assertEqual(app.focused, app.cards['review-1'])
+            await pilot.click(app.history['design'])
+            self.assertNotIn('review-1', app.cards)
+            self.assertEqual(app.selected, 'review-1')
+            for id_ in ('qa', 'review-0'):
+                write("""INSERT INTO runs(id,chat,prompt,kind,status,started)
+                         VALUES(?,?,'','review:t-design','running',?)""", ('r-' + id_, id_, created + 10))
+            await app.refresh_state()
+            self.assertIn('qa', app.cards)
+            self.assertEqual(app.cards['review-0'].last_content[1], 'Working')
+            self.assertNotIn('Finding 0', app.cards['review-0'].last_content)
+            self.assertNotIn('review-3', app.cards)
+            self.assertIn('3 earlier reviews', str(app.history['design'].label))
+            self.assertIn('review-4', app.cards)
+        self.assertEqual(self.store.rows('SELECT * FROM reviews'), evidence)
+
     def test_terminal_color_codes_are_removed_without_changing_words(self):
         from agent_orchestrator.tui import clean
         self.assertEqual(clean('\x1b[38;5;248mProgress\x1b[0m\nNext'), 'Progress\nNext')
